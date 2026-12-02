@@ -119,6 +119,9 @@ export interface PullEntity extends Base {
   /** Provider-specific page for this PR's review/diff. Optional so other forges
    * and older cache entries fall back to `url` in the GUI. */
   reviewUrl?: string
+  /** Branch-listing row: association only, no detail evidence. It may not
+   * overwrite a hydrated PR, confirm a target, or satisfy recovery. */
+  associationOnly?: boolean
 }
 
 export type Entity = IssueEntity | PullEntity | RunEntity
@@ -211,14 +214,23 @@ const currentRunsForPull = (chain: Chain, pull: PullEntity): RunEntity[] => late
  * requested changes block — comments and 👍 reactions are passes.
  * `requireResolvedThreads` blocks on unresolved, non-outdated review threads
  * and fails closed when their state is unknown. */
-export const mergeReady = (chain: Chain, pull = chain.prs[0], waitForAllStatusChecks = true, requireApproval = false, requireResolvedThreads = false): boolean => {
+/** Same gate as `mergeReady`, over evidence observed by the server for one
+ * attempt. Used by the armed executor, which must never reuse a display result
+ * or a cached snapshot as merge evidence. */
+export const mergeReadyEvidence = (
+  pull: PullEntity | undefined,
+  runs: readonly RunEntity[],
+  waitForAllStatusChecks = true,
+  requireApproval = false,
+  requireResolvedThreads = false,
+): boolean => {
   if (!pull || pull.state !== "open") return false
   if (pull.reviewsIncomplete) return false
   if (requireApproval && pull.reviewState !== "approved") return false
   // Fail closed on unknown thread state: an empty result must never be inferred
   // from a failed hydration when the user asked to gate on it.
   if (requireResolvedThreads && pull.unresolvedThreads !== 0) return false
-  const currentRuns = currentRunsForPull(chain, pull)
+  const currentRuns = latestRuns(runs.filter((run) => run.headSha === pull.headSha && repoKey(run.repo) === repoKey(pull.repo)))
   const snapshot = pull.statusChecks
   // A fully green status snapshot for this exact head is authoritative: GitHub
   // has finished every check run it knows about. A stale run row that still
@@ -248,6 +260,20 @@ export const mergeReady = (chain: Chain, pull = chain.prs[0], waitForAllStatusCh
   if (currentRuns.length === 0 && pull.mergeState !== "ready" && !checksGreen) return false
   return true
 }
+
+/** An armed write requires every carried run to be observed. A missing run is
+ * not a satisfied requirement and cannot be waived by green checks. */
+export const mergeEvidenceSufficient = (missingRunIds: readonly number[], ready: boolean): boolean =>
+  missingRunIds.length === 0 && ready
+
+/** Display/unarmed path: same gate, evaluated over the GUI's hydrated chain. */
+export const mergeReady = (
+  chain: Chain,
+  pull = chain.prs[0],
+  waitForAllStatusChecks = true,
+  requireApproval = false,
+  requireResolvedThreads = false,
+): boolean => mergeReadyEvidence(pull, chain.runs, waitForAllStatusChecks, requireApproval, requireResolvedThreads)
 
 /** Why a PR can't merge yet — the disabled button's tooltip. Defaults to the
  * chain's lead; callers pass an explicit pull to explain another member. */

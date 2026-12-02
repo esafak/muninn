@@ -10,10 +10,171 @@ import type { Auth, Hydration, MergeMethod, MergeSettings, SourceProvider } from
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { promisify } from "node:util"
+import { activeTelemetry, collectedQuota, credentialAlias, normalizeRoute, record, signalQuota, withQuotaCollector, type QuotaSignal, type TelemetryEvent, type TelemetryKind, type TelemetryOutcome } from "../telemetry"
 
 const exec = promisify(execFile)
 
 const API = "https://api.github.com"
+
+const note = (
+  kind: TelemetryKind,
+  resource: string,
+  method: string,
+  route: string,
+  outcome: TelemetryOutcome,
+  token: string | undefined,
+  extra: Partial<TelemetryEvent> = {},
+): void => {
+  const state = activeTelemetry()
+  if (!state) return
+  record(state, {
+    kind,
+    at: Date.now(),
+    provider: "github",
+    resource,
+    method,
+    route,
+    outcome,
+    credential: credentialAlias(state, token),
+    ...extra,
+  })
+}
+
+/** Quota headers are nullable observations, never a per-request cost: other
+ * clients on the same credential can move them between concurrent responses. */
+const quotaObservation = (headers: Headers): Pick<TelemetryEvent, "limit" | "used" | "remaining" | "reset"> => {
+  const number = (name: string): number | undefined => {
+    const raw = headers.get(name)
+    if (raw === null) return undefined
+    const parsed = Number(raw)
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  return {
+    limit: number("x-ratelimit-limit"),
+    used: number("x-ratelimit-used"),
+    remaining: number("x-ratelimit-remaining"),
+    reset: number("x-ratelimit-reset"),
+  }
+}
+
+const retrySeconds = (raw: string | null): number | undefined => {
+  if (raw === null) return undefined
+  const parsed = Number(raw)
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined
+}
+
+const noteQuota = (headers: Headers, token: string | undefined, resource: string): void => {
+  const state = activeTelemetry()
+  if (!state) return
+  const observed = quotaObservation(headers)
+  if (observed.remaining === undefined && observed.reset === undefined) return
+  record(state, {
+    kind: "quota",
+    at: Date.now(),
+    provider: "github",
+    resource,
+    method: "GET",
+    route: "rate_limit",
+    outcome: "ok",
+    credential: credentialAlias(state, token),
+    ...observed,
+  })
+}
+
+/** A rate-limit response is distinct from an ordinary 403: only this class
+ * engages a cooldown, and it carries the quota resource so core exhaustion
+ * never suppresses GraphQL or a different credential. */
+export class RateLimitError extends Error {
+  constructor(
+    readonly resource: string,
+    readonly resetAt: number | undefined,
+    readonly retryAfterSeconds: number | undefined,
+    readonly credential: string,
+    readonly reason: "primary" | "secondary" = "primary",
+  ) {
+    super(`${resource} quota exhausted`)
+    this.name = "RateLimitError"
+  }
+}
+
+interface Cooldown {
+  until: number
+  reason: "primary" | "secondary"
+}
+const cooldowns = new Map<string, Cooldown>()
+const cooldownKey = (resource: string, credential: string): string => `${resource}\u0000${credential}`
+
+const cooldownFor = (resource: string, credential: string, now = Date.now()): Cooldown | undefined => {
+  const key = cooldownKey(resource, credential)
+  const active = cooldowns.get(key)
+  if (!active || active.until <= now) return undefined
+  // Expiry transitions belong to fetchGate so exactly one caller owns the
+  // probe slot; callers here never delete the record.
+  return active
+}
+
+export const armCooldown = (error: RateLimitError, now = Date.now()): Cooldown => {
+  const retry = error.retryAfterSeconds !== undefined && Number.isFinite(error.retryAfterSeconds)
+    ? error.retryAfterSeconds * 1_000
+    : error.resetAt !== undefined && Number.isFinite(error.resetAt)
+      ? error.resetAt * 1_000 - now
+      : 60_000
+  // A bounded probe after expiry clears a stale deadline without depending on
+  // a blocked fetch; a missing or past reset cannot wedge the provider forever.
+  const until = now + Math.min(15 * 60_000, Math.max(1_000, retry))
+  const cooldown = { until, reason: error.reason }
+  cooldowns.set(cooldownKey(error.resource, error.credential), cooldown)
+  return cooldown
+}
+
+/** Exactly one caller may probe after a deadline; everyone else keeps waiting
+ * until that probe returns. Limiting at the fetch site stops a fan-out from
+ * re-exhausting the quota through a sibling that started before the gate. */
+const probing = new Set<string>()
+export const fetchGate = (resource: string, token: string | undefined): { blocked?: RateLimitError; release?: () => void } => {
+  const credential = credentialAlias(activeTelemetry(), token)
+  const key = cooldownKey(resource, credential)
+  if (probing.has(key))
+    return { blocked: new RateLimitError(resource, undefined, 2, credential, "primary") }
+  const active = cooldowns.get(key)
+  if (active && active.until > Date.now())
+    return { blocked: new RateLimitError(resource, undefined, Math.ceil((active.until - Date.now()) / 1_000), credential, active.reason) }
+  if (!active) return {}
+  // Only an expired cooldown admits one probe. The probing slot stays owned
+  // until that caller releases it, so no sibling can sneak through.
+  cooldowns.delete(key)
+  probing.add(key)
+  return { release: () => { probing.delete(key) } }
+}
+
+export const unavailable = (error: RateLimitError | Cooldown) => {
+  const recorded = "until" in error
+    ? error.until
+    : cooldowns.get(cooldownKey(error.resource, error.credential))?.until
+  return {
+    unavailable: true as const,
+    reason: error.reason,
+    retryAfter: recorded ?? Date.now() + 60_000,
+  }
+}
+
+/** Nested loaders degrade to partial results; this carries the real quota
+ * deadline to the operation boundary without changing their return types. */
+const signalRateLimit = (cause: unknown): void => {
+  if (!(cause instanceof RateLimitError)) return
+  signalQuota({ resource: cause.resource, reason: cause.reason, retryAfter: unavailable(cause).retryAfter })
+}
+
+/** Called at each provider method boundary so suppressed reads never populate
+ * success, negative or long-lived association caches. */
+const cooldownGate = (resource: string, token: string | undefined): ReturnType<typeof unavailable> | undefined => {
+  const state = activeTelemetry()
+  const credential = credentialAlias(state, token)
+  const active = cooldownFor(resource, credential)
+  if (!active) return undefined
+  note("cooldown-skip", resource, "GET", "cooldown", "skipped", token, { durationMs: Math.max(0, active.until - Date.now()) })
+  return unavailable(active)
+}
 
 /** A fixed auth function built from an already-resolved token. Each top-level
  * provider method resolves `auth()` once and threads this down, so the many
@@ -142,25 +303,57 @@ export const mergeAlreadyHandled = (status: number, latest: { merged_at: string 
 
 const request = async <T>(path: string, auth: Auth): Promise<T | undefined> => {
   const token = await auth()
-  const response = await fetch(`${API}${path}`, {
-    headers: {
-      accept: "application/vnd.github+json",
-      "x-github-api-version": "2022-11-28",
-      "user-agent": "muninn",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
-    },
-    signal: AbortSignal.timeout(20_000),
-  })
-  if (response.status === 404) return undefined
-  if (response.status === 403 && response.headers.get("x-ratelimit-remaining") === "0")
-    throw new Error("GitHub rate limit exceeded")
-  if (!response.ok) throw new Error(`GitHub ${response.status} on ${path}`)
+  const route = normalizeRoute(path, "github")
+  const gate = fetchGate("core", token)
+  if (gate.blocked) {
+    note("cooldown-skip", "core", "GET", route, "skipped", token)
+    throw gate.blocked
+  }
+  const started = Date.now()
+  const headers = {
+    accept: "application/vnd.github+json",
+    "x-github-api-version": "2022-11-28",
+    "user-agent": "muninn",
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  }
+  let response: Response
+  try {
+    response = await fetch(`${API}${path}`, { headers, signal: AbortSignal.timeout(20_000) })
+  } catch (error) {
+    gate.release?.()
+    note("fetch", "core", "GET", route, "error", token, { durationMs: Date.now() - started })
+    throw error
+  }
+  gate.release?.()
+  const durationMs = Date.now() - started
+  const observed = quotaObservation(response.headers)
+  noteQuota(response.headers, token, "core")
+  if (response.status === 404) {
+    note("fetch", "core", "GET", route, "not-found", token, { durationMs, ...observed })
+    return undefined
+  }
+  if (response.status === 429 || (response.status === 403 && (observed.remaining === 0 || response.headers.get("retry-after")))) {
+    note("fetch", "core", "GET", route, "rate-limited", token, { durationMs, ...observed })
+    const reason = observed.remaining === 0 ? "primary" : "secondary"
+    const error = new RateLimitError("core", observed.reset, retrySeconds(response.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), reason)
+    armCooldown(error)
+    throw error
+  }
+  if (!response.ok) {
+    note("fetch", "core", "GET", route, "error", token, { durationMs, ...observed })
+    throw new Error(`GitHub ${response.status} on ${path}`)
+  }
+  note("fetch", "core", "GET", route, "ok", token, { durationMs, ...observed })
   return (await response.json()) as T
 }
 
 /** GraphQL call — the only way to arm or disarm a pull request's auto-merge. */
 const graphql = async <T>(query: string, variables: Record<string, unknown>, auth: Auth): Promise<T> => {
   const token = await auth()
+  const credential = credentialAlias(activeTelemetry(), token)
+  const gate = fetchGate("graphql", token)
+  if (gate.blocked) throw gate.blocked
+  const started = Date.now()
   const response = await fetch(`${API}/graphql`, {
     method: "POST",
     headers: {
@@ -170,10 +363,31 @@ const graphql = async <T>(query: string, variables: Record<string, unknown>, aut
     },
     body: JSON.stringify({ query, variables }),
     signal: AbortSignal.timeout(20_000),
+  }).catch((error: unknown) => {
+    gate.release?.()
+    note("fetch", "graphql", "POST", "graphql", "error", token, { durationMs: Date.now() - started })
+    throw error
   })
-  if (!response.ok) throw new Error(`GitHub GraphQL ${response.status}`)
+  gate.release?.()
+  const durationMs = Date.now() - started
+  const observed = quotaObservation(response.headers)
+  noteQuota(response.headers, token, "graphql")
+  if (!response.ok) {
+    const limited = response.status === 429 || (response.status === 403 && observed.remaining === 0)
+    note("fetch", "graphql", "POST", "graphql", limited ? "rate-limited" : "error", token, { durationMs, ...observed })
+    if (limited) {
+      const error = new RateLimitError("graphql", observed.reset, retrySeconds(response.headers.get("retry-after")), credential, observed.remaining === 0 ? "primary" : "secondary")
+      armCooldown(error)
+      throw error
+    }
+    throw new Error(`GitHub GraphQL ${response.status}`)
+  }
   const body = (await response.json()) as { data?: T; errors?: { message: string }[] }
-  if (body.errors?.length) throw new Error(body.errors.map((error) => error.message).join("; "))
+  if (body.errors?.length) {
+    note("fetch", "graphql", "POST", "graphql", "error", token, { durationMs, ...observed })
+    throw new Error(body.errors.map((error) => error.message).join("; "))
+  }
+  note("fetch", "graphql", "POST", "graphql", "ok", token, { durationMs, ...observed })
   return body.data as T
 }
 
@@ -210,7 +424,8 @@ const loadUnresolvedThreads = async (nodeId: string, auth: Auth): Promise<number
     }
     // Page cap hit with more pages remaining: unknown, never a partial count.
     return undefined
-  } catch {
+  } catch (cause) {
+    signalRateLimit(cause)
     return undefined
   }
 }
@@ -385,7 +600,8 @@ const loadPages = async <T>(path: string, field: "statuses" | "check_runs", auth
       const response = await request<unknown>(`${path}${separator}per_page=100&page=${page}`, auth)
       return decodeStatusPage<T>(response, field === "statuses" ? undefined : field)
     })
-  } catch {
+  } catch (cause) {
+    signalRateLimit(cause)
     return undefined
   }
 }
@@ -422,6 +638,12 @@ export const statusSnapshotCacheKey = statusCheckCacheKey
 interface StatusCheckRaw {
   statuses: readonly CommitStatusJson[] | undefined
   checkRuns: readonly CheckRunJson[] | undefined
+}
+
+/** The shared promise carries quota metadata so every consumer of one status
+ * read sees the same deadline, not just the operation that started it. */
+interface StatusCheckResult extends StatusCheckRaw {
+  signals: QuotaSignal[]
 }
 
 /** Auth-scoped identity for the branch-runs fan-out, so one window's poll
@@ -474,13 +696,20 @@ const loadStatusChecks = async (
     return unavailableStatusChecks(headSha)
   }
   const key = statusSnapshotCacheKey(repo, headSha, token)
-  const raw = cachedPromise(statusCheckCache, key, STATUS_TTL_MS, () =>
-    fetchStatusChecks(repo, headSha, token))
+  const load = (): Promise<StatusCheckResult> => {
+    const signals: QuotaSignal[] = []
+    return withQuotaCollector(async () => ({ ...await fetchStatusChecks(repo, headSha, token), signals }), signals)
+  }
+  const raw = await cachedPromise(statusCheckCache, key, STATUS_TTL_MS, load)
+  for (const signal of raw.signals) signalQuota(signal)
   if (statusCheckCache.size > STATUS_CACHE_MAX_ENTRIES) {
     const oldest = statusCheckCache.keys().next().value
     if (oldest) statusCheckCache.delete(oldest)
   }
   const { statuses, checkRuns } = await raw
+  // A cooldown-suppressed or truncated fan-out must not become a cached
+  // negative snapshot; evict it so the next tick re-reads instead.
+  if (!statuses || !checkRuns) statusCheckCache.delete(key)
   return combineStatusCheckResults(headSha, statuses, checkRuns, preferCompletedOverQueued)
 }
 
@@ -520,10 +749,10 @@ const STATUS_CACHE_MAX_ENTRIES = 512
 const BRANCH_RUNS_TTL_MS = 60_000
 const BRANCH_RUNS_CACHE_MAX_ENTRIES = 256
 
-type BranchRunsResult = { runs: RunEntity[]; prs: PullEntity[] }
+type BranchRunsResult = { runs: RunEntity[]; prs: PullEntity[]; unavailable?: ReturnType<typeof unavailable> }
 
-const cache = new Map<string, { at: number; entity?: Entity }>()
-const statusCheckCache = new Map<string, { at: number; promise: Promise<StatusCheckRaw> }>()
+const cache = new Map<string, { at: number; entity?: Entity; credential?: string }>()
+const statusCheckCache = new Map<string, { at: number; promise: Promise<StatusCheckResult> }>()
 const branchRunsCache = new Map<string, { at: number; promise: Promise<BranchRunsResult> }>()
 const repositoryEpochs = new Map<string, number>()
 const repositoryCacheKey = (repo: RepoRef): string => `${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}`
@@ -560,20 +789,63 @@ export const entityTtlFor = (entity: Entity | undefined): number =>
     ? TERMINAL_PR_TTL_MS
     : ENTITY_TTL_MS
 
+/** Concurrent cache misses for the same identity share one in-flight read.
+ * The entity cache itself only stores a value after `await load()`, so without
+ * this single-flight N windows each pay for the same REST fan-out. */
+interface CachedResult {
+  entity: Entity | undefined
+  signals: QuotaSignal[]
+}
+
+const entityPending = new Map<string, Promise<CachedResult>>()
+
 const cached = async (
   key: string,
   repo: RepoRef,
   load: () => Promise<Entity | undefined>,
   retries = 2,
+  credential = "anonymous",
 ): Promise<Entity | undefined> => {
-  const hit = cache.get(key)
-  if (hit && Date.now() - hit.at < entityTtlFor(hit.entity)) return hit.entity
-  const epoch = repositoryEpoch(repo)
-  const entity = await load()
-  if (epoch !== repositoryEpoch(repo))
-    return retries > 0 ? cached(key, repo, load, retries - 1) : undefined
-  cache.set(key, { at: Date.now(), entity })
-  return entity
+  const replay = (signals: readonly QuotaSignal[]): void => {
+    for (const signal of signals) signalQuota(signal)
+  }
+  for (;;) {
+    // Recomputed on every retry so a post-invalidation caller joins the new
+    // generation's promise rather than the discarded one.
+    const pendingKey = `${credential}\u0000${repositoryEpoch(repo)}\u0000${key}`
+    const hit = cache.get(key)
+    if (hit && hit.credential === credential && Date.now() - hit.at < entityTtlFor(hit.entity)) {
+      note("cache-hit", "core", "GET", normalizeRoute(key, "github"), "ok", undefined)
+      return hit.entity
+    }
+    const pending = entityPending.get(pendingKey)
+    if (pending) {
+      note("shared", "core", "GET", normalizeRoute(key, "github"), "ok", undefined)
+      const shared = await pending
+      replay(shared.signals)
+      return shared.entity
+    }
+    const signals: QuotaSignal[] = []
+    // The load's own collector is captured in the shared promise; every caller
+    // replays those signals into its own operation collector.
+    const promise = withQuotaCollector(async (): Promise<CachedResult> => {
+      const epoch = repositoryEpoch(repo)
+      const entity = await load()
+      if (epoch !== repositoryEpoch(repo)) return { entity: undefined, signals }
+      // A quota-suppressed partial result is never a successful cache entry.
+      if (signals.length === 0) cache.set(key, { at: Date.now(), entity, credential })
+      return { entity, signals }
+    }, signals)
+    entityPending.set(pendingKey, promise)
+    const result = await promise.finally(() => {
+      if (entityPending.get(pendingKey) === promise) entityPending.delete(pendingKey)
+    })
+    replay(result.signals)
+    if (result.entity !== undefined) return result.entity
+    // Invalidated by a concurrent write: retry under the new generation.
+    if (retries <= 0) return undefined
+    retries--
+  }
 }
 
 /** run id → PR numbers. An association learned once is a fact forever. */
@@ -727,7 +999,8 @@ const loadReviews = async (repo: RepoRef, number: number, auth: Auth): Promise<R
       all.push(...rows)
       if (rows.length < 100) return { reviews: all, complete: true }
     }
-  } catch {
+  } catch (cause) {
+    signalRateLimit(cause)
     // Fall through with whatever was read; incomplete either way.
   }
   return { reviews: all.length > 0 ? all : undefined, complete: false }
@@ -772,7 +1045,7 @@ const pullsForBranch = async (repo: RepoRef, branch: string, auth: Auth, retries
   )
   if (epoch !== repositoryEpoch(repo))
     return retries > 0 ? pullsForBranch(repo, branch, auth, retries - 1) : []
-  const prs = (pulls ?? []).map((pull) => toPullEntity(repo, pull))
+  const prs = (pulls ?? []).map((pull) => ({ ...toPullEntity(repo, pull), associationOnly: true as const }))
   branchPullsCache.set(key, { at: Date.now(), prs })
   return prs
 }
@@ -785,7 +1058,10 @@ export const runEntity = async (repo: RepoRef, run: RunJson, auth: Auth, withChe
     const jobs = await request<JobsJson>(
       `/repos/${repo.owner}/${repo.repo}/actions/runs/${run.id}/jobs?per_page=20`,
       auth,
-    ).catch(() => undefined)
+    ).catch((error: unknown) => {
+      if (error instanceof RateLimitError) throw error
+      return undefined
+    })
     checks = (jobs?.jobs ?? []).slice(0, 12).map((job) => ({ name: job.name, status: checkStatus(job) }))
   }
   return {
@@ -912,13 +1188,21 @@ const tokenFrom = (credential: Credential.Value | undefined): string | undefined
 /** The uncached branch-runs fan-out. Called only through branchRunsCache, so
  * every window polling the same branch shares one set of REST calls. */
 const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries = 2): Promise<BranchRunsResult> => {
+  const credential = credentialAlias(activeTelemetry(), await auth())
   const epoch = repositoryEpoch(repo)
   // Runs and PRs are independent: a failing runs list must not lose the
   // branch PRs (the pill), and vice versa.
-  const runs = await request<{ workflow_runs: readonly RunJson[] }>(
-    `/repos/${repo.owner}/${repo.repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=8`,
-    auth,
-  ).catch(() => undefined)
+  let runs: { workflow_runs: readonly RunJson[] } | undefined
+  try {
+    runs = await request<{ workflow_runs: readonly RunJson[] }>(
+      `/repos/${repo.owner}/${repo.repo}/actions/runs?branch=${encodeURIComponent(branch)}&per_page=8`,
+      auth,
+    )
+  } catch (error) {
+    if (error instanceof RateLimitError)
+      return { runs: [], prs: [], unavailable: unavailable(armCooldown(error)) }
+    runs = undefined
+  }
   // A failed runs request (e.g. 404 on a private repo without access) is
   // swallowed by request() as undefined, which is otherwise
   // indistinguishable from a branch with no runs. Log the failure; an
@@ -931,39 +1215,42 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
   const repoKey = repositoryCacheKey(repo)
   const cachedRunKeys = new Set(
     [...cache.entries()]
-      .filter(([, entry]) => entry.entity?.kind === "run" && Date.now() - entry.at < entityTtlFor(entry.entity))
+      .filter(([, entry]) => entry.entity?.kind === "run" && entry.credential === credential && Date.now() - entry.at < entityTtlFor(entry.entity))
       .map(([key]) => key),
   )
+  let limited: RateLimitError | undefined
   const runEntities = (
     await Promise.all(
       (runs?.workflow_runs ?? []).map((run) => {
         const cachedRun = directRunKeys(repoKey, run.id)
-          .map((key) => (cachedRunKeys.has(key) ? cache.get(key)?.entity : undefined))
+          .map((key) => {
+            const hit = cache.get(key)
+            return cachedRunKeys.has(key) && hit?.credential === credential ? hit.entity : undefined
+          })
           .find((entity): entity is RunEntity => entity?.kind === "run")
         const withChecks = shouldFetchBranchJobs(repoKey, run.id, cachedRunKeys)
         return runEntity(repo, run, auth, withChecks)
           .then((fresh) => withCachedChecks(fresh, cachedRun))
-          .catch(() => undefined)
+          .catch((error: unknown) => {
+            if (error instanceof RateLimitError) limited ??= error
+            return undefined
+          })
       }),
     )
   ).filter((entity): entity is RunEntity => entity !== undefined)
+  if (limited) return { runs: [], prs: [], unavailable: unavailable(armCooldown(limited)) }
   // Branch runs are push-triggered: their pull_requests array comes back empty,
   // so query the branch's open PRs and let the GUI associate by head SHA.
-  const pulls = await pullsForBranch(repo, branch, auth).catch(() => [] as PullEntity[])
-  const prs = await Promise.all(pulls.map(async (pull) => {
-    if (!shouldLoadStatusChecks(pull)) return branchPullSnapshot(pull, undefined, undefined)
-    // The pulls list endpoint is association-only and omits mergeability and
-    // review details. Prefer the cached `/pulls/{number}` entity so this
-    // branch-run result cannot overwrite richer hydration in the GUI.
-    const detailed = await cached(
-      `${repositoryCacheKey(repo)}#pr${pull.number}`,
-      repo,
-      () => hydratePull(repo, pull.number, auth),
-    ).catch(() => undefined)
-    const detailedPull = detailed?.kind === "pr" ? detailed : undefined
-    const fallbackChecks = detailedPull ? undefined : await loadStatusChecks(repo, pull.headSha, auth)
-    return branchPullSnapshot(pull, detailedPull, fallbackChecks)
-  }))
+  const pulls = await pullsForBranch(repo, branch, auth).catch((error: unknown) => {
+    if (error instanceof RateLimitError) limited ??= error
+    return [] as PullEntity[]
+  })
+  if (limited) return { runs: [], prs: [], unavailable: unavailable(armCooldown(limited)) }
+  // Branch-listed PRs are association-only: a full detail fan-out (pull,
+  // reviews, statuses, threads) here duplicates hydration and is thrown away
+  // in the GUI whenever a direct identity is hydrated. Return list rows and
+  // let promotion to a display/armed identity request the detail.
+  const prs = pulls.map((pull) => branchPullSnapshot(pull, undefined, undefined))
   if (epoch !== repositoryEpoch(repo))
     return retries > 0 ? loadBranchRuns(repo, branch, auth, retries - 1) : { runs: [], prs: [] }
   return { runs: runEntities, prs }
@@ -978,18 +1265,25 @@ export const github: SourceProvider = {
   auth: (ctx) => resolveToken(ctx as Plugin.Context),
 
   mergeSettings: async (repo, auth) => {
+    if (cooldownGate("core", await auth())) return undefined
     const json = await loadRepoMetadata(repo, auth)
     return json ? mergeMethods(json) : undefined
   },
 
   canonicalRepo: async (repo, auth) => {
+    if (cooldownGate("core", await auth())) return undefined
     const json = await loadRepoMetadata(repo, auth)
     if (!json?.full_name) return undefined
     return repoFromFullName(json.full_name, repo)
   },
 
-  hydrate: async (refs, _sessionRepo, auth) => {
-    const resolved = tokenAuth(await auth())
+  hydrate: async (refs, _sessionRepo, auth) => withQuotaCollector(async () => {
+    let quotaFailure: RateLimitError | undefined
+    const token = await auth()
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { entities: [], unresolved: refs.map((ref) => ({ ...ref })), unavailable: suppressed }
+    const resolved = tokenAuth(token)
+    const credential = credentialAlias(activeTelemetry(), token)
     const unique = new Map<string, Ref & { repo: RepoRef }>()
     for (const ref of refs) unique.set(`${ref.repo.owner}/${ref.repo.repo}#${ref.number}`, ref)
     const epochs = new Map<string, number>()
@@ -1003,6 +1297,8 @@ export const github: SourceProvider = {
             `${repositoryCacheKey(ref.repo)}#${ref.kind ?? "any"}${ref.number}`,
             ref.repo,
             () => hydrateOne(ref, resolved),
+            2,
+            credential,
           )
           return { ref, entity }
         } catch (cause) {
@@ -1011,6 +1307,10 @@ export const github: SourceProvider = {
           // so a PR pill survives a bad run ref. Keep the first cause for the
           // diagnostic footer — a bad token otherwise looks like a bad ref.
           error ??= cause instanceof Error ? cause.message : String(cause)
+          if (cause instanceof RateLimitError) {
+            quotaFailure ??= cause
+            error = cause.message
+          }
           return { ref, entity: undefined }
         }
       }),
@@ -1035,10 +1335,12 @@ export const github: SourceProvider = {
       if (!numbers) {
         const prs = await pullsForBranch(entity.repo, entity.headBranch, resolved).catch((cause: unknown) => {
           error ??= cause instanceof Error ? cause.message : String(cause)
+          if (cause instanceof RateLimitError) quotaFailure ??= cause
           return []
         })
         numbers = prs.map((pr) => pr.number)
-        runPullsCache.set(runKey, numbers)
+        // A suppressed/failed lookup must not become a permanent association.
+        if (numbers.length > 0) runPullsCache.set(runKey, numbers)
       }
       for (const number of numbers) {
         const key = `${entity.repo.owner}/${entity.repo.repo}#${number}`
@@ -1053,10 +1355,13 @@ export const github: SourceProvider = {
             `${repositoryCacheKey(ref.repo)}#pr${ref.number}`,
             ref.repo,
             () => hydratePull(ref.repo, ref.number, resolved),
+            2,
+            credential,
           )
           return { entity }
         } catch (cause) {
           error ??= cause instanceof Error ? cause.message : String(cause)
+          if (cause instanceof RateLimitError) quotaFailure ??= cause
           return { entity: undefined }
         }
       }),
@@ -1066,16 +1371,29 @@ export const github: SourceProvider = {
     const staleRepos = new Set(
       [...epochs].filter(([key, epoch]) => (repositoryEpochs.get(key) ?? 0) !== epoch).map(([key]) => key),
     )
-    if (staleRepos.size === 0) return { entities, unresolved, error }
+    const collected = collectedQuota()[0]
+    const quota = quotaFailure
+      ? unavailable(quotaFailure)
+      : collected
+        ? { unavailable: true as const, reason: collected.reason, retryAfter: collected.retryAfter }
+        : undefined
+    if (staleRepos.size === 0)
+      return {
+        entities,
+        unresolved,
+        ...(error !== undefined ? { error } : {}),
+        ...(quota ? { unavailable: quota } : {}),
+      }
     return {
       entities: entities.filter((entity) => !staleRepos.has(repositoryCacheKey(entity.repo))),
       unresolved: [
         ...unresolved,
         ...[...unique.values()].filter((ref) => staleRepos.has(repositoryCacheKey(ref.repo))),
       ],
-      error,
+      ...(error !== undefined ? { error } : {}),
+      ...(quota ? { unavailable: quota } : {}),
     }
-  },
+  }),
   branchRuns: async (repo, branch, auth) => {
     let token: string | undefined
     try {
@@ -1083,33 +1401,130 @@ export const github: SourceProvider = {
     } catch {
       return { runs: [], prs: [] }
     }
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { runs: [], prs: [], unavailable: suppressed }
     if (branchRunsCache.size >= BRANCH_RUNS_CACHE_MAX_ENTRIES) {
       const oldest = branchRunsCache.keys().next().value
       if (oldest) branchRunsCache.delete(oldest)
     }
-    return cachedPromise(
+    const key = branchRunsCacheKey(repo, branch, token)
+    const result = await cachedPromise(
       branchRunsCache,
-      branchRunsCacheKey(repo, branch, token),
+      key,
       BRANCH_RUNS_TTL_MS,
       () => loadBranchRuns(repo, branch, tokenAuth(token)),
     )
+    if (result.unavailable) branchRunsCache.delete(key)
+    return result
   },
 
-  merge: async (repo, number, method, expectedHeadSha, auth) => {
+  discoverRunIds: async (repo, headSha, auth) => {
+    const token = await auth()
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { runIds: [], complete: false, unavailable: suppressed }
+    const resolved = tokenAuth(token)
+    const runIds: number[] = []
+    try {
+      for (let page = 1; page <= 3; page++) {
+        const result = await request<{ workflow_runs: readonly RunJson[] }>(
+          `/repos/${repo.owner}/${repo.repo}/actions/runs?head_sha=${encodeURIComponent(headSha)}&per_page=20&page=${page}`,
+          resolved,
+        )
+        if (!result) return { runIds: [], complete: false }
+        const rows = result.workflow_runs.filter((run) => run.head_sha === headSha)
+        runIds.push(...rows.map((run) => run.id))
+        // Page completion comes from the API page size, not from the count
+        // after filtering by head SHA.
+        if (result.workflow_runs.length < 20) return { runIds, complete: true }
+      }
+      return { runIds, complete: false }
+    } catch (error) {
+      if (error instanceof RateLimitError) return { runIds: [], complete: false, unavailable: unavailable(armCooldown(error)) }
+      return { runIds: [], complete: false }
+    }
+  },
+
+  /** Fresh, uncached reads for one armed merge attempt. A display result can
+   * never satisfy this path: detail, reviews, checks and threads are all read
+   * now, and only a read observed for this attempt is returned. */
+  mergeEvidence: async (repo, number, requiredRunIds, auth) => {
+    const generation = repositoryEpoch(repo)
+    const token = await auth()
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { runs: [], missingRunIds: [...requiredRunIds], generation, unavailable: suppressed }
+    const resolved = tokenAuth(token)
+    try {
+      const pull = await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved)
+      if (!pull) return { runs: [], missingRunIds: [...requiredRunIds], generation }
+      const entity = toPullEntity(repo, pull)
+      const open = entity.state === "open"
+      const [reviews, checks, threads, runs] = await Promise.all([
+        loadReviews(repo, number, resolved),
+        open && shouldLoadStatusChecks(entity)
+          ? fetchStatusChecks(repo, pull.head.sha, token).then((raw) =>
+              combineStatusCheckResults(pull.head.sha, raw.statuses, raw.checkRuns, shouldPreferCompletedOverQueued(entity.mergeState ?? null)))
+          : Promise.resolve(undefined),
+        open && entity.nodeId ? loadUnresolvedThreads(entity.nodeId, resolved) : Promise.resolve(undefined),
+        Promise.all(requiredRunIds.map(async (id) => {
+          const run = await request<RunJson>(`/repos/${repo.owner}/${repo.repo}/actions/runs/${id}`, resolved)
+          // A required run from another head is not evidence for this head.
+          return run && run.head_sha === pull.head.sha ? runEntity(repo, run, resolved, false) : undefined
+        })),
+      ])
+      return {
+        pull: {
+          ...entity,
+          reviewState: reviews.reviews ? reviewState(reviews.reviews) : null,
+          ...(reviews.complete ? {} : { reviewsIncomplete: true }),
+          ...(checks ? { statusChecks: checks } : {}),
+          ...(threads !== undefined ? { unresolvedThreads: threads } : {}),
+        },
+        runs: runs.filter((run): run is RunEntity => run !== undefined),
+        missingRunIds: requiredRunIds.filter((id) => !runs.some((run) => run?.id === id)),
+        generation,
+      }
+    } catch (error) {
+      if (error instanceof RateLimitError) return { runs: [], missingRunIds: [...requiredRunIds], generation, unavailable: unavailable(armCooldown(error)) }
+      throw error
+    }
+  },
+
+  merge: async (repo, number, method, expectedHeadSha, auth, beforePut) => {
     const token = await auth()
     const resolved = tokenAuth(token)
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { merged: false, unavailable: suppressed }
+    if (beforePut && !beforePut(repositoryEpoch(repo))) return { merged: false, message: "arm superseded before dispatch" }
+    const gate = fetchGate("core", token)
+    if (gate.blocked) return { merged: false, unavailable: unavailable(gate.blocked) }
+    const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, "github")
     const headers = {
       accept: "application/vnd.github+json",
       "user-agent": "muninn",
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     }
+    const started = Date.now()
     const merge = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, {
       method: "PUT",
       headers: { ...headers, "content-type": "application/json" },
       body: JSON.stringify({ sha: expectedHeadSha, merge_method: method }),
       signal: AbortSignal.timeout(20_000),
+    }).catch((error: unknown) => {
+      gate.release?.()
+      note("fetch", "core", "PUT", route, "error", token, { durationMs: Date.now() - started })
+      throw error
     })
+    gate.release?.()
+    const durationMs = Date.now() - started
+    const observed = quotaObservation(merge.headers)
+    noteQuota(merge.headers, token, "core")
     if (!merge.ok) {
+      const limited = merge.status === 429 || (merge.status === 403 && (observed.remaining === 0 || merge.headers.get("retry-after")))
+      note("fetch", "core", "PUT", route, limited ? "rate-limited" : "error", token, { durationMs, ...observed })
+      if (limited) {
+        const error = new RateLimitError("core", observed.reset, retrySeconds(merge.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
+        return { merged: false, unavailable: unavailable(armCooldown(error)) }
+      }
       const detail = await merge.json().catch(() => ({ message: merge.statusText }))
       const latest = merge.status === 409 || merge.status === 405
         ? await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved).catch(() => undefined)
@@ -1126,6 +1541,7 @@ export const github: SourceProvider = {
         ...(headChanged ? { headChanged: true } : {}),
       }
     }
+    note("fetch", "core", "PUT", route, "ok", token, { durationMs, ...observed })
     const outcome = mergeResponse(await merge.json().catch(() => undefined))
     if (!outcome.merged) return outcome
     invalidatePullCaches(repo, number)
@@ -1135,7 +1551,10 @@ export const github: SourceProvider = {
   /** Arms or disarms auto-merge — merge when CI is green and required reviews pass.
    * GraphQL-only on GitHub's side; needs the PR's node id. */
   setAutoMerge: async (repo, number, enable, method, auth) => {
-    const resolved = tokenAuth(await auth())
+    const token = await auth()
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { armed: false, unavailable: suppressed }
+    const resolved = tokenAuth(token)
     const pull = await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved)
     if (!pull?.node_id) return { armed: false, message: "pull request not found" }
     try {

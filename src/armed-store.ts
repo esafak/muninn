@@ -1,0 +1,255 @@
+/**
+ * Server-authoritative state for merge-when-ready. OpenCode's server plugin
+ * `ctx.storage` is durable and shared by every window; the GUI's `Store.global`
+ * is window state and is only a projection of this store.
+ */
+
+import type { Plugin } from "@opencode/plugin"
+import type { MergeMethod } from "./providers/types"
+import type { RepoRef } from "./model"
+
+export interface ArmRecord {
+  armID: string
+  repo: RepoRef
+  number: number
+  method: MergeMethod
+  /** Revision of the required-run set captured when the arm was made. */
+  requiredRev: number
+}
+
+export interface ArmPolicy {
+  waitForAllStatusChecks: boolean
+  requireApproval: boolean
+  requireResolvedThreads: boolean
+  mergeMethod: MergeMethod
+  rev: number
+}
+
+export interface RequiredRuns {
+  headSha: string
+  runIds: number[]
+  rev: number
+}
+
+export const DEFAULT_ARM_POLICY: ArmPolicy = {
+  waitForAllStatusChecks: true,
+  requireApproval: false,
+  requireResolvedThreads: false,
+  mergeMethod: "squash",
+  rev: 0,
+}
+
+const armKey = (repo: RepoRef, number: number): string =>
+  `arms/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+const requiredKey = (repo: RepoRef, number: number): string =>
+  `arms/required/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+const POLICY_KEY = "arms/policy"
+
+type JsonValue = Parameters<Plugin.Context["storage"]["set"]>[1]
+
+const compact = <T extends object>(value: T): JsonValue =>
+  Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as JsonValue
+
+/** Serializes every mutation of one repo/PR arm. An arm-ID comparison and the
+ * deletion it guards must happen inside the same boundary, or a re-arm between
+ * them can be deleted by a stale disarm. */
+const locks = new Map<string, Promise<unknown>>()
+export const withArmLock = async <T>(repo: RepoRef, number: number, mutate: () => Promise<T>): Promise<T> => {
+  const key = armKey(repo, number)
+  const prior = locks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  const chain = prior.then(() => gate)
+  locks.set(key, chain)
+  await prior
+  try {
+    return await mutate()
+  } finally {
+    release()
+    void chain.then(() => { if (locks.get(key) === chain) locks.delete(key) })
+  }
+}
+
+const isRepoRef = (value: unknown): value is RepoRef => {
+  if (!value || typeof value !== "object") return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.host === "string" && typeof candidate.owner === "string" && typeof candidate.repo === "string"
+}
+
+const isArm = (value: unknown): value is ArmRecord => {
+  if (!value || typeof value !== "object") return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.armID === "string" && isRepoRef(candidate.repo) &&
+    typeof candidate.number === "number" &&
+    typeof candidate.requiredRev === "number" &&
+    ["merge", "squash", "rebase"].includes(String(candidate.method))
+}
+
+export const readArms = async (ctx: Plugin.Context): Promise<ArmRecord[]> => {
+  const page = await ctx.storage.scan({ prefix: "arms/", limit: 1_000 })
+  const arms: ArmRecord[] = []
+  for (const entry of page.entries) {
+    if (entry.key === POLICY_KEY || entry.key.startsWith("arms/required/")) continue
+    if (isArm(entry.value)) arms.push(entry.value)
+  }
+  return arms
+}
+
+export const readArm = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<ArmRecord | undefined> => {
+  const value = await ctx.storage.get(armKey(repo, number))
+  return isArm(value) ? value : undefined
+}
+
+export const writeArm = async (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
+  withArmLock(arm.repo, arm.number, () => ctx.storage.set(armKey(arm.repo, arm.number), compact(arm)))
+
+export const updateArmRevision = async (
+  ctx: Plugin.Context,
+  arm: ArmRecord,
+  patch: Partial<Pick<ArmRecord, "requiredRev">>,
+): Promise<ArmRecord> =>
+  withArmLock(arm.repo, arm.number, async () => {
+    const value = await ctx.storage.get(armKey(arm.repo, arm.number))
+    // A disarm or re-arm between discovery and commit must win: never restore
+    // a captured arm record over a newer one.
+    if (!isArm(value) || value.armID !== arm.armID) return arm
+    const current: ArmRecord = value
+    const next = { ...current, ...patch }
+    await ctx.storage.set(armKey(arm.repo, arm.number), compact(next))
+    return next
+  })
+
+/** Atomic disarm: the arm-ID check and deletion share one mutation boundary. */
+export const disarmArm = async (ctx: Plugin.Context, repo: RepoRef, number: number, armID: string): Promise<boolean> =>
+  withArmLock(repo, number, async () => {
+    const value = await ctx.storage.get(armKey(repo, number))
+    if (!isArm(value) || value.armID !== armID) return false
+    await ctx.storage.remove(armKey(repo, number))
+    await ctx.storage.remove(requiredKey(repo, number))
+    return true
+  })
+
+export const removeArm = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<void> =>
+  withArmLock(repo, number, async () => {
+    await ctx.storage.remove(armKey(repo, number))
+    await ctx.storage.remove(requiredKey(repo, number))
+  })
+
+export const readPolicy = async (ctx: Plugin.Context): Promise<ArmPolicy> => {
+  const value = await ctx.storage.get(POLICY_KEY)
+  if (!value || typeof value !== "object") return DEFAULT_ARM_POLICY
+  const candidate = value as Record<string, unknown>
+  const method = ["merge", "squash", "rebase"].includes(String(candidate.mergeMethod))
+    ? candidate.mergeMethod as MergeMethod
+    : DEFAULT_ARM_POLICY.mergeMethod
+  return {
+    waitForAllStatusChecks: typeof candidate.waitForAllStatusChecks === "boolean" ? candidate.waitForAllStatusChecks : true,
+    requireApproval: typeof candidate.requireApproval === "boolean" ? candidate.requireApproval : false,
+    requireResolvedThreads: typeof candidate.requireResolvedThreads === "boolean" ? candidate.requireResolvedThreads : false,
+    mergeMethod: method,
+    rev: typeof candidate.rev === "number" ? candidate.rev : 0,
+  }
+}
+
+let policyWrites: Promise<unknown> = Promise.resolve()
+/** Policy updates and armed PUT dispatches share this boundary so a stricter
+ * policy cannot land between final authorization and the write. */
+export const withPolicyLock = async <T>(fn: () => Promise<T>): Promise<T> => {
+  const prior = policyWrites
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  policyWrites = prior.then(() => gate)
+  await prior
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
+}
+
+export const writePolicy = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
+  withPolicyLock(() => commitPolicy(ctx, next))
+
+const commitPolicy = async (ctx: Plugin.Context, policy: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> => {
+  const previous = await readPolicy(ctx)
+  if (
+    previous.waitForAllStatusChecks === policy.waitForAllStatusChecks &&
+    previous.requireApproval === policy.requireApproval &&
+    previous.requireResolvedThreads === policy.requireResolvedThreads &&
+    previous.mergeMethod === policy.mergeMethod
+  ) return previous
+  const next: ArmPolicy = { ...policy, rev: previous.rev + 1 }
+  await ctx.storage.set(POLICY_KEY, compact(next))
+  // Arms read the current policy on each fresh attempt; no per-arm rewrite.
+  return next
+}
+
+export const readRequiredRuns = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<RequiredRuns | undefined> => {
+  const value = await ctx.storage.get(requiredKey(repo, number))
+  if (!value || typeof value !== "object") return undefined
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.headSha !== "string" || !Array.isArray(candidate.runIds)) return undefined
+  return {
+    headSha: candidate.headSha,
+    runIds: candidate.runIds.filter((id): id is number => typeof id === "number"),
+    rev: typeof candidate.rev === "number" ? candidate.rev : 0,
+  }
+}
+
+/** Requirements only ever grow for one head; a GUI payload cannot shrink the
+ * server's set. A head change resets the set and bumps the revision. */
+export const mergeRequiredRuns = async (
+  ctx: Plugin.Context,
+  repo: RepoRef,
+  number: number,
+  headSha: string,
+  runIds: readonly number[],
+): Promise<RequiredRuns> => {
+  return withArmLock(repo, number, async () => {
+    const previous = await readRequiredRuns(ctx, repo, number)
+    const sameHead = previous?.headSha === headSha
+    const merged = [...new Set([...(sameHead ? previous?.runIds ?? [] : []), ...runIds])]
+      .filter((id) => Number.isSafeInteger(id))
+    // Identical content is idempotent: no revision bump, no spurious stall.
+    if (sameHead && merged.length === (previous?.runIds.length ?? 0) && merged.every((id, i) => id === previous?.runIds[i]))
+      return previous!
+    const next: RequiredRuns = { headSha, runIds: merged, rev: (previous?.rev ?? 0) + 1 }
+    await ctx.storage.set(requiredKey(repo, number), compact(next))
+    return next
+  })
+}
+
+/** Commits discovered requirements and the arm's revision under one boundary,
+ * conditional on the exact arm ID. A disarm/re-arm between discovery and
+ * commit cannot be overwritten by the stale attempt. */
+/** Caller must already hold the arm lock. */
+export const commitArmRequirementsLocked = async (
+  ctx: Plugin.Context,
+  repo: RepoRef,
+  number: number,
+  armID: string,
+  headSha: string,
+  runIds: readonly number[],
+): Promise<RequiredRuns | undefined> => {
+  const raw = await ctx.storage.get(armKey(repo, number))
+  if (!isArm(raw) || raw.armID !== armID) return undefined
+  const previous = await readRequiredRuns(ctx, repo, number)
+  const sameHead = previous?.headSha === headSha
+  const merged = [...new Set([...(sameHead ? previous?.runIds ?? [] : []), ...runIds])]
+    .filter((id) => Number.isSafeInteger(id))
+  const next: RequiredRuns = { headSha, runIds: merged, rev: (previous?.rev ?? 0) + 1 }
+  await ctx.storage.set(requiredKey(repo, number), compact(next))
+  const current: ArmRecord = raw
+  await ctx.storage.set(armKey(repo, number), compact({ ...current, requiredRev: next.rev }))
+  return next
+}
+
+export const commitArmRequirements = (
+  ctx: Plugin.Context,
+  repo: RepoRef,
+  number: number,
+  armID: string,
+  headSha: string,
+  runIds: readonly number[],
+): Promise<RequiredRuns | undefined> =>
+  withArmLock(repo, number, () => commitArmRequirementsLocked(ctx, repo, number, armID, headSha, runIds))

@@ -19,6 +19,78 @@ export const Ref = z.object({
   repo: RepoRef.optional(),
 })
 
+/** Correlation carried by every RPC that may reach a forge. Provider code
+ * reads it through AsyncLocalStorage; no provider import lives in the GUI. */
+export const Trace = z.object({
+  operation: z.string(),
+  trigger: z.enum(["poll", "message", "visibility", "explicit", "recovery"]),
+  cadence: z.enum(["normal", "fast", "single"]),
+  windowId: z.string().optional(),
+  sessionId: z.string().optional(),
+})
+
+export const Unavailable = z.object({
+  unavailable: z.literal(true),
+  reason: z.enum(["primary", "secondary"]),
+  retryAfter: z.number(),
+})
+
+const TelemetryRow = z.object({
+  kind: z.enum(["fetch", "cache-hit", "shared", "cooldown-skip", "quota"]),
+  at: z.number(),
+  provider: z.string(),
+  resource: z.string(),
+  method: z.string(),
+  route: z.string(),
+  outcome: z.enum(["ok", "not-found", "rate-limited", "error", "skipped"]),
+  durationMs: z.number().optional(),
+  limit: z.number().optional(),
+  used: z.number().optional(),
+  remaining: z.number().optional(),
+  reset: z.number().optional(),
+  credential: z.string().optional(),
+  operation: z.string().optional(),
+  trigger: z.string().optional(),
+  cadence: z.string().optional(),
+  windowId: z.string().optional(),
+  sessionId: z.string().optional(),
+})
+
+export const TelemetrySnapshot = z.object({
+  processId: z.number(),
+  providerInstanceId: z.string(),
+  startedAt: z.number(),
+  now: z.number(),
+  windowMinutes: z.number(),
+  counters: z.array(z.object({
+    provider: z.string(),
+    resource: z.string(),
+    method: z.string(),
+    route: z.string(),
+    trigger: z.string(),
+    cadence: z.string(),
+    kind: TelemetryRow.shape.kind,
+    outcome: TelemetryRow.shape.outcome,
+    count: z.number(),
+  })),
+  attribution: z.array(z.object({ windowId: z.string(), sessionId: z.string(), count: z.number() })),
+  overflow: z.number(),
+  detail: z.array(TelemetryRow),
+  evicted: z.number(),
+  coverage: z.number(),
+  quota: z.array(z.object({
+    provider: z.string(),
+    resource: z.string(),
+    credential: z.string().optional(),
+    limit: z.number().optional(),
+    used: z.number().optional(),
+    remaining: z.number().optional(),
+    reset: z.number().optional(),
+    at: z.number(),
+  })),
+  partial: z.boolean(),
+})
+
 export const Check = z.object({
   name: z.string(),
   status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]),
@@ -81,6 +153,8 @@ export const PullEntity = z.object({
   autoMerge: z.enum(["merge", "squash", "rebase"]).nullish(),
   statusChecks: StatusCheckSnapshot.optional(),
   reviewUrl: z.string().optional(),
+  /** Association-only rows from a branch listing carry no detail evidence. */
+  associationOnly: z.boolean().optional(),
 })
 
 export const Entity = z.discriminatedUnion("kind", [IssueEntity, PullEntity, RunEntity])
@@ -94,7 +168,7 @@ export const Muninn = Rpc.define({
   methods: {
     /** Resolves the session directory's forge repository, from `git remote`. */
     repo: {
-      input: z.object({ directory: z.string() }),
+      input: z.object({ directory: z.string(), trace: Trace.optional() }),
       output: z.object({
         provider: z.string().nullable(),
         repo: RepoRef.nullable(),
@@ -114,23 +188,29 @@ export const Muninn = Rpc.define({
     },
     /** Hydrates references into live entities; everything not hydrated is reported unresolved. */
     hydrate: {
-      input: z.object({ directory: z.string(), refs: z.array(Ref).max(64) }),
+      input: z.object({ directory: z.string(), refs: z.array(Ref).max(64), trace: Trace.optional() }),
       output: z.object({
         entities: z.array(Entity),
         unresolved: z.array(z.object({ number: z.number(), repo: RepoRef, kind: z.string().optional() })),
         /** First provider error (bad token, rate limit, transport). Diagnostic only. */
         error: z.string().optional(),
+        unavailable: Unavailable.optional(),
       }),
     },
     /** Recent CI runs of one branch: the standalone cards of the history panel. */
     branchRuns: {
-      input: z.object({ directory: z.string(), branch: z.string() }),
-      output: z.object({ runs: z.array(RunEntity), prs: z.array(PullEntity) }),
+      input: z.object({ directory: z.string(), branch: z.string(), trace: Trace.optional() }),
+      output: z.object({ runs: z.array(RunEntity), prs: z.array(PullEntity), unavailable: Unavailable.optional() }),
     },
     /** Build identity of the loaded server part, for the GUI's debug footer. */
     debug: {
       input: z.object({}),
       output: z.object({ server: z.string(), directory: z.string() }),
+    },
+    /** Read-only provider-neutral call telemetry for quota attribution. */
+    telemetry: {
+      input: z.object({ summary: z.boolean().optional() }),
+      output: TelemetrySnapshot,
     },
     /** Merge a pull request. `expectedHeadSha` guards against stale renders. */
     merge: {
@@ -139,6 +219,7 @@ export const Muninn = Rpc.define({
         number: z.number(),
         method: z.enum(["merge", "squash", "rebase"]),
         expectedHeadSha: z.string(),
+        trace: Trace.optional(),
       }),
       output: z.object({
         merged: z.boolean(),
@@ -146,6 +227,7 @@ export const Muninn = Rpc.define({
         headChanged: z.boolean().optional(),
         inFlight: z.boolean().optional(),
         alreadyHandled: z.boolean().optional(),
+        unavailable: Unavailable.optional(),
       }),
     },
     /** Check the exact local tree and head before a worktree can be removed. trackedOnly gives the canonical caller tracked-only cleanliness (branch/head-SHA validation unchanged); the removal caller omits it and keeps the strict all-files check. */
@@ -235,7 +317,45 @@ export const Muninn = Rpc.define({
         enable: z.boolean(),
         method: z.enum(["merge", "squash", "rebase"]),
       }),
-      output: z.object({ armed: z.boolean(), message: z.string().optional() }),
+      output: z.object({ armed: z.boolean(), message: z.string().optional(), unavailable: Unavailable.optional() }),
+    },
+    /** Server-authoritative arm consent. The GUI store is only a projection. */
+    arm: {
+      input: z.object({
+        directory: z.string(),
+        repo: RepoRef,
+        number: z.number(),
+        method: z.enum(["merge", "squash", "rebase"]),
+      }),
+      output: z.object({
+        armed: z.boolean(),
+        armID: z.string().optional(),
+        message: z.string().optional(),
+      }),
+    },
+    disarm: {
+      input: z.object({ directory: z.string(), repo: RepoRef, number: z.number(), armID: z.string() }),
+      output: z.object({ removed: z.boolean() }),
+    },
+    arms: {
+      input: z.object({}),
+      output: z.object({
+        entries: z.array(z.object({
+          repo: RepoRef,
+          number: z.number(),
+          method: z.enum(["merge", "squash", "rebase"]),
+          armID: z.string(),
+        })),
+      }),
+    },
+    setArmPolicy: {
+      input: z.object({
+        waitForAllStatusChecks: z.boolean(),
+        requireApproval: z.boolean(),
+        requireResolvedThreads: z.boolean(),
+        mergeMethod: z.enum(["merge", "squash", "rebase"]),
+      }),
+      output: z.object({ stored: z.boolean() }),
     },
   },
   events: {},

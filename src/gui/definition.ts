@@ -67,6 +67,7 @@ const Entity = Schema.Union([
     autoMerge: Schema.optional(Schema.NullOr(Schema.Literals(["merge", "squash", "rebase"]))),
     statusChecks: Schema.optional(StatusCheckSnapshot),
     reviewUrl: Schema.optional(Schema.String),
+    associationOnly: Schema.optional(Schema.Boolean),
   }),
 ])
 
@@ -181,6 +182,7 @@ export const definition = Plugin.define({
   i18n: {
     en: {
       "tab.title": "Muninn",
+      "command.apiTelemetry": "Copy API telemetry",
       "pill.title": "Session sources",
       "pill.linked": "linked",
       "empty.title": "No linked sources yet.",
