@@ -1665,8 +1665,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * auto-merge is never used. Arming confirms once; that consent carries. */
   const armPull = async (pull: PullEntity, enable: boolean): Promise<void> => {
     if (enable) {
-      const method = ctx.stores.settings.value.mergeMethod
-      const reviewNotice = pendingReviewNotice(pull, requireApproval())
+      const dialogPolicy = armPolicy()
+      const method = dialogPolicy.mergeMethod
+      const reviewNotice = pendingReviewNotice(pull, dialogPolicy.requireApproval)
       // The server executor is repo-scoped: it cannot safely pick a local
       // checkout. Do not promise branch cleanup or fast-forward for armed
       // merges; leave those to the user's explicit post-merge action.
@@ -1680,6 +1681,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         confirm: "Merge when ready",
       })
       if (!ok) return
+      if (JSON.stringify(armPolicy()) !== JSON.stringify(dialogPolicy)) {
+        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings changed while confirming; review and arm again.", variant: "error" })
+        return
+      }
       const current = session()
       const client = ctx.client
       // Never arm against a revision whose write outcome is unresolved or
@@ -1713,8 +1718,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             mergeMethod: server.mergeMethod,
           })
         }
-        publishArmPolicy(true)
-        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "Gate settings changed; retry once the confirmed policy settles.", variant: "error" })
+        // Recovery is read-only: never let a rejected arm rewrite the global
+        // gate from this window's snapshot. The settings effect owns writes.
+        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "Gate settings changed; review them and arm again.", variant: "error" })
         return
       }
       // Arm replies do not update the publisher's acknowledgement: a delayed
@@ -1799,8 +1805,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!next || policyDisposed) return
         desiredPolicy = undefined
         try {
-          const result = await client.rpc(Muninn).setArmPolicy(next)
+          const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
           if (policyDisposed) return
+          if (result.conflict) {
+            // A newer policy won: reconcile to the server revision and retry
+            // only the currently desired settings.
+            publishedRev = result.rev
+            publishedPolicy = ""
+            desiredPolicy = armPolicy()
+            continue
+          }
           publishedPolicy = JSON.stringify(next)
           publishedRev = result.rev
           policyAttempts = 0

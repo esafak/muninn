@@ -372,8 +372,10 @@ export const Muninn = Rpc.define({
         requireApproval: z.boolean(),
         requireResolvedThreads: z.boolean(),
         mergeMethod: z.enum(["merge", "squash", "rebase"]),
+        /** The revision this window last acknowledged; a stale write is rejected. */
+        expectedRev: z.number(),
       }),
-      output: z.object({ stored: z.boolean(), rev: z.number() }),
+      output: z.object({ stored: z.boolean(), rev: z.number(), conflict: z.boolean() }),
     },
   },
   events: {},

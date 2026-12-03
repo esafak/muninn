@@ -145,6 +145,10 @@ export const withPolicyLock = async <T>(fn: () => Promise<T>): Promise<T> => {
   }
 }
 
+/** Caller must already hold the policy lock. */
+export const writePolicyLocked = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
+  commitPolicy(ctx, next)
+
 export const writePolicy = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
   withPolicyLock(() => commitPolicy(ctx, next))
 

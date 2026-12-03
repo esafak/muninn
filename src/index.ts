@@ -25,7 +25,7 @@ import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
 import { createArmedScheduler } from "./armed-scheduler"
-import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, withPolicyLock, writeArm, writePolicy } from "./armed-store"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, withPolicyLock, writeArm, writePolicy, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
@@ -357,15 +357,21 @@ export default Plugin.define({
           rev: policy.rev,
         }
       },
-      setArmPolicy: async (input) => {
-        const committed = await writePolicy(ctx, {
-          waitForAllStatusChecks: input.waitForAllStatusChecks,
-          requireApproval: input.requireApproval,
-          requireResolvedThreads: input.requireResolvedThreads,
-          mergeMethod: input.mergeMethod,
-        })
-        return { stored: true, rev: committed.rev }
-      },
+      setArmPolicy: async (input) =>
+        withPolicyLock(async () => {
+          const stored = await hasPolicy(ctx).catch(() => false)
+          const current = await readPolicy(ctx).catch(() => undefined)
+          if (!current) return { stored: false, rev: input.expectedRev, conflict: true }
+          if (stored && current.rev !== input.expectedRev)
+            return { stored: false, rev: current.rev, conflict: true }
+          const committed = await writePolicyLocked(ctx, {
+            waitForAllStatusChecks: input.waitForAllStatusChecks,
+            requireApproval: input.requireApproval,
+            requireResolvedThreads: input.requireResolvedThreads,
+            mergeMethod: input.mergeMethod,
+          })
+          return { stored: true, rev: committed.rev, conflict: false }
+        }),
       arms: async () => ({ entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
         repo: entry.repo,
         number: entry.number,
