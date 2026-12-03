@@ -1164,6 +1164,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         schedulePollAt(POLL_NORMAL_MS)
         return
       }
+      // Retry an unacknowledged gate policy on the timer, independent of
+      // hydration success or a settings change.
+      if (publishedPolicy === "") publishArmPolicy()
       const current = session()
       if (current) {
         const cadence: TraceCadence = ms <= POLL_FAST_MS ? "fast" : "normal"
@@ -1679,22 +1682,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!ok) return
       const current = session()
       const client = ctx.client
-      const policy = armPolicy()
       const result = current && client
         ? await client.rpc(Muninn).arm({
             directory: current.directory,
             repo: pull.repo,
             number: pull.number,
             method,
-            policy,
-          }).catch((): { armed: boolean; armID?: string; policy?: ArmPolicyInput } => ({ armed: false }))
+            policyRev: publishedRev,
+          }).catch((): { armed: boolean; armID?: string; policyRev?: number; policy?: ArmPolicyInput } => ({ armed: false }))
         : { armed: false }
       if (!result.armed) {
-        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "The server could not record this arm; nothing was scheduled.", variant: "error" })
+        publishArmPolicy()
+        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "The gate policy changed or is not yet confirmed; retry after it settles.", variant: "error" })
         return
       }
-      // Acknowledge only the exact policy the server committed with this arm.
-      publishedPolicy = JSON.stringify(result.policy ?? policy)
+      // Acknowledge only the exact policy revision the server bound to the arm.
+      if (result.policyRev !== undefined) publishedRev = result.policyRev
+      if (result.policy) publishedPolicy = JSON.stringify(result.policy)
       ctx.stores.armed.update((draft) => {
         if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
           draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
@@ -1742,12 +1746,28 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     mergeMethod: ctx.stores.settings.value.mergeMethod,
   })
   let publishedPolicy = ""
+  let publishedRev = 0
   let desiredPolicy: ArmPolicyInput | undefined
   let policyWrite: Promise<void> | undefined
+  let policyRetry: ReturnType<typeof setTimeout> | undefined
+  let policyAttempts = 0
+  const schedulePolicyRetry = (): void => {
+    if (policyRetry) clearTimeout(policyRetry)
+    const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
+    policyAttempts++
+    policyRetry = setTimeout(() => {
+      policyRetry = undefined
+      publishArmPolicy()
+    }, delay)
+  }
   const publishArmPolicy = () => {
     const client = ctx.client
     if (!client) return
     const policy = armPolicy()
+    if (policyRetry) {
+      clearTimeout(policyRetry)
+      policyRetry = undefined
+    }
     if (JSON.stringify(policy) === publishedPolicy && !policyWrite) return
     desiredPolicy = policy
     if (policyWrite) return
@@ -1757,22 +1777,27 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!next) return
         desiredPolicy = undefined
         try {
-          await client.rpc(Muninn).setArmPolicy(next)
+          const result = await client.rpc(Muninn).setArmPolicy(next)
           publishedPolicy = JSON.stringify(next)
+          publishedRev = result.rev
+          policyAttempts = 0
         } catch {
           // Unknown outcome: the write may have committed with a lost reply.
-          // Reset so the next refresh resends the last desired value.
+          // Retry the latest desired value with bounded backoff, regardless
+          // of hydration or another settings change.
           publishedPolicy = ""
           ctx.toast.show({
             title: "Gate settings not confirmed",
-            description: "Muninn will retry on the next refresh; existing arms use the last confirmed server policy.",
+            description: "Muninn will retry; existing arms use the last confirmed server policy.",
             variant: "default",
           })
+          schedulePolicyRetry()
           return
         }
       }
     })().finally(() => { policyWrite = undefined })
   }
+  onCleanup(() => { if (policyRetry) clearTimeout(policyRetry) })
   // Gate settings are published as soon as they change, independent of
   // hydration success or a superseded refresh.
   createEffect(() => {

@@ -326,16 +326,12 @@ export const Muninn = Rpc.define({
         repo: RepoRef,
         number: z.number(),
         method: z.enum(["merge", "squash", "rebase"]),
-        policy: z.object({
-          waitForAllStatusChecks: z.boolean(),
-          requireApproval: z.boolean(),
-          requireResolvedThreads: z.boolean(),
-          mergeMethod: z.enum(["merge", "squash", "rebase"]),
-        }),
+        policyRev: z.number(),
       }),
       output: z.object({
         armed: z.boolean(),
         armID: z.string().optional(),
+        policyRev: z.number().optional(),
         policy: z.object({
           waitForAllStatusChecks: z.boolean(),
           requireApproval: z.boolean(),
@@ -367,7 +363,7 @@ export const Muninn = Rpc.define({
         requireResolvedThreads: z.boolean(),
         mergeMethod: z.enum(["merge", "squash", "rebase"]),
       }),
-      output: z.object({ stored: z.boolean() }),
+      output: z.object({ stored: z.boolean(), rev: z.number() }),
     },
   },
   events: {},

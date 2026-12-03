@@ -25,7 +25,7 @@ import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
 import { createArmedScheduler } from "./armed-scheduler"
-import { disarmArm, mergeRequiredRuns, readArms, readPolicy, writeArm, writePolicy } from "./armed-store"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, withPolicyLock, writeArm, writePolicy } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
@@ -316,40 +316,45 @@ export default Plugin.define({
       telemetry: async (input) => telemetrySnapshot(telemetry, Date.now(), input.summary === true),
       arm: async (input) => {
         const armID = randomUUID()
-        // Commit the gate policy before acknowledging consent: no arm may run
-        // against a policy the server has not durably accepted.
-        const policy = await writePolicy(ctx, input.policy).catch(() => undefined)
-        if (!policy) return { armed: false, message: "server gate policy unavailable" }
-        // Establish an empty same-head requirement now; the scheduler fills it
-        // from verified evidence without any window or caller payload.
-        const required = await mergeRequiredRuns(ctx, input.repo, input.number, "", [])
-        await writeArm(ctx, {
-          armID,
-          repo: input.repo,
-          number: input.number,
-          method: input.method,
-          requiredRev: required.rev,
+        // Arming never rewrites the global policy. Under the policy lock, the
+        // caller's acknowledged revision must still be the committed one; a
+        // stale snapshot is rejected instead of weakening every arm.
+        return withPolicyLock(async () => {
+          if (!await hasPolicy(ctx).catch(() => false)) return { armed: false, message: "gate policy not yet confirmed" }
+          const policy = await readPolicy(ctx).catch(() => undefined)
+          if (!policy || policy.rev !== input.policyRev) return { armed: false, message: "gate policy changed; retry arming" }
+          // Establish an empty same-head requirement now; the scheduler fills it
+          // from verified evidence without any window or caller payload.
+          const required = await mergeRequiredRuns(ctx, input.repo, input.number, "", [])
+          await writeArm(ctx, {
+            armID,
+            repo: input.repo,
+            number: input.number,
+            method: input.method,
+            requiredRev: required.rev,
+          })
+          return {
+            armed: true,
+            armID,
+            policyRev: policy.rev,
+            policy: {
+              waitForAllStatusChecks: policy.waitForAllStatusChecks,
+              requireApproval: policy.requireApproval,
+              requireResolvedThreads: policy.requireResolvedThreads,
+              mergeMethod: policy.mergeMethod,
+            },
+          }
         })
-        return {
-          armed: true,
-          armID,
-          policy: {
-            waitForAllStatusChecks: policy.waitForAllStatusChecks,
-            requireApproval: policy.requireApproval,
-            requireResolvedThreads: policy.requireResolvedThreads,
-            mergeMethod: policy.mergeMethod,
-          },
-        }
       },
       disarm: async (input) => ({ removed: await disarmArm(ctx, input.repo, input.number, input.armID) }),
       setArmPolicy: async (input) => {
-        await writePolicy(ctx, {
+        const committed = await writePolicy(ctx, {
           waitForAllStatusChecks: input.waitForAllStatusChecks,
           requireApproval: input.requireApproval,
           requireResolvedThreads: input.requireResolvedThreads,
           mergeMethod: input.mergeMethod,
         })
-        return { stored: true }
+        return { stored: true, rev: committed.rev }
       },
       arms: async () => ({ entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
         repo: entry.repo,
