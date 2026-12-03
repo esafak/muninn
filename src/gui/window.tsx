@@ -1841,10 +1841,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         try {
           const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
           if (policyDisposed) return
+          if (result.error) {
+            // Storage was unreadable, not a policy divergence: retry the same
+            // write against the same expected revision with bounded backoff.
+            publishedPolicy = ""
+            schedulePolicyRetry()
+            return
+          }
           if (result.conflict) {
-            // Block writes until the committed policy is known: neither an
-            // unreadable store nor a newer policy may be overwritten by this
-            // window's snapshot.
+            // A genuinely newer policy wins. Block writes until it is known.
             publishedRev = result.rev
             publishedPolicy = ""
             policyBlocked = true
