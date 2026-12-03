@@ -1821,6 +1821,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       mergeMethod: server.mergeMethod,
     })
     if (JSON.stringify(armPolicy()) !== publishedPolicy) {
+      // This ends the failure streak; a later unblocked streak starts at 1s.
+      policyAttempts = 0
       policyBlocked = true
       ctx.toast.show({
         title: "Gate settings changed elsewhere",
@@ -1872,6 +1874,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             // A genuinely newer policy wins. Block writes until it is known.
             publishedRev = result.rev
             publishedPolicy = ""
+            policyAttempts = 0
             policyBlocked = true
             scheduleReconcile()
             return
