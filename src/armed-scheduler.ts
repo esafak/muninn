@@ -11,6 +11,7 @@ import {
   commitArmRequirements,
   commitArmRequirementsLocked,
   disarmArm,
+  needsRequirementRepair,
   withArmLock,
   withPolicyLock,
   readArm,
@@ -56,9 +57,11 @@ export const createArmedScheduler = (
     const soonest = Math.min(...deferredUntil.values(), Number.POSITIVE_INFINITY)
     const wait = Number.isFinite(soonest) ? Math.max(MIN_BACKOFF_MS, Math.min(TICK_MS, soonest - Date.now())) : TICK_MS
     timer = setTimeout(() => {
-      void tick().finally(() => {
-        if (!disposed) schedule()
-      })
+      void tick()
+        .catch((error: unknown) => console.warn("[muninn] armed scheduler tick failed", error))
+        .finally(() => {
+          if (!disposed) schedule()
+        })
     }, wait)
   }
 
@@ -86,26 +89,28 @@ export const createArmedScheduler = (
           const key = keyOf(stored)
           if ((deferredUntil.get(key) ?? 0) > Date.now()) continue
           deferredUntil.delete(key)
+          try {
           if (!await stillConsented(stored).catch(() => false)) continue
           const arm = await readArm(ctx, stored.repo, stored.number)
           if (!arm) continue
           let required = await readRequiredRuns(ctx, arm.repo, arm.number)
 
-          const evidence = await source.mergeEvidence(arm.repo, arm.number, required?.runIds ?? [], auth)
-          if (evidence.unavailable) {
-            deferredUntil.set(key, evidence.unavailable.retryAfter + 1_000)
+          // Outer probe is one fresh GET; full evidence is only fetched under
+          // the locks at dispatch.
+          const probe = await source.mergeHead(arm.repo, arm.number, auth)
+          if (probe.unavailable) {
+            deferredUntil.set(key, probe.unavailable.retryAfter + 1_000)
             continue
           }
-          const pull = evidence.pull
-          if (!pull) continue
+          if (!probe.headSha || !probe.state) continue
+          const pull = { headSha: probe.headSha, state: probe.state }
           if (pull.state === "merged" || pull.state === "closed") {
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }
 
           const head = pull.headSha
-          const missing = !required || required.headSha !== head
-          if (missing || required.rev !== arm.requiredRev) {
+          if (needsRequirementRepair(arm, required) || required!.headSha !== head) {
             // Establish or repair requirements from verified server evidence.
             // A complete empty discovery is authoritative and reaches the gate.
             const found = await discover(arm, head)
@@ -150,7 +155,8 @@ export const createArmedScheduler = (
               return { merged: false, message: "run set expanded" }
             }
             const recheck = await source.mergeEvidence(arm.repo, arm.number, currentRequired.runIds, auth)
-            if (recheck.unavailable || !recheck.pull || recheck.pull.headSha !== head)
+            if (recheck.unavailable) return { merged: false, unavailable: recheck.unavailable }
+            if (!recheck.pull || recheck.pull.headSha !== head)
               return { merged: false, message: "evidence changed" }
             const recheckReady = mergeReadyEvidence(recheck.pull, recheck.runs, currentPolicy.waitForAllStatusChecks, currentPolicy.requireApproval, currentPolicy.requireResolvedThreads)
             if (!mergeEvidenceSufficient(recheck.missingRunIds, recheckReady))
@@ -172,6 +178,12 @@ export const createArmedScheduler = (
             continue
           }
           deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+          } catch (error) {
+            // One broken arm (network blip, storage error) must not starve the
+            // others or reject the timer-owned promise.
+            console.warn("[muninn] armed scheduler arm failed", { key, error })
+            deferredUntil.set(key, Date.now() + TICK_MS)
+          }
         }
       })
     } finally {

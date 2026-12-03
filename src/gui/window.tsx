@@ -6,7 +6,6 @@ import { associate } from "../associate"
 import { messageBuckets, WIRE_REF_CAP, wireRefs } from "../extract"
 import type { TieredRef } from "../extract"
 import {
-  armedMergeEligible,
   commitDiscovery,
   createDiscoveryLedger,
   excludeCoveredRefs,
@@ -37,7 +36,7 @@ import {
 import { CUSTOM_PROVIDER, mergeProviderOptions, resolveCustomCommit } from "./provider-options"
 import { validateModelSyntax } from "../candidates/model-id"
 import type { ArmedEntry, Chain, Entity, PillReason, Pin, PullEntity, RepoRef, RunEntity, RunStatus } from "../model"
-import { chainTone, armedTargets, staleHeadRetryEligible, staleHeadEvidenceUsable, sessionAttemptCurrent, targetRefreshConfirmed, pillPick, pillDisplay, pillEligible, eligibilityProvenances, pillLeadOf, pinnedChain, pinForChain, rememberCreated, isFreshBaseSession, mergeDisplayState, mergeReady, mergeWhy, pendingReviewNotice, latestRun, pullForRun, pullsForRun, prConflicted, refKey, repoKey, entityKey } from "../model"
+import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, eligibilityProvenances, pillLeadOf, pinnedChain, pinForChain, rememberCreated, isFreshBaseSession, mergeDisplayState, mergeReady, mergeWhy, pendingReviewNotice, latestRun, pullForRun, pullsForRun, prConflicted, refKey, repoKey, entityKey } from "../model"
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
@@ -292,7 +291,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
   const mergeInFlight = new Set<string>()
   const serverBusyUntil = new Map<string, number>()
-  const rejectedHeadByPR = new Map<string, string>()
   const mergedAwaitingRefresh = new Map<string, number>()
   /** Still inside the post-merge confirm window; expired entries are dropped so
    * an open-after-merged retries instead of wedging until restart. */
@@ -305,7 +303,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
     return true
   }
-  const refreshedPullByPR = new Map<string, PullEntity>()
   let refreshGeneration = 0
   /** Coalescing for automatic recovery refreshes: an identical auto refresh
    * already pending skips instead of overlapping (each start resets meta.repo,
@@ -732,8 +729,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * Explicit refreshes (session change, user actions) hydrate the full discovery
    * set; polls and targeted retries hydrate only new live refs plus due retries —
    * output-tier discovery otherwise stays frozen (see hydration-policy). */
-  const refresh = async (input?: { target?: { repo: RepoRef; number: number }; full?: boolean; trigger?: TraceTrigger; cadence?: TraceCadence }): Promise<boolean> => {
-    const target = input?.target
+  const refresh = async (input?: { full?: boolean; trigger?: TraceTrigger; cadence?: TraceCadence }): Promise<boolean> => {
     const full = input?.full ?? false
     const trigger = input?.trigger ?? "explicit"
     const cadence = input?.cadence ?? "single"
@@ -750,8 +746,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const epoch = ++judgeEpoch
     const currentRefresh = () =>
       isRefreshCurrent(sessionAttemptCurrent(current, session()), generation, refreshGeneration)
-    const targetKey = target ? mergeKey(target.repo, target.number) : undefined
-    if (targetKey) refreshedPullByPR.delete(targetKey)
     setSessionReady(true)
     // Gate pills on this session before any network: identity is known up front.
     branchLoaded = false
@@ -796,12 +790,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         branchLoaded = true
 
         const found = refs()
-        const recoveryTargets = target
-          ? [target]
-          : ctx.stores.armed.value.entries.filter((entry) => rejectedHeadByPR.has(mergeKey(entry.repo, entry.number)))
-        const recoveryKeys = new Set(recoveryTargets.map((entry) => mergeKey(entry.repo, entry.number)))
-        for (const key of recoveryKeys) refreshedPullByPR.delete(key)
-        const recoveredPulls = new Map<string, PullEntity>()
+        const recoveryTargets: { repo: RepoRef; number: number }[] = []
         const requestedBase: TieredRef[] = [
           ...found,
           ...recoveryTargets.map((entry) => ({
@@ -826,7 +815,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           requested,
           recovery: recoveryTargets,
           creation: creationRefs,
-          ...(target ? { target: { repo: target.repo, number: target.number } } : {}),
           full,
           gen: generation,
           sessionRepo: repo,
@@ -837,8 +825,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // the same set rather than overwriting hydrate's.
         const freshKeys = new Set<string>()
         let hydrateError: string | undefined
-        let targetPull: PullEntity | undefined
-        let targetUnresolved = false
         const allEntities: Entity[] = []
         const allUnresolved: { number: number; repo?: RepoRef }[] = []
         if (sendList.length > 0) {
@@ -870,16 +856,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           allUnresolved.push(...completed.unresolved)
           for (const key of freshKeysFor(allEntities)) freshKeys.add(key)
           merge(allEntities)
-          for (const pull of allEntities.filter((entity): entity is PullEntity => entity.kind === "pr")) {
-            const key = mergeKey(pull.repo, pull.number)
-            if (recoveryKeys.has(key)) recoveredPulls.set(key, pull)
-          }
-          targetPull = allEntities.find(
-            (entity): entity is PullEntity => entity.kind === "pr" && targetKey === mergeKey(entity.repo, entity.number),
-          )
-          targetUnresolved = !!target && allUnresolved.some(
-            (ref) => ref.number === target.number && ref.repo !== undefined && repoKey(ref.repo) === repoKey(target.repo),
-          )
         }
         // Diagnostics split attempted/deferred/frozen/unresolved every refresh,
         // even when nothing was sent (all discovery frozen or backing off).
@@ -932,22 +908,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           branchRunsBranch = branch
           if (resumeInFlightBranch === branch) resumeInFlightBranch = undefined
           merge(branchPrs)
-          // Branch-listed runs are display/association only. Fresh evidence for
-          // a run comes solely from a successful direct hydration; once chained,
-          // the next safety batch requests it and an armed merge waits for that.
-          const directPrs = allEntities.filter((entity): entity is PullEntity => entity.kind === "pr")
-          for (const pull of branchPrs) {
-            if (!ordinary(pull)) continue
-            const key = mergeKey(pull.repo, pull.number)
-            if (recoveryKeys.has(key) && !recoveredPulls.has(key)) recoveredPulls.set(key, pull)
-          }
-          const branchTarget =
-            directPrs.find((pull) => targetKey === mergeKey(pull.repo, pull.number)) ??
-            branchPrs.find((pull) => targetKey === mergeKey(pull.repo, pull.number) && ordinary(pull))
-          if (branchTarget) {
-            targetPull = branchTarget
-            targetUnresolved = false
-          }
         }
         // Single publication point: accepted evidence for this operation, after
         // judgment and the final combined currency check below. Later stages
@@ -958,7 +918,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           resumeInFlightBranch = undefined
           return false
         }
-        for (const [key, pull] of recoveredPulls) refreshedPullByPR.set(key, pull)
         setMeta("error", hydrateError ?? null)
         await judgeFound(current.id, current.directory, found, epoch)
         // Re-verify after the async judgment (operation token included): a newer
@@ -984,16 +943,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             continue
           }
           removeArmsForPR(pull.repo, pull.number)
-          rejectedHeadByPR.delete(key)
           mergedAwaitingRefresh.delete(key)
         }
-        if (targetKey && targetPull) refreshedPullByPR.set(targetKey, targetPull)
         publishArmPolicy()
-        return !targetKey || targetRefreshConfirmed({
-          refreshSucceeded: true,
-          targetReturned: targetPull !== undefined,
-          targetUnresolved,
-        })
+        return true
       } catch (error) {
         // Reservation release already happened at the hydrate site (same op
         // token, idempotent); anything else failing here holds no reservations.
@@ -1738,12 +1691,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             repo: pull.repo,
             number: pull.number,
             method,
+            policy: armPolicy(),
           }).catch((): { armed: boolean; armID?: string } => ({ armed: false }))
         : { armed: false }
       if (!result.armed) {
         ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "The server could not record this arm; nothing was scheduled.", variant: "error" })
         return
       }
+      publishedPolicy = JSON.stringify(armPolicy())
       ctx.stores.armed.update((draft) => {
         if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
           draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
@@ -1766,7 +1721,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
     }
     removeArmsForPR(pull.repo, pull.number)
-    rejectedHeadByPR.delete(mergeKey(pull.repo, pull.number))
     const current = session()
     const client = ctx.client
     if (pull.autoMerge && current && client)
@@ -1779,20 +1733,49 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   /** Armed writes and required-run discovery are owned by the server. The GUI
    * only publishes gate policy and never fires a merge. */
+  type ArmPolicyInput = {
+    waitForAllStatusChecks: boolean
+    requireApproval: boolean
+    requireResolvedThreads: boolean
+    mergeMethod: "merge" | "squash" | "rebase"
+  }
+  const armPolicy = (): ArmPolicyInput => ({
+    waitForAllStatusChecks: waitForAllStatusChecks(),
+    requireApproval: requireApproval(),
+    requireResolvedThreads: requireResolvedThreads(),
+    mergeMethod: ctx.stores.settings.value.mergeMethod,
+  })
   let publishedPolicy = ""
+  let desiredPolicy: ArmPolicyInput | undefined
+  let policyWrite: Promise<void> | undefined
   const publishArmPolicy = () => {
     const client = ctx.client
     if (!client) return
-    const policy = {
-      waitForAllStatusChecks: waitForAllStatusChecks(),
-      requireApproval: requireApproval(),
-      requireResolvedThreads: requireResolvedThreads(),
-      mergeMethod: ctx.stores.settings.value.mergeMethod,
-    }
-    const signature = JSON.stringify(policy)
-    if (signature === publishedPolicy) return
-    publishedPolicy = signature
-    void client.rpc(Muninn).setArmPolicy(policy).catch(() => undefined)
+    const policy = armPolicy()
+    if (JSON.stringify(policy) === publishedPolicy && !policyWrite) return
+    desiredPolicy = policy
+    if (policyWrite) return
+    policyWrite = (async () => {
+      for (;;) {
+        const next = desiredPolicy
+        if (!next) return
+        desiredPolicy = undefined
+        try {
+          await client.rpc(Muninn).setArmPolicy(next)
+          publishedPolicy = JSON.stringify(next)
+        } catch {
+          // Unknown outcome: the write may have committed with a lost reply.
+          // Reset so the next refresh resends the last desired value.
+          publishedPolicy = ""
+          ctx.toast.show({
+            title: "Gate settings not confirmed",
+            description: "Muninn will retry on the next refresh; existing arms use the last confirmed server policy.",
+            variant: "default",
+          })
+          return
+        }
+      }
+    })().finally(() => { policyWrite = undefined })
   }
 
   // Diagnostics footer: the pills' full decision state, plus which builds are loaded.
@@ -1854,7 +1837,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       .join(", ")}`
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : ""
     const pullEvidence = pillPullDiagnostics(lead)
-    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}`
+    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`
   }
 
   /** The braille spinner frames for the pill's pending-merge indicator. The host

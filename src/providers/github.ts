@@ -1418,6 +1418,23 @@ export const github: SourceProvider = {
     return result
   },
 
+  /** One fresh detail GET for the outer armed probe. No reviews, statuses,
+   * threads or runs are fetched; the locked recheck remains authoritative. */
+  mergeHead: async (repo, number, auth) => {
+    const token = await auth()
+    const suppressed = cooldownGate("core", token)
+    if (suppressed) return { unavailable: suppressed }
+    try {
+      const pull = await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, tokenAuth(token))
+      if (!pull) return {}
+      const entity = toPullEntity(repo, pull)
+      return { headSha: entity.headSha, state: entity.state }
+    } catch (error) {
+      if (error instanceof RateLimitError) return { unavailable: unavailable(armCooldown(error)) }
+      throw error
+    }
+  },
+
   discoverRunIds: async (repo, headSha, auth) => {
     const token = await auth()
     const suppressed = cooldownGate("core", token)
@@ -1447,7 +1464,7 @@ export const github: SourceProvider = {
   /** Fresh, uncached reads for one armed merge attempt. A display result can
    * never satisfy this path: detail, reviews, checks and threads are all read
    * now, and only a read observed for this attempt is returned. */
-  mergeEvidence: async (repo, number, requiredRunIds, auth) => {
+  mergeEvidence: async (repo, number, requiredRunIds, auth) => withQuotaCollector(async () => {
     const generation = repositoryEpoch(repo)
     const token = await auth()
     const suppressed = cooldownGate("core", token)
@@ -1482,12 +1499,13 @@ export const github: SourceProvider = {
         runs: runs.filter((run): run is RunEntity => run !== undefined),
         missingRunIds: requiredRunIds.filter((id) => !runs.some((run) => run?.id === id)),
         generation,
+        ...(collectedQuota()[0] ? { unavailable: { unavailable: true as const, ...collectedQuota()[0]! } } : {}),
       }
     } catch (error) {
       if (error instanceof RateLimitError) return { runs: [], missingRunIds: [...requiredRunIds], generation, unavailable: unavailable(armCooldown(error)) }
       throw error
     }
-  },
+  }),
 
   merge: async (repo, number, method, expectedHeadSha, auth, beforePut) => {
     const token = await auth()

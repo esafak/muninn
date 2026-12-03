@@ -316,8 +316,10 @@ export default Plugin.define({
       telemetry: async (input) => telemetrySnapshot(telemetry, Date.now(), input.summary === true),
       arm: async (input) => {
         const armID = randomUUID()
-        const policy = await readPolicy(ctx).catch(() => undefined)
-        if (!policy) return { armed: false, message: "server arm state unavailable" }
+        // Commit the gate policy before acknowledging consent: no arm may run
+        // against a policy the server has not durably accepted.
+        const policy = await writePolicy(ctx, input.policy).catch(() => undefined)
+        if (!policy) return { armed: false, message: "server gate policy unavailable" }
         // Establish an empty same-head requirement now; the scheduler fills it
         // from verified evidence without any window or caller payload.
         const required = await mergeRequiredRuns(ctx, input.repo, input.number, "", [])

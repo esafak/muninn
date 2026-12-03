@@ -103,22 +103,6 @@ export const readArm = async (ctx: Plugin.Context, repo: RepoRef, number: number
 export const writeArm = async (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
   withArmLock(arm.repo, arm.number, () => ctx.storage.set(armKey(arm.repo, arm.number), compact(arm)))
 
-export const updateArmRevision = async (
-  ctx: Plugin.Context,
-  arm: ArmRecord,
-  patch: Partial<Pick<ArmRecord, "requiredRev">>,
-): Promise<ArmRecord> =>
-  withArmLock(arm.repo, arm.number, async () => {
-    const value = await ctx.storage.get(armKey(arm.repo, arm.number))
-    // A disarm or re-arm between discovery and commit must win: never restore
-    // a captured arm record over a newer one.
-    if (!isArm(value) || value.armID !== arm.armID) return arm
-    const current: ArmRecord = value
-    const next = { ...current, ...patch }
-    await ctx.storage.set(armKey(arm.repo, arm.number), compact(next))
-    return next
-  })
-
 /** Atomic disarm: the arm-ID check and deletion share one mutation boundary. */
 export const disarmArm = async (ctx: Plugin.Context, repo: RepoRef, number: number, armID: string): Promise<boolean> =>
   withArmLock(repo, number, async () => {
@@ -127,12 +111,6 @@ export const disarmArm = async (ctx: Plugin.Context, repo: RepoRef, number: numb
     await ctx.storage.remove(armKey(repo, number))
     await ctx.storage.remove(requiredKey(repo, number))
     return true
-  })
-
-export const removeArm = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<void> =>
-  withArmLock(repo, number, async () => {
-    await ctx.storage.remove(armKey(repo, number))
-    await ctx.storage.remove(requiredKey(repo, number))
   })
 
 export const readPolicy = async (ctx: Plugin.Context): Promise<ArmPolicy> => {
@@ -170,14 +148,22 @@ export const withPolicyLock = async <T>(fn: () => Promise<T>): Promise<T> => {
 export const writePolicy = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
   withPolicyLock(() => commitPolicy(ctx, next))
 
+export const policyEqual = (left: Omit<ArmPolicy, "rev">, right: Omit<ArmPolicy, "rev">): boolean =>
+  left.waitForAllStatusChecks === right.waitForAllStatusChecks &&
+  left.requireApproval === right.requireApproval &&
+  left.requireResolvedThreads === right.requireResolvedThreads &&
+  left.mergeMethod === right.mergeMethod
+
+export const hasPolicy = async (ctx: Plugin.Context): Promise<boolean> =>
+  (await ctx.storage.get(POLICY_KEY)) !== undefined
+
 const commitPolicy = async (ctx: Plugin.Context, policy: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> => {
+  const stored = await ctx.storage.get(POLICY_KEY)
   const previous = await readPolicy(ctx)
-  if (
-    previous.waitForAllStatusChecks === policy.waitForAllStatusChecks &&
-    previous.requireApproval === policy.requireApproval &&
-    previous.requireResolvedThreads === policy.requireResolvedThreads &&
-    previous.mergeMethod === policy.mergeMethod
-  ) return previous
+  // A missing record is distinct from explicitly stored defaults: the first
+  // write must be durable even when it equals the defaults, or arms would run
+  // against an unacknowledged gate.
+  if (stored !== undefined && policyEqual(previous, policy)) return previous
   const next: ArmPolicy = { ...policy, rev: previous.rev + 1 }
   await ctx.storage.set(POLICY_KEY, compact(next))
   // Arms read the current policy on each fresh attempt; no per-arm rewrite.
@@ -196,6 +182,29 @@ export const readRequiredRuns = async (ctx: Plugin.Context, repo: RepoRef, numbe
   }
 }
 
+/** Pure same-head transition: the set only grows; a head change resets it. */
+export const mergeRunSet = (
+  previous: RequiredRuns | undefined,
+  headSha: string,
+  incoming: readonly number[],
+): { runIds: number[]; unchanged: boolean } => {
+  const sameHead = previous?.headSha === headSha
+  const merged = [...new Set([...(sameHead ? previous?.runIds ?? [] : []), ...incoming])]
+    .filter((id) => Number.isSafeInteger(id))
+  return {
+    runIds: merged,
+    unchanged: sameHead && merged.length === (previous?.runIds.length ?? 0) && merged.every((id, index) => id === previous?.runIds[index]),
+  }
+}
+
+/** A captured arm may only be committed while it is still the live consent. */
+export const canCommitArm = (currentArmID: string | undefined, expectedArmID: string): boolean =>
+  currentArmID === expectedArmID && expectedArmID !== ""
+
+/** A revision mismatch means the durable arm and its requirements are split. */
+export const needsRequirementRepair = (arm: ArmRecord, required: RequiredRuns | undefined): boolean =>
+  required === undefined || required.headSha === "" || required.rev !== arm.requiredRev
+
 /** Requirements only ever grow for one head; a GUI payload cannot shrink the
  * server's set. A head change resets the set and bumps the revision. */
 export const mergeRequiredRuns = async (
@@ -207,13 +216,10 @@ export const mergeRequiredRuns = async (
 ): Promise<RequiredRuns> => {
   return withArmLock(repo, number, async () => {
     const previous = await readRequiredRuns(ctx, repo, number)
-    const sameHead = previous?.headSha === headSha
-    const merged = [...new Set([...(sameHead ? previous?.runIds ?? [] : []), ...runIds])]
-      .filter((id) => Number.isSafeInteger(id))
+    const merged = mergeRunSet(previous, headSha, runIds)
     // Identical content is idempotent: no revision bump, no spurious stall.
-    if (sameHead && merged.length === (previous?.runIds.length ?? 0) && merged.every((id, i) => id === previous?.runIds[i]))
-      return previous!
-    const next: RequiredRuns = { headSha, runIds: merged, rev: (previous?.rev ?? 0) + 1 }
+    if (merged.unchanged && previous) return previous
+    const next: RequiredRuns = { headSha, runIds: merged.runIds, rev: (previous?.rev ?? 0) + 1 }
     await ctx.storage.set(requiredKey(repo, number), compact(next))
     return next
   })
@@ -232,12 +238,12 @@ export const commitArmRequirementsLocked = async (
   runIds: readonly number[],
 ): Promise<RequiredRuns | undefined> => {
   const raw = await ctx.storage.get(armKey(repo, number))
-  if (!isArm(raw) || raw.armID !== armID) return undefined
+  if (!isArm(raw) || !canCommitArm(raw.armID, armID)) return undefined
   const previous = await readRequiredRuns(ctx, repo, number)
-  const sameHead = previous?.headSha === headSha
-  const merged = [...new Set([...(sameHead ? previous?.runIds ?? [] : []), ...runIds])]
-    .filter((id) => Number.isSafeInteger(id))
-  const next: RequiredRuns = { headSha, runIds: merged, rev: (previous?.rev ?? 0) + 1 }
+  const merged = mergeRunSet(previous, headSha, runIds)
+  // Unlike mergeRequiredRuns, this path always advances the revision and the
+  // arm together: it is the authoritative commit for the dispatch boundary.
+  const next: RequiredRuns = { headSha, runIds: merged.runIds, rev: (previous?.rev ?? 0) + 1 }
   await ctx.storage.set(requiredKey(repo, number), compact(next))
   const current: ArmRecord = raw
   await ctx.storage.set(armKey(repo, number), compact({ ...current, requiredRev: next.rev }))

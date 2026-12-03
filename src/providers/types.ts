@@ -83,6 +83,12 @@ export interface SourceProvider {
      * write fails closed if consent, policy or evidence changed meanwhile. */
     beforePut?: (generation: number) => boolean,
   ) => Promise<MergeResult>
+  /** Cheap fresh probe for an armed PR: one detail GET, no reviews/statuses. */
+  mergeHead: (repo: RepoRef, number: number, auth: Auth) => Promise<{
+    headSha?: string
+    state?: PullEntity["state"]
+    unavailable?: UnavailableResult
+  }>
   /** Server-derived run identities for a head, used to establish armed
    * requirements without depending on any window's payload. */
   discoverRunIds: (repo: RepoRef, headSha: string, auth: Auth) => Promise<{
