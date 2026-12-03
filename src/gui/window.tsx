@@ -1,12 +1,11 @@
 import { createEffect, createMemo, createResource, createSignal, onCleanup, untrack, For, Show } from "solid-js"
 import type { JSX } from "solid-js"
 import { createStore } from "solid-js/store"
-import { ComposerPill, MenuItem, Panel, SettingsPage, createKeyed, usePlugin, type ComposerPillMenuProps, type IconName, type Plugin } from "@opencode/plugin/gui"
+import { Command, ComposerPill, MenuItem, Panel, SettingsPage, createKeyed, usePlugin, type ComposerPillMenuProps, type IconName, type Plugin } from "@opencode/plugin/gui"
 import { associate } from "../associate"
 import { messageBuckets, WIRE_REF_CAP, wireRefs } from "../extract"
 import type { TieredRef } from "../extract"
 import {
-  armedMergeEligible,
   commitDiscovery,
   createDiscoveryLedger,
   excludeCoveredRefs,
@@ -15,6 +14,7 @@ import {
   isOperationCurrent,
   isRefreshCurrent,
   pollInterval,
+  POLL_FAST_MS,
   POLL_NORMAL_MS,
   partitionRefs,
   planDiscovery,
@@ -36,7 +36,7 @@ import {
 import { CUSTOM_PROVIDER, mergeProviderOptions, resolveCustomCommit } from "./provider-options"
 import { validateModelSyntax } from "../candidates/model-id"
 import type { ArmedEntry, Chain, Entity, PillReason, Pin, PullEntity, RepoRef, RunEntity, RunStatus } from "../model"
-import { chainTone, armedTargets, staleHeadRetryEligible, staleHeadEvidenceUsable, sessionAttemptCurrent, targetRefreshConfirmed, pillPick, pillDisplay, pillEligible, eligibilityProvenances, pillLeadOf, pinnedChain, pinForChain, rememberCreated, isFreshBaseSession, mergeDisplayState, mergeReady, mergeWhy, pendingReviewNotice, latestRun, pullForRun, pullsForRun, prConflicted, refKey, repoKey, entityKey } from "../model"
+import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, eligibilityProvenances, pillLeadOf, pinnedChain, pinForChain, rememberCreated, isFreshBaseSession, mergeDisplayState, mergeReady, mergeWhy, pendingReviewNotice, latestRun, pullForRun, pullsForRun, prConflicted, refKey, repoKey, entityKey } from "../model"
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
@@ -64,8 +64,41 @@ const MERGE_CONFIRM_GRACE_MS = 60_000
  * stability keeps the pill memo from recomputing on every read. */
 const EMPTY_CREATED: ReadonlySet<string> = new Set()
 
+type TraceTrigger = "poll" | "message" | "visibility" | "explicit" | "recovery"
+type TraceCadence = "normal" | "fast" | "single"
+
 export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   injectStyles()
+  /** Opaque per-window identity for server-side quota attribution. */
+  const windowId = crypto.randomUUID()
+  /** A hidden window does no automatic forge work; it catches up once on return. */
+  const windowVisible = (): boolean => typeof document === "undefined" || document.visibilityState !== "hidden"
+  /** Full telemetry is deliberately not requested during refreshes: pull it
+   * on demand from the command palette and copy the JSON for debugging. */
+  ctx.add(Command, () => ({
+    id: "api-telemetry",
+    title: ctx.t("command.apiTelemetry"),
+    run: async () => {
+      const snapshot = await ctx.client.rpc(Muninn).telemetry({}).catch(() => undefined)
+      if (!snapshot) {
+        ctx.toast.show({ title: "API telemetry unavailable", description: "The server could not be reached.", variant: "error" })
+        return
+      }
+      await ctx.system.copy(JSON.stringify(snapshot, null, 2)).catch(() => undefined)
+      ctx.toast.show({
+        title: "API telemetry copied",
+        description: `${snapshot.counters.reduce((sum, row) => sum + row.count, 0)} calls · ${snapshot.detail.length} rows · ${snapshot.partial ? "partial sample" : "complete"}`,
+        variant: "success",
+      })
+    },
+  }))
+  const traceFor = (operation: string, trigger: TraceTrigger, cadence: TraceCadence = "single") => ({
+    operation,
+    trigger,
+    cadence,
+    windowId,
+    ...(session()?.id ? { sessionId: session()!.id } : {}),
+  })
 
   const [meta, setMeta] = createStore({
     sessionID: "",
@@ -77,6 +110,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     unresolved: 0,
     error: null as string | null,
     debug: null as string | null,
+    api: null as string | null,
     stats: null as string | null,
   })
   const DAY_MS = 24 * 60 * 60 * 1000
@@ -97,16 +131,24 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
   const [entities, setEntities] = createStore<Record<string, Entity>>(cached())
 
+  /** List-only rows are association evidence: they can add a row but never
+   * replace a hydrated detail entity with the same identity. */
+  const ordinary = (entity: Entity): boolean =>
+    !(entity.kind === "pr" && entity.associationOnly === true)
   const merge = (hydrated: readonly Entity[]) => {
     setEntities((previous) => {
       const next = { ...previous }
-      for (const entity of hydrated) next[entityKey(entity)] = entity
+      for (const entity of hydrated) {
+        if (!ordinary(entity) && next[entityKey(entity)] !== undefined) continue
+        next[entityKey(entity)] = entity
+      }
       return next
     })
     ctx.stores.cache.update((draft) => {
       const cutoff = Date.now() - retentionMs()
       for (const [key, stamped] of Object.entries(draft.at)) if (stamped < cutoff) { delete draft.entries[key]; delete draft.at[key] }
       for (const entity of hydrated) {
+        if (!ordinary(entity) && draft.entries[entityKey(entity)] !== undefined) continue
         draft.entries[entityKey(entity)] = entity
         draft.at[entityKey(entity)] = Date.now()
       }
@@ -249,7 +291,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
   const mergeInFlight = new Set<string>()
   const serverBusyUntil = new Map<string, number>()
-  const rejectedHeadByPR = new Map<string, string>()
   const mergedAwaitingRefresh = new Map<string, number>()
   /** Still inside the post-merge confirm window; expired entries are dropped so
    * an open-after-merged retries instead of wedging until restart. */
@@ -262,7 +303,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
     return true
   }
-  const refreshedPullByPR = new Map<string, PullEntity>()
   let refreshGeneration = 0
   /** Coalescing for automatic recovery refreshes: an identical auto refresh
    * already pending skips instead of overlapping (each start resets meta.repo,
@@ -689,9 +729,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * Explicit refreshes (session change, user actions) hydrate the full discovery
    * set; polls and targeted retries hydrate only new live refs plus due retries —
    * output-tier discovery otherwise stays frozen (see hydration-policy). */
-  const refresh = async (input?: { target?: { repo: RepoRef; number: number }; full?: boolean }): Promise<boolean> => {
-    const target = input?.target
+  const refresh = async (input?: { full?: boolean; trigger?: TraceTrigger; cadence?: TraceCadence }): Promise<boolean> => {
     const full = input?.full ?? false
+    const trigger = input?.trigger ?? "explicit"
+    const cadence = input?.cadence ?? "single"
     const current = session()
     if (!current) return false
     const generation = ++refreshGeneration
@@ -705,8 +746,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const epoch = ++judgeEpoch
     const currentRefresh = () =>
       isRefreshCurrent(sessionAttemptCurrent(current, session()), generation, refreshGeneration)
-    const targetKey = target ? mergeKey(target.repo, target.number) : undefined
-    if (targetKey) refreshedPullByPR.delete(targetKey)
     setSessionReady(true)
     // Gate pills on this session before any network: identity is known up front.
     branchLoaded = false
@@ -715,7 +754,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
     const refreshed = await (async (): Promise<boolean> => {
       try {
-        const info = await stage("repo", () => client.rpc(Muninn).repo({ directory: current.directory }))
+        const info = await stage("repo", () => client.rpc(Muninn).repo({ directory: current.directory, trace: traceFor("repo", trigger, cadence) }))
         if (!currentRefresh()) return false
         const repo = info.repo
         setMeta({
@@ -730,6 +769,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           setMeta("error", null)
           return false
         }
+        // Server arms are authoritative; the GUI store is a projection. Any
+        // legacy GUI-only arm is dropped here and needs an explicit re-arm.
+        const serverArms = await client.rpc(Muninn).arms({}).catch(() => undefined)
+        if (serverArms && currentRefresh()) {
+          ctx.stores.armed.update((draft) => {
+            // Replace, never merge: the server arm ID is authoritative.
+            draft.entries = serverArms.entries.map((entry) => ({
+              repo: entry.repo,
+              number: entry.number,
+              method: entry.method,
+              armID: entry.armID,
+            }))
+          })
+        }
 
         const vcs = await client.vcs.get({ location: { directory: current.directory } }).catch(() => undefined)
         const branch = vcs?.data?.branch?.current
@@ -737,12 +790,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         branchLoaded = true
 
         const found = refs()
-        const recoveryTargets = target
-          ? [target]
-          : ctx.stores.armed.value.entries.filter((entry) => rejectedHeadByPR.has(mergeKey(entry.repo, entry.number)))
-        const recoveryKeys = new Set(recoveryTargets.map((entry) => mergeKey(entry.repo, entry.number)))
-        for (const key of recoveryKeys) refreshedPullByPR.delete(key)
-        const recoveredPulls = new Map<string, PullEntity>()
+        const recoveryTargets: { repo: RepoRef; number: number }[] = []
         const requestedBase: TieredRef[] = [
           ...found,
           ...recoveryTargets.map((entry) => ({
@@ -767,7 +815,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           requested,
           recovery: recoveryTargets,
           creation: creationRefs,
-          ...(target ? { target: { repo: target.repo, number: target.number } } : {}),
           full,
           gen: generation,
           sessionRepo: repo,
@@ -778,21 +825,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // the same set rather than overwriting hydrate's.
         const freshKeys = new Set<string>()
         let hydrateError: string | undefined
-        let targetPull: PullEntity | undefined
-        let targetUnresolved = false
         const allEntities: Entity[] = []
         const allUnresolved: { number: number; repo?: RepoRef }[] = []
         if (sendList.length > 0) {
           let results
           try {
             results = await stage("hydrate", () =>
-              Promise.all(batches.map((refs) => client.rpc(Muninn).hydrate({ directory: current.directory, refs }))),
+              Promise.all(batches.map((refs) => client.rpc(Muninn).hydrate({ directory: current.directory, refs, trace: traceFor("hydrate", trigger, cadence) }))),
             )
           } catch (error) {
             releaseReservations(ledger, opId)
             throw error
           }
-          for (const result of results) hydrateError ??= result.error
+          for (const result of results) {
+            hydrateError ??= result.error
+            if (result.unavailable) hydrateError ??= "Forge quota exhausted; hydration will resume after the reset."
+          }
           const completed = settleHydration({
             admission,
             results,
@@ -808,16 +856,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           allUnresolved.push(...completed.unresolved)
           for (const key of freshKeysFor(allEntities)) freshKeys.add(key)
           merge(allEntities)
-          for (const pull of allEntities.filter((entity): entity is PullEntity => entity.kind === "pr")) {
-            const key = mergeKey(pull.repo, pull.number)
-            if (recoveryKeys.has(key)) recoveredPulls.set(key, pull)
-          }
-          targetPull = allEntities.find(
-            (entity): entity is PullEntity => entity.kind === "pr" && targetKey === mergeKey(entity.repo, entity.number),
-          )
-          targetUnresolved = !!target && allUnresolved.some(
-            (ref) => ref.number === target.number && ref.repo !== undefined && repoKey(ref.repo) === repoKey(target.repo),
-          )
         }
         // Diagnostics split attempted/deferred/frozen/unresolved every refresh,
         // even when nothing was sent (all discovery frozen or backing off).
@@ -835,7 +873,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           setMeta("stats", `${sendList.length} refs${batched} → ${allEntities.length} hydrated (${breakdown})${unresolved}${deferred}${frozen}${dropped}`)
         }
         if (branch && !isFreshBaseSession(branch ?? "", found.length)) {
-          const { runs: branchRuns, prs } = await stage("branch-runs", () => client.rpc(Muninn).branchRuns({ directory: current.directory, branch }))
+          const branchResult = await stage("branch-runs", () => client.rpc(Muninn).branchRuns({ directory: current.directory, branch, trace: traceFor("branchRuns", trigger, cadence) }))
+          const { runs: branchRuns, prs } = branchResult
+          if (branchResult.unavailable) hydrateError ??= "Forge quota exhausted; branch runs will resume after the reset."
           // Branch runs are fetched by a separate RPC, not by the hydrate
           // operation: a newer hydrate op (e.g. the message debounce firing
           // right after this refresh's hydrate) does not invalidate them.
@@ -859,26 +899,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             allEntities.filter((entity): entity is RunEntity => entity.kind === "run").map((run) => [entityKey(run), run]),
           )
           const branchRunsForStore = branchRuns.map((run) => directRuns.get(entityKey(run)) ?? run)
-          setRuns(branchRunsKey(repo, branch), branchRunsForStore)
-          saveRuns(repo, branch, branchRunsForStore)
+          if (!branchResult.unavailable) {
+            // Keep the last good branch display during cooldown: an empty
+            // suppressed result must not replace it.
+            setRuns(branchRunsKey(repo, branch), branchRunsForStore)
+            saveRuns(repo, branch, branchRunsForStore)
+          }
           branchRunsBranch = branch
           if (resumeInFlightBranch === branch) resumeInFlightBranch = undefined
           merge(branchPrs)
-          // Branch-listed runs are display/association only. Fresh evidence for
-          // a run comes solely from a successful direct hydration; once chained,
-          // the next safety batch requests it and an armed merge waits for that.
-          const directPrs = allEntities.filter((entity): entity is PullEntity => entity.kind === "pr")
-          for (const pull of branchPrs) {
-            const key = mergeKey(pull.repo, pull.number)
-            if (recoveryKeys.has(key) && !recoveredPulls.has(key)) recoveredPulls.set(key, pull)
-          }
-          const branchTarget =
-            directPrs.find((pull) => targetKey === mergeKey(pull.repo, pull.number)) ??
-            branchPrs.find((pull) => targetKey === mergeKey(pull.repo, pull.number))
-          if (branchTarget) {
-            targetPull = branchTarget
-            targetUnresolved = false
-          }
         }
         // Single publication point: accepted evidence for this operation, after
         // judgment and the final combined currency check below. Later stages
@@ -889,7 +918,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           resumeInFlightBranch = undefined
           return false
         }
-        for (const [key, pull] of recoveredPulls) refreshedPullByPR.set(key, pull)
         setMeta("error", hydrateError ?? null)
         await judgeFound(current.id, current.directory, found, epoch)
         // Re-verify after the async judgment (operation token included): a newer
@@ -915,16 +943,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             continue
           }
           removeArmsForPR(pull.repo, pull.number)
-          rejectedHeadByPR.delete(key)
           mergedAwaitingRefresh.delete(key)
         }
-        if (targetKey && targetPull) refreshedPullByPR.set(targetKey, targetPull)
-        driveArmedMerges()
-        return !targetKey || targetRefreshConfirmed({
-          refreshSucceeded: true,
-          targetReturned: targetPull !== undefined,
-          targetUnresolved,
-        })
+        return true
       } catch (error) {
         // Reservation release already happened at the hydrate site (same op
         // token, idempotent); anything else failing here holds no reservations.
@@ -936,6 +957,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
     const dbg = await client.rpc(Muninn).debug({}).catch(() => null)
     setMeta("debug", dbg ? `srv ${dbg.server}` : "srv ?")
+    const api = await client.rpc(Muninn).telemetry({ summary: true }).catch(() => null)
+    if (api) {
+      const fetches = api.counters.filter((row) => row.kind === "fetch")
+      const hourly = fetches.reduce((sum, row) => sum + row.count, 0)
+      const top = fetches
+        .slice(0, 3)
+        .map((row) => `${row.resource}:${row.route} ${row.count}`)
+        .join(" · ")
+      setMeta("api", `api ${hourly}/h${top ? ` · ${top}` : ""}${api.partial ? " · partial" : ""}`)
+    }
     if (!currentRefresh()) return false
     return refreshed
     } finally {
@@ -948,11 +979,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * pending, so slow repository discovery cannot be wedged by overlapping
    * polls. Session changes and explicit targeted refreshes call refresh()
    * directly and supersede via the generation guard. */
-  const requestAutoRefresh = (): void => {
+  const requestAutoRefresh = (trigger: TraceTrigger = "poll", cadence: TraceCadence = "normal"): void => {
+    if (!windowVisible()) return
     const current = session()
     if (!current) return
     if (!shouldRunAutoRefresh(refreshActiveKey, refreshKeyFor(current.id, current.directory))) return
-    void refresh()
+    void refresh({ trigger, cadence })
   }
 
   // Session (or its directory) changed: re-read everything.
@@ -1002,13 +1034,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       return
     }
     if (found.length === 0) return
+    // Guard before admission, reservations and resume flags: a hidden window
+    // leaves its pending transcript work for the one visibility catch-up.
+    if (!windowVisible()) return
     const active = session()
     if (!active) return
     // Bootstrap without the sidebar: the pill gate needs meta.sessionID from
     // refresh(). If the session changed without createKeyed firing (cold
     // start, key collapse), start the refresh here (coalesced when pending).
     if (active.id !== meta.sessionID) {
-      requestAutoRefresh()
+      requestAutoRefresh("message")
       return
     }
     if (!meta.repo) return
@@ -1017,6 +1052,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       resumePendingBranch = meta.branch
       timer = setTimeout(() => {
         timer = undefined
+        if (!windowVisible()) {
+          resumePendingBranch = undefined
+          return
+        }
         if (generationAtSchedule !== refreshGeneration) {
           resumePendingBranch = undefined
           return
@@ -1031,13 +1070,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         }
         resumePendingBranch = undefined
         resumeInFlightBranch = meta.branch
-        requestAutoRefresh()
+        requestAutoRefresh("message")
       }, HYDRATE_DEBOUNCE_MS)
       return
     }
     const generationAtSchedule = refreshGeneration
     timer = setTimeout(async () => {
       timer = undefined
+      if (!windowVisible()) return
       if (generationAtSchedule !== refreshGeneration) return
       if (isFreshBaseSession(meta.branch, refs().length)) return
       const current = session()
@@ -1069,7 +1109,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       let results
       try {
-        results = await Promise.all(batches.map((refs) => ctx.client.rpc(Muninn).hydrate({ directory: current.directory, refs })))
+        results = await Promise.all(batches.map((refs) => ctx.client.rpc(Muninn).hydrate({ directory: current.directory, refs, trace: traceFor("hydrate", "message") })))
       } catch {
         releaseReservations(ledger, opId)
         return
@@ -1095,11 +1135,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!isDebounceCurrent() || opId !== lastSentOp) return
       publishFreshSafety(opId, freshKeysFor(completed.entities), armedRuns)
       rechain()
-      // An active transcript keeps admitting new hydrate ops, which supersede
-      // the refresh operations that normally drive armed merges. Drive from
-      // this operation's freshly published evidence too, so "merge when ready"
-      // still fires while the user is talking about the PR.
-      driveArmedMerges()
     }, HYDRATE_DEBOUNCE_MS)
   })
 
@@ -1110,12 +1145,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // after a failed refresh, or candidates with no chains yet all retry.
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let pollDisposed = false
-  /** A hidden window (background tab, minimized app) does no forge polling.
-   * Coming back into view refreshes once so state catches up immediately. */
-  const windowVisible = (): boolean => typeof document === "undefined" || document.visibilityState !== "hidden"
+  /** Coming back into view refreshes once so state catches up immediately. */
   if (typeof document !== "undefined") {
     const onVisible = (): void => {
-      if (document.visibilityState !== "hidden") requestAutoRefresh()
+      if (document.visibilityState !== "hidden") requestAutoRefresh("visibility")
     }
     document.addEventListener("visibilitychange", onVisible)
     onCleanup(() => document.removeEventListener("visibilitychange", onVisible))
@@ -1131,23 +1164,28 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         schedulePollAt(POLL_NORMAL_MS)
         return
       }
+      // Retry an unacknowledged gate policy on the timer, independent of
+      // hydration success or a settings change.
+      if (publishedPolicy === "") publishArmPolicy()
       const current = session()
       if (current) {
+        const cadence: TraceCadence = ms <= POLL_FAST_MS ? "fast" : "normal"
+        const poll = (): void => requestAutoRefresh("poll", cadence)
         void ctx.client.vcs
           .get({ location: { directory: current.directory } })
           .then((vcs) => {
             const branch = vcs?.data?.branch?.current ?? ""
-            if (current.id !== meta.sessionID) requestAutoRefresh()
-            else if (meta.repo === null) requestAutoRefresh()
-            else if (meta.error !== null) requestAutoRefresh()
-            else if (branch !== meta.branch && (meta.branch !== "" || branchLoaded)) requestAutoRefresh()
-            else if (chains().length > 0) requestAutoRefresh()
-            else if (refs().length > 0) requestAutoRefresh()
+            if (current.id !== meta.sessionID) poll()
+            else if (meta.repo === null) poll()
+            else if (meta.error !== null) poll()
+            else if (branch !== meta.branch && (meta.branch !== "" || branchLoaded)) poll()
+            else if (chains().length > 0) poll()
+            else if (refs().length > 0) poll()
           })
           .catch(() => {
-            if (current.id !== meta.sessionID) requestAutoRefresh()
-            else if (chains().length > 0) requestAutoRefresh()
-            else if (refs().length > 0) requestAutoRefresh()
+            if (current.id !== meta.sessionID) poll()
+            else if (chains().length > 0) poll()
+            else if (refs().length > 0) poll()
           })
           // A failed refresh leaves chains intact, so gate the fast cadence on a
           // clean last refresh: an errored forge backs off to the normal tick.
@@ -1456,7 +1494,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (draft.entries.length > 200) draft.entries.length = 200
     })
 
-  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "transport"
+  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "transport" | "quota"
 
   /** Provider refusals are RETURNED as `{merged:false, message:"GitHub ..."}`;
    * transport failures (plugin reload → unregistered RPC, network abort) THROW.
@@ -1471,7 +1509,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
     const deleteBranch = ctx.stores.settings.value.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean } | undefined
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: current.directory,
@@ -1485,6 +1523,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
     if (!result) return "transport"
     if (!result.merged) {
+      if (result.unavailable) {
+        // Temporary forge unavailability: never a merge failure, never an arm
+        // removal. The server scheduler schedules the recovery retry.
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number} merge unavailable`, description: "The forge quota is exhausted; the merge was not attempted. Muninn will retry after the reset.", variant: "default" })
+        return "quota"
+      }
       if (result.inFlight) {
         if (via === "manual")
           ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, variant: "default" })
@@ -1570,7 +1615,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (outcome !== "transport") return outcome
       // Armed merges must not outlive consent: a disarm or gate change during a
       // backoff would not be seen. Leave the arm intact and let the next poll's
-      // driveArmedMerges recheck it. Manual clicks have no such long-lived intent.
+      // publishArmPolicy recheck it. Manual clicks have no such long-lived intent.
       if (via === "when-ready") return "transport"
       const backoff = MERGE_TRANSPORT_BACKOFF_MS[attempt]
       if (backoff === undefined || !sessionAttemptCurrent(attemptSession, session())) return "transport"
@@ -1620,18 +1665,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * auto-merge is never used. Arming confirms once; that consent carries. */
   const armPull = async (pull: PullEntity, enable: boolean): Promise<void> => {
     if (enable) {
-      const method = ctx.stores.settings.value.mergeMethod
-      const deleteBranch = ctx.stores.settings.value.deleteBranch
-      const fastForward = ctx.stores.settings.value.fastForwardBase
-      const reviewNotice = pendingReviewNotice(pull, requireApproval())
-      const kind = await checkoutKind(session()?.directory ?? "")
+      const dialogPolicy = armPolicy()
+      const method = dialogPolicy.mergeMethod
+      const reviewNotice = pendingReviewNotice(pull, dialogPolicy.requireApproval)
+      // The server executor is repo-scoped: it cannot safely pick a local
+      // checkout. Do not promise branch cleanup or fast-forward for armed
+      // merges; leave those to the user's explicit post-merge action.
       const sentences = [`Muninn watches "${pull.title}" and merges into ${pull.baseBranch} with ${method} once checks pass and merge requirements are satisfied.`]
-      if (fastForward && (!deleteBranch || kind !== "canonical"))
-        sentences.push(`It will also fast-forward the local ${pull.baseBranch} when safe.`)
-      if (deleteBranch)
-        sentences.push(kind === "canonical"
-          ? `It will switch to ${pull.baseBranch}${fastForward ? ", fast-forward it when safe," : ""} and delete the local branch ${pull.headBranch} when possible.`
-          : `It will delete the clean local tree and branch ${pull.headBranch} when possible.`)
+      sentences.push("Local branch cleanup and fast-forward are left to you after the merge.")
       if (reviewNotice) sentences.push(`${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — Muninn will wait for an approval before merging.`)
       sentences.push("You can cancel any time.")
       const ok = await ctx.dialogs.confirm({
@@ -1640,16 +1681,81 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         confirm: "Merge when ready",
       })
       if (!ok) return
+      if (JSON.stringify(armPolicy()) !== JSON.stringify(dialogPolicy)) {
+        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings changed while confirming; review and arm again.", variant: "error" })
+        return
+      }
+      const current = session()
+      const client = ctx.client
+      // Never arm against a revision whose write outcome is unresolved or
+      // whose committed content differs from the settings just confirmed.
+      const desired = armPolicy()
+      const confirmed = publishedPolicy !== "" && publishedPolicy === JSON.stringify(desired) && !policyWrite && !policyRetry
+      if (!confirmed) {
+        publishArmPolicy()
+        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
+        return
+      }
+      const result: {
+        armed: boolean
+        armID?: string
+        message?: string
+        ambiguous?: boolean
+      } = current && client
+        ? await client.rpc(Muninn).arm({
+            directory: current.directory,
+            repo: pull.repo,
+            number: pull.number,
+            method,
+            policyRev: publishedRev,
+          }).catch((): { armed: boolean; armID?: string; message?: string; ambiguous?: boolean } => ({
+            armed: false,
+            ambiguous: true,
+          }))
+        : { armed: false, ambiguous: true }
+      if (!result.armed) {
+        if (result.ambiguous) {
+          ctx.toast.show({
+            title: `PR #${pull.number} arm unconfirmed`,
+            description: "Could not confirm whether this PR was armed; check its current state before retrying.",
+            variant: "error",
+          })
+          return
+        }
+        // An explicit rejection: read-only reconciliation acknowledges the
+        // server's policy and blocks writes if it differs from local settings.
+        await reconcilePolicy()
+        ctx.toast.show({
+          title: `PR #${pull.number} could not be armed`,
+          description: result.message ?? "Gate settings are unconfirmed; retry once they settle.",
+          variant: "error",
+        })
+        return
+      }
+      // Arm replies do not update the publisher's acknowledgement: a delayed
+      // reply must never replace a newer confirmed policy.
       ctx.stores.armed.update((draft) => {
         if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
-          draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: crypto.randomUUID() })
+          draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
       })
       void refresh({ full: true })
       return
     }
     // Disarm: drop our entry; also cancel an arm the user made on the forge.
+    const disarmSession = session()
+    const armID = ctx.stores.armed.value.entries.find(
+      (entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number,
+    )?.armID
+    if (disarmSession && ctx.client && armID) {
+      const removed = await ctx.client.rpc(Muninn)
+        .disarm({ directory: disarmSession.directory, repo: pull.repo, number: pull.number, armID })
+        .catch(() => ({ removed: false }))
+      if (!removed.removed) {
+        ctx.toast.show({ title: `PR #${pull.number} is still armed`, description: "The server could not confirm the cancellation; the arm was kept.", variant: "error" })
+        return
+      }
+    }
     removeArmsForPR(pull.repo, pull.number)
-    rejectedHeadByPR.delete(mergeKey(pull.repo, pull.number))
     const current = session()
     const client = ctx.client
     if (pull.autoMerge && current && client)
@@ -1660,110 +1766,154 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     void refresh({ full: true })
   }
 
-  /** Fires ready armed entries once per PR. A stale head stays armed but is
-   * blocked until a successful refresh observes a different head SHA. */
-  const driveArmedMerges = () => {
-    for (const { pull, chain, method } of armedTargets(ctx.stores.armed.value.entries, chains(), waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())) {
-      const key = mergeKey(pull.repo, pull.number)
-      // Freshness gate: the armed PR and every current-head run the merge
-      // decision will read must be fresh in the latest accepted operation.
-      // Evidence from a superseded operation — or none at all — fails closed
-      // here and retries on the next successful hydration.
-      const chainRuns = chain.runs
-        .filter((run) => repoKey(run.repo) === repoKey(pull.repo) && run.headSha === pull.headSha)
-        .map((run) => freshKeyFor(run.repo, "run", run.id))
-      // A run required by the accepted safety batch stays required even when a
-      // failed read or a truncated listing drops it from the rebuilt chain.
-      const carried = requiredArmedRuns.get(key)
-      const carriedRuns = carried && carried.headSha === pull.headSha ? [...carried.runs.keys()] : []
-      const requiredRuns = [...new Set([...chainRuns, ...carriedRuns])]
-      if (!armedMergeEligible(freshSafety, createdKeyFor(), lastSentOp, [freshKeyFor(pull.repo, "pr", pull.number), ...requiredRuns])) continue
-      if (
-        mergeInFlight.has(key) ||
-        mergeAwaiting(key) ||
-        (serverBusyUntil.get(key) ?? 0) > Date.now()
-      ) continue
-      const entry = ctx.stores.armed.value.entries.find(
-        (candidate) => mergeKey(candidate.repo, candidate.number) === key && candidate.method === method,
-      )
-      if (!entry) continue
-      const rejectedHead = rejectedHeadByPR.get(key)
-      if (rejectedHead !== undefined) {
-        const evidence = refreshedPullByPR.get(key)
-        if (
-          !evidence ||
-          !staleHeadEvidenceUsable({
-            rejectedHeadSha: rejectedHead,
-            candidateHeadSha: pull.headSha,
-            confirmedHeadSha: evidence.headSha,
-          })
-        ) continue
-        refreshedPullByPR.delete(key)
-        rejectedHeadByPR.delete(key)
-      }
-      mergeInFlight.add(key)
-      const attempt = { ...entry }
-      const attemptSession = session()
-      void (async () => {
-        const outcome = await fireMerge(pull, method, "when-ready")
-        if (outcome === "head-changed") rejectedHeadByPR.set(key, pull.headSha)
-        if (outcome === "merged") {
-          removeArm(attempt)
-          rejectedHeadByPR.delete(key)
-        }
-        if (outcome === "failed") removeArm(attempt)
-        if (outcome === "already-handled") removeArm(attempt)
-
-        // Transport failure is not a merge failure: keep the arm and skip the
-        // refresh (which would hit the forge while its RPC is still churning).
-        if (outcome === "transport") {
-          mergeInFlight.delete(key)
-          return
-        }
-
-        if (outcome === "in-flight") {
-          serverBusyUntil.set(key, Date.now() + 25_000)
-          mergeInFlight.delete(key)
-          return
-        }
-        serverBusyUntil.delete(key)
-
-        if (
-          !sessionAttemptCurrent(attemptSession, session())
-        ) {
-          mergeInFlight.delete(key)
-          return
-        }
-
-        const refreshed = await refresh({ target: pull })
-        mergeInFlight.delete(key)
-        if (!sessionAttemptCurrent(attemptSession, session())) return
-
-        if (outcome === "head-changed") {
-          const stillArmed = ctx.stores.armed.value.entries.some(
-            (candidate) => mergeKey(candidate.repo, candidate.number) === key,
-          )
-          if (!stillArmed) rejectedHeadByPR.delete(key)
-          const currentPull = refreshedPullByPR.get(key)
-          const ready = armedTargets(ctx.stores.armed.value.entries, chains(), waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()).some(
-            (target) => mergeKey(target.pull.repo, target.pull.number) === key,
-          )
-          if (staleHeadRetryEligible({
-            via: "when-ready",
-            headChanged: true,
-            armed: stillArmed,
-            refreshSucceeded: refreshed,
-            inFlight: mergeInFlight.has(key),
-            rejectedHeadSha: pull.headSha,
-            currentHeadSha: currentPull?.headSha,
-            ready,
-          })) driveArmedMerges()
-          return
-        }
-        if (outcome === "failed") driveArmedMerges()
-      })()
-    }
+  /** Armed writes and required-run discovery are owned by the server. The GUI
+   * only publishes gate policy and never fires a merge. */
+  type ArmPolicyInput = {
+    waitForAllStatusChecks: boolean
+    requireApproval: boolean
+    requireResolvedThreads: boolean
+    mergeMethod: "merge" | "squash" | "rebase"
   }
+  const armPolicy = (): ArmPolicyInput => ({
+    waitForAllStatusChecks: waitForAllStatusChecks(),
+    requireApproval: requireApproval(),
+    requireResolvedThreads: requireResolvedThreads(),
+    mergeMethod: ctx.stores.settings.value.mergeMethod,
+  })
+  let publishedPolicy = ""
+  let publishedRev = 0
+  let desiredPolicy: ArmPolicyInput | undefined
+  let policyWrite: Promise<void> | undefined
+  let policyRetry: ReturnType<typeof setTimeout> | undefined
+  let policyAttempts = 0
+  let policyDisposed = false
+  let policyBlocked = false
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+  let reconcileAttempts = 0
+  const scheduleReconcile = (): void => {
+    if (reconcileTimer || policyDisposed) return
+    const delay = [1_000, 2_000, 4_000][Math.min(reconcileAttempts, 2)]!
+    reconcileAttempts++
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined
+      void reconcilePolicy()
+    }, delay)
+  }
+  /** Read-only reconciliation: acknowledge the server's committed policy and
+   * block local writes until an actual settings edit. A failed read retries
+   * the read, never replays a stale local snapshot. */
+  const reconcilePolicy = async (): Promise<void> => {
+    if (policyDisposed) return
+    const client = ctx.client
+    if (!client) return
+    const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
+    if (policyDisposed) return
+    if (!server) {
+      scheduleReconcile()
+      return
+    }
+    reconcileAttempts = 0
+    publishedRev = server.rev
+    publishedPolicy = JSON.stringify({
+      waitForAllStatusChecks: server.waitForAllStatusChecks,
+      requireApproval: server.requireApproval,
+      requireResolvedThreads: server.requireResolvedThreads,
+      mergeMethod: server.mergeMethod,
+    })
+    if (JSON.stringify(armPolicy()) !== publishedPolicy) {
+      // This ends the failure streak; a later unblocked streak starts at 1s.
+      policyAttempts = 0
+      policyBlocked = true
+      ctx.toast.show({
+        title: "Gate settings changed elsewhere",
+        description: "Review the settings to publish your version; nothing was overwritten.",
+        variant: "default",
+      })
+      return
+    }
+    policyBlocked = false
+    policyAttempts = 0
+  }
+  const schedulePolicyRetry = (): void => {
+    if (policyRetry) clearTimeout(policyRetry)
+    const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
+    policyAttempts++
+    policyRetry = setTimeout(() => {
+      policyRetry = undefined
+      publishArmPolicy()
+    }, delay)
+  }
+  const publishArmPolicy = (force = false) => {
+    if (policyDisposed || policyBlocked) return
+    const client = ctx.client
+    if (!client) return
+    const policy = armPolicy()
+    if (policyRetry) {
+      clearTimeout(policyRetry)
+      policyRetry = undefined
+    }
+    if (!force && JSON.stringify(policy) === publishedPolicy && !policyWrite) return
+    desiredPolicy = policy
+    if (policyWrite) return
+    policyWrite = (async () => {
+      for (;;) {
+        const next = desiredPolicy
+        if (!next || policyDisposed) return
+        desiredPolicy = undefined
+        try {
+          const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
+          if (policyDisposed) return
+          if (result.error) {
+            // Storage was unreadable, not a policy divergence: retry the same
+            // write against the same expected revision with bounded backoff.
+            publishedPolicy = ""
+            schedulePolicyRetry()
+            return
+          }
+          if (result.conflict) {
+            // A genuinely newer policy wins. Block writes until it is known.
+            publishedRev = result.rev
+            publishedPolicy = ""
+            policyAttempts = 0
+            policyBlocked = true
+            scheduleReconcile()
+            return
+          }
+          publishedPolicy = JSON.stringify(next)
+          publishedRev = result.rev
+          policyAttempts = 0
+        } catch {
+          if (policyDisposed) return
+          // Unknown outcome: the write may have committed with a lost reply.
+          // Retry the latest desired value with bounded backoff, regardless
+          // of hydration or another settings change.
+          publishedPolicy = ""
+          // One toast per failure streak; the footer carries the persistent
+          // unconfirmed marker while retries continue.
+          if (policyAttempts === 0)
+            ctx.toast.show({
+              title: "Gate settings not confirmed",
+              description: "Muninn will retry; existing arms use the last confirmed server policy.",
+              variant: "default",
+            })
+          schedulePolicyRetry()
+          return
+        }
+      }
+    })().finally(() => { policyWrite = undefined })
+  }
+  onCleanup(() => {
+    policyDisposed = true
+    if (policyRetry) clearTimeout(policyRetry)
+    if (reconcileTimer) clearTimeout(reconcileTimer)
+  })
+  // Gate settings are published as soon as they change, independent of
+  // hydration success or a superseded refresh.
+  createEffect(() => {
+    void JSON.stringify(armPolicy())
+    policyBlocked = false
+    publishArmPolicy()
+  })
 
   // Diagnostics footer: the pills' full decision state, plus which builds are loaded.
   const debugLine = () => {
@@ -1824,7 +1974,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       .join(", ")}`
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : ""
     const pullEvidence = pillPullDiagnostics(lead)
-    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}`
+    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`
   }
 
   /** The braille spinner frames for the pill's pending-merge indicator. The host

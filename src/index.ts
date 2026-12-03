@@ -6,8 +6,8 @@
  */
 
 import { Credential, Plugin } from "@opencode/plugin"
-import { github } from "./providers/github"
-import type { Ref, RepoRef } from "./model"
+import { github, RateLimitError, unavailable } from "./providers/github"
+import type { PullEntity, Ref, RepoRef, RunEntity } from "./model"
 import { jsonReady, refKey } from "./model"
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
@@ -23,6 +23,9 @@ import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
+import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
+import { createArmedScheduler } from "./armed-scheduler"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
@@ -204,6 +207,17 @@ const sources: readonly SourceProvider[] = [github]
 const sourceFor = (host: string | undefined): SourceProvider | undefined =>
   sources.find((source) => host !== undefined && source.hosts.includes(host))
 
+const telemetry = createTelemetry()
+
+const traced = <T>(trace: OperationTrace | undefined, operation: string, fn: () => Promise<T>): Promise<T> =>
+  withTelemetry({
+    operation,
+    trigger: trace?.trigger ?? "explicit",
+    cadence: trace?.cadence ?? "single",
+    ...(trace?.windowId ? { windowId: trace.windowId } : {}),
+    ...(trace?.sessionId ? { sessionId: trace.sessionId } : {}),
+  }, fn)
+
 export default Plugin.define({
   id: "muninn",
   async setup(ctx) {
@@ -211,8 +225,12 @@ export default Plugin.define({
     // OAuth, OpenRouter key, Console/Go, Gemini API): the plugin holds no
     // keys and reads no key options or key env vars. Hard transition.
     const judgeCache = createCandidateCache()
+    setTelemetry(telemetry)
+    const scheduler = createArmedScheduler(ctx, github, () => github.auth(ctx))
+    scheduler.start()
+
     await ctx.rpc.register(Muninn, {
-      repo: async (input) => {
+      repo: async (input) => traced(input.trace, "repo", async () => {
         const remote = await readRemote(input.directory)
         if (!remote) return { provider: null, repo: null, authenticated: false, headSha: null, merge: null }
 
@@ -232,9 +250,9 @@ export default Plugin.define({
             .catch(() => null),
         ])
         return { provider: source.id, repo: canonical ?? remote, authenticated, headSha, merge: merge ?? null }
-      },
+      }),
 
-      hydrate: async (input) => {
+      hydrate: async (input) => traced(input.trace, "hydrate", async () => {
         const sessionRepo = await readRemote(input.directory)
         const sessionSource = sourceFor(sessionRepo?.host)
 
@@ -262,32 +280,104 @@ export default Plugin.define({
                 entities: [],
                 unresolved: refs as (Ref & { repo: RepoRef })[],
                 error: cause instanceof Error ? cause.message : String(cause),
+                ...(cause instanceof RateLimitError ? { unavailable: unavailable(cause) } : {}),
               }
             }
           }),
         )
         const error = results.map((result) => result.error).find((candidate) => candidate !== undefined)
+        const quotaUnavailable = results.find((result) => result.unavailable !== undefined)?.unavailable
         return {
           entities: results.flatMap((result) => result.entities).map(jsonReady),
           unresolved: results.flatMap((result) => result.unresolved).map(jsonReady),
           // Omit the key when absent: the RPC encoder rejects `undefined` values.
           ...(error !== undefined ? { error } : {}),
+          ...(quotaUnavailable !== undefined ? { unavailable: quotaUnavailable } : {}),
         }
-      },
+      }),
 
-      branchRuns: async (input) => {
+      branchRuns: async (input) => traced(input.trace, "branchRuns", async () => {
         const repo = await readRemote(input.directory)
         const source = sourceFor(repo?.host)
         if (!repo || !source) return { runs: [], prs: [] }
-        const result = await source.branchRuns(repo, input.branch, () => source.auth(ctx)).catch((cause: unknown) => {
-          console.warn("[muninn] branchRuns failed", cause)
-          return { runs: [], prs: [] }
-        })
+        const result: { runs: RunEntity[]; prs: PullEntity[]; unavailable?: { unavailable: true; reason: "primary" | "secondary"; retryAfter: number } } =
+          await source.branchRuns(repo, input.branch, () => source.auth(ctx)).catch((cause: unknown) => {
+            console.warn("[muninn] branchRuns failed", cause)
+            return { runs: [], prs: [] }
+          })
         // Entity-carrying like hydrate: the strict-JSON boundary applies here too.
-        return { runs: result.runs.map((run) => jsonReady(run)), prs: result.prs.map((pull) => jsonReady(pull)) }
-      },
+        return {
+          runs: result.runs.map((run) => jsonReady(run)),
+          prs: result.prs.map((pull) => jsonReady(pull)),
+          ...(result.unavailable !== undefined ? { unavailable: result.unavailable } : {}),
+        }
+      }),
       debug: async () => ({ server: await serverBuild(), directory: pluginRoot }),
-      merge: async (input) => {
+      telemetry: async (input) => telemetrySnapshot(telemetry, Date.now(), input.summary === true),
+      arm: async (input) => {
+        const armID = randomUUID()
+        // Arming never rewrites the global policy. Under the policy lock, the
+        // caller's acknowledged revision must still be the committed one; a
+        // stale snapshot is rejected instead of weakening every arm.
+        return withPolicyLock(async () => {
+          if (!await hasPolicy(ctx).catch(() => false)) return { armed: false, message: "gate policy not yet confirmed" }
+          const policy = await readPolicy(ctx).catch(() => undefined)
+          if (!policy || policy.rev !== input.policyRev) return { armed: false, message: "gate policy changed; retry arming" }
+          // Establish an empty same-head requirement now; the scheduler fills it
+          // from verified evidence without any window or caller payload.
+          const required = await mergeRequiredRuns(ctx, input.repo, input.number, "", [])
+          await writeArm(ctx, {
+            armID,
+            repo: input.repo,
+            number: input.number,
+            method: input.method,
+            requiredRev: required.rev,
+          })
+          return {
+            armed: true,
+            armID,
+            policyRev: policy.rev,
+            policy: {
+              waitForAllStatusChecks: policy.waitForAllStatusChecks,
+              requireApproval: policy.requireApproval,
+              requireResolvedThreads: policy.requireResolvedThreads,
+              mergeMethod: policy.mergeMethod,
+            },
+          }
+        })
+      },
+      disarm: async (input) => ({ removed: await disarmArm(ctx, input.repo, input.number, input.armID) }),
+      gatePolicy: async () => {
+        const policy = await readPolicy(ctx)
+        return {
+          waitForAllStatusChecks: policy.waitForAllStatusChecks,
+          requireApproval: policy.requireApproval,
+          requireResolvedThreads: policy.requireResolvedThreads,
+          mergeMethod: policy.mergeMethod,
+          rev: policy.rev,
+        }
+      },
+      setArmPolicy: async (input) =>
+        withPolicyLock(async () => {
+          const state = await readPolicyState(ctx).catch(() => undefined)
+          if (!state) return { stored: false, rev: input.expectedRev, conflict: true, error: true }
+          if (state.stored && state.policy.rev !== input.expectedRev)
+            return { stored: false, rev: state.policy.rev, conflict: true }
+          const committed = await writePolicyLocked(ctx, {
+            waitForAllStatusChecks: input.waitForAllStatusChecks,
+            requireApproval: input.requireApproval,
+            requireResolvedThreads: input.requireResolvedThreads,
+            mergeMethod: input.mergeMethod,
+          })
+          return { stored: true, rev: committed.rev, conflict: false }
+        }),
+      arms: async () => ({ entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
+        repo: entry.repo,
+        number: entry.number,
+        method: entry.method,
+        armID: entry.armID,
+      })) }),
+      merge: async (input) => traced(input.trace, "merge", async () => {
         const repo = await readRemote(input.directory)
         if (!repo) return { merged: false, message: "no repository resolved for this directory" }
         const source = sourceFor(repo.host)
@@ -296,7 +386,7 @@ export default Plugin.define({
         return coordinateMerge(key, input.expectedHeadSha, () =>
           source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx)),
         )
-      },
+      }),
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),
@@ -493,5 +583,10 @@ export default Plugin.define({
         }
       },
     })
+
+    return () => {
+      scheduler.stop()
+      setTelemetry(undefined)
+    }
   },
 })
