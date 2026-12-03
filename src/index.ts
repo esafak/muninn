@@ -25,7 +25,7 @@ import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
 import { createArmedScheduler } from "./armed-scheduler"
-import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicy, writePolicyLocked } from "./armed-store"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")

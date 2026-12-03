@@ -1696,21 +1696,40 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
         return
       }
-      const result = current && client
+      const result: {
+        armed: boolean
+        armID?: string
+        message?: string
+        ambiguous?: boolean
+      } = current && client
         ? await client.rpc(Muninn).arm({
             directory: current.directory,
             repo: pull.repo,
             number: pull.number,
             method,
             policyRev: publishedRev,
-          }).catch((): { armed: boolean; armID?: string } => ({ armed: false }))
-        : { armed: false }
+          }).catch((): { armed: boolean; armID?: string; message?: string; ambiguous?: boolean } => ({
+            armed: false,
+            ambiguous: true,
+          }))
+        : { armed: false, ambiguous: true }
       if (!result.armed) {
-        // Read-only reconciliation: acknowledge the server's policy and block
-        // writes if it differs from local settings. A failed read retries the
-        // read, never replays this window's stale settings.
+        if (result.ambiguous) {
+          ctx.toast.show({
+            title: `PR #${pull.number} arm unconfirmed`,
+            description: "Could not confirm whether this PR was armed; check its current state before retrying.",
+            variant: "error",
+          })
+          return
+        }
+        // An explicit rejection: read-only reconciliation acknowledges the
+        // server's policy and blocks writes if it differs from local settings.
         await reconcilePolicy()
-        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "Gate settings changed; review them and arm again.", variant: "error" })
+        ctx.toast.show({
+          title: `PR #${pull.number} could not be armed`,
+          description: result.message ?? "Gate settings are unconfirmed; retry once they settle.",
+          variant: "error",
+        })
         return
       }
       // Arm replies do not update the publisher's acknowledgement: a delayed
@@ -1811,6 +1830,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       return
     }
     policyBlocked = false
+    policyAttempts = 0
   }
   const schedulePolicyRetry = (): void => {
     if (policyRetry) clearTimeout(policyRetry)
@@ -1865,11 +1885,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // Retry the latest desired value with bounded backoff, regardless
           // of hydration or another settings change.
           publishedPolicy = ""
-          ctx.toast.show({
-            title: "Gate settings not confirmed",
-            description: "Muninn will retry; existing arms use the last confirmed server policy.",
-            variant: "default",
-          })
+          // One toast per failure streak; the footer carries the persistent
+          // unconfirmed marker while retries continue.
+          if (policyAttempts === 0)
+            ctx.toast.show({
+              title: "Gate settings not confirmed",
+              description: "Muninn will retry; existing arms use the last confirmed server policy.",
+              variant: "default",
+            })
           schedulePolicyRetry()
           return
         }

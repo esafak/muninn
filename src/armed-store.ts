@@ -149,14 +149,22 @@ export const withPolicyLock = async <T>(fn: () => Promise<T>): Promise<T> => {
 export const writePolicyLocked = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
   commitPolicy(ctx, next)
 
-export const writePolicy = (ctx: Plugin.Context, next: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> =>
-  withPolicyLock(() => commitPolicy(ctx, next))
-
 export const policyEqual = (left: Omit<ArmPolicy, "rev">, right: Omit<ArmPolicy, "rev">): boolean =>
   left.waitForAllStatusChecks === right.waitForAllStatusChecks &&
   left.requireApproval === right.requireApproval &&
   left.requireResolvedThreads === right.requireResolvedThreads &&
   left.mergeMethod === right.mergeMethod
+
+/** Pure policy transition: missing or changed settings produce the next
+ * durable record; stored identical settings produce no write at all. */
+export const nextPolicyRecord = (
+  current: { policy: ArmPolicy; stored: boolean } | undefined,
+  desired: Omit<ArmPolicy, "rev">,
+): { write: boolean; policy: ArmPolicy } => {
+  if (!current) return { write: true, policy: { ...desired, rev: 1 } }
+  if (current.stored && policyEqual(current.policy, desired)) return { write: false, policy: current.policy }
+  return { write: true, policy: { ...desired, rev: current.policy.rev + 1 } }
+}
 
 export const hasPolicy = async (ctx: Plugin.Context): Promise<boolean> =>
   (await ctx.storage.get(POLICY_KEY)) !== undefined
@@ -184,17 +192,16 @@ export const readPolicyState = async (ctx: Plugin.Context): Promise<{ policy: Ar
   }
 }
 
-const commitPolicy = async (ctx: Plugin.Context, policy: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> => {
-  const stored = await ctx.storage.get(POLICY_KEY)
-  const previous = await readPolicy(ctx)
-  // A missing record is distinct from explicitly stored defaults: the first
-  // write must be durable even when it equals the defaults, or arms would run
-  // against an unacknowledged gate.
-  if (stored !== undefined && policyEqual(previous, policy)) return previous
-  const next: ArmPolicy = { ...policy, rev: previous.rev + 1 }
-  await ctx.storage.set(POLICY_KEY, compact(next))
+const commitPolicy = async (ctx: Plugin.Context, desired: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> => {
+  const current = await readPolicyState(ctx)
+  const next = nextPolicyRecord(current, desired)
+  // A missing record is distinct from stored defaults: the first write is
+  // durable even when it equals the defaults. Identical stored settings are
+  // a true no-op.
+  if (!next.write) return next.policy
+  await ctx.storage.set(POLICY_KEY, compact(next.policy))
   // Arms read the current policy on each fresh attempt; no per-arm rewrite.
-  return next
+  return next.policy
 }
 
 export const readRequiredRuns = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<RequiredRuns | undefined> => {
@@ -224,6 +231,23 @@ export const mergeRunSet = (
   }
 }
 
+export type RequiredWriteMode = "grow-idempotent" | "authoritative"
+
+/** Pure revision transition. The grow path skips an unchanged write; the
+ * authoritative dispatch path always advances the revision and both records. */
+export const nextRequired = (
+  previous: RequiredRuns | undefined,
+  headSha: string,
+  runIds: readonly number[],
+  mode: RequiredWriteMode,
+): { headSha: string; runIds: number[]; rev: number; write: boolean } => {
+  const merged = mergeRunSet(previous, headSha, runIds)
+  const rev = (previous?.rev ?? 0) + 1
+  if (mode === "authoritative") return { headSha, runIds: merged.runIds, rev, write: true }
+  if (merged.unchanged && previous) return { headSha, runIds: merged.runIds, rev: previous.rev, write: false }
+  return { headSha, runIds: merged.runIds, rev, write: true }
+}
+
 /** A captured arm may only be committed while it is still the live consent. */
 export const canCommitArm = (currentArmID: string | undefined, expectedArmID: string): boolean =>
   currentArmID === expectedArmID && expectedArmID !== ""
@@ -243,12 +267,11 @@ export const mergeRequiredRuns = async (
 ): Promise<RequiredRuns> => {
   return withArmLock(repo, number, async () => {
     const previous = await readRequiredRuns(ctx, repo, number)
-    const merged = mergeRunSet(previous, headSha, runIds)
-    // Identical content is idempotent: no revision bump, no spurious stall.
-    if (merged.unchanged && previous) return previous
-    const next: RequiredRuns = { headSha, runIds: merged.runIds, rev: (previous?.rev ?? 0) + 1 }
-    await ctx.storage.set(requiredKey(repo, number), compact(next))
-    return next
+    const next = nextRequired(previous, headSha, runIds, "grow-idempotent")
+    if (!next.write && previous) return previous
+    const record: RequiredRuns = { headSha: next.headSha, runIds: next.runIds, rev: next.rev }
+    await ctx.storage.set(requiredKey(repo, number), compact(record))
+    return record
   })
 }
 
@@ -267,14 +290,12 @@ export const commitArmRequirementsLocked = async (
   const raw = await ctx.storage.get(armKey(repo, number))
   if (!isArm(raw) || !canCommitArm(raw.armID, armID)) return undefined
   const previous = await readRequiredRuns(ctx, repo, number)
-  const merged = mergeRunSet(previous, headSha, runIds)
-  // Unlike mergeRequiredRuns, this path always advances the revision and the
-  // arm together: it is the authoritative commit for the dispatch boundary.
-  const next: RequiredRuns = { headSha, runIds: merged.runIds, rev: (previous?.rev ?? 0) + 1 }
-  await ctx.storage.set(requiredKey(repo, number), compact(next))
+  const next = nextRequired(previous, headSha, runIds, "authoritative")
+  const record: RequiredRuns = { headSha: next.headSha, runIds: next.runIds, rev: next.rev }
+  await ctx.storage.set(requiredKey(repo, number), compact(record))
   const current: ArmRecord = raw
-  await ctx.storage.set(armKey(repo, number), compact({ ...current, requiredRev: next.rev }))
-  return next
+  await ctx.storage.set(armKey(repo, number), compact({ ...current, requiredRev: record.rev }))
+  return record
 }
 
 export const commitArmRequirements = (
