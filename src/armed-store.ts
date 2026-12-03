@@ -161,6 +161,29 @@ export const policyEqual = (left: Omit<ArmPolicy, "rev">, right: Omit<ArmPolicy,
 export const hasPolicy = async (ctx: Plugin.Context): Promise<boolean> =>
   (await ctx.storage.get(POLICY_KEY)) !== undefined
 
+/** One read distinguishes a missing record from an unreadable one. A storage
+ * error must not be mistaken for "no policy" (which would skip the revision
+ * check) or for a policy conflict (which would trigger a tight retry loop). */
+export const readPolicyState = async (ctx: Plugin.Context): Promise<{ policy: ArmPolicy; stored: boolean } | undefined> => {
+  const raw = await ctx.storage.get(POLICY_KEY)
+  if (raw === undefined) return { policy: DEFAULT_ARM_POLICY, stored: false }
+  if (!raw || typeof raw !== "object") return undefined
+  const candidate = raw as Record<string, unknown>
+  const method = ["merge", "squash", "rebase"].includes(String(candidate.mergeMethod))
+    ? candidate.mergeMethod as MergeMethod
+    : DEFAULT_ARM_POLICY.mergeMethod
+  return {
+    stored: true,
+    policy: {
+      waitForAllStatusChecks: typeof candidate.waitForAllStatusChecks === "boolean" ? candidate.waitForAllStatusChecks : true,
+      requireApproval: typeof candidate.requireApproval === "boolean" ? candidate.requireApproval : false,
+      requireResolvedThreads: typeof candidate.requireResolvedThreads === "boolean" ? candidate.requireResolvedThreads : false,
+      mergeMethod: method,
+      rev: typeof candidate.rev === "number" ? candidate.rev : 0,
+    },
+  }
+}
+
 const commitPolicy = async (ctx: Plugin.Context, policy: Omit<ArmPolicy, "rev">): Promise<ArmPolicy> => {
   const stored = await ctx.storage.get(POLICY_KEY)
   const previous = await readPolicy(ctx)

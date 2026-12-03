@@ -25,7 +25,7 @@ import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
 import { createArmedScheduler } from "./armed-scheduler"
-import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, withPolicyLock, writeArm, writePolicy, writePolicyLocked } from "./armed-store"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicy, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
@@ -359,11 +359,10 @@ export default Plugin.define({
       },
       setArmPolicy: async (input) =>
         withPolicyLock(async () => {
-          const stored = await hasPolicy(ctx).catch(() => false)
-          const current = await readPolicy(ctx).catch(() => undefined)
-          if (!current) return { stored: false, rev: input.expectedRev, conflict: true }
-          if (stored && current.rev !== input.expectedRev)
-            return { stored: false, rev: current.rev, conflict: true }
+          const state = await readPolicyState(ctx).catch(() => undefined)
+          if (!state) return { stored: false, rev: input.expectedRev, conflict: true, error: true }
+          if (state.stored && state.policy.rev !== input.expectedRev)
+            return { stored: false, rev: state.policy.rev, conflict: true }
           const committed = await writePolicyLocked(ctx, {
             waitForAllStatusChecks: input.waitForAllStatusChecks,
             requireApproval: input.requireApproval,

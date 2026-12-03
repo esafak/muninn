@@ -1778,6 +1778,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   let policyRetry: ReturnType<typeof setTimeout> | undefined
   let policyAttempts = 0
   let policyDisposed = false
+  let policyBlocked = false
   const schedulePolicyRetry = (): void => {
     if (policyRetry) clearTimeout(policyRetry)
     const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
@@ -1788,7 +1789,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }, delay)
   }
   const publishArmPolicy = (force = false) => {
-    if (policyDisposed) return
+    if (policyDisposed || policyBlocked) return
     const client = ctx.client
     if (!client) return
     const policy = armPolicy()
@@ -1808,12 +1809,38 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
           if (policyDisposed) return
           if (result.conflict) {
-            // A newer policy won: reconcile to the server revision and retry
-            // only the currently desired settings.
-            publishedRev = result.rev
-            publishedPolicy = ""
-            desiredPolicy = armPolicy()
-            continue
+            if (result.error) {
+              // Storage was unreadable: this is a temporary failure, not a
+              // policy divergence. Back off instead of retrying in a loop.
+              publishedPolicy = ""
+              schedulePolicyRetry()
+              return
+            }
+            // A newer policy won. Acknowledge it if our settings already match;
+            // otherwise stop and wait for an explicit settings change.
+            const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
+            if (server) {
+              publishedRev = server.rev
+              publishedPolicy = JSON.stringify({
+                waitForAllStatusChecks: server.waitForAllStatusChecks,
+                requireApproval: server.requireApproval,
+                requireResolvedThreads: server.requireResolvedThreads,
+                mergeMethod: server.mergeMethod,
+              })
+              if (JSON.stringify(armPolicy()) !== publishedPolicy) {
+                policyBlocked = true
+                ctx.toast.show({
+                  title: "Gate settings changed elsewhere",
+                  description: "Review the settings to publish your version; nothing was overwritten.",
+                  variant: "default",
+                })
+              }
+            } else {
+              publishedRev = result.rev
+              publishedPolicy = ""
+              schedulePolicyRetry()
+            }
+            return
           }
           publishedPolicy = JSON.stringify(next)
           publishedRev = result.rev
@@ -1843,6 +1870,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // hydration success or a superseded refresh.
   createEffect(() => {
     void JSON.stringify(armPolicy())
+    policyBlocked = false
     publishArmPolicy()
   })
 
