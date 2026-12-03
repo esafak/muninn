@@ -356,6 +356,16 @@ export const Muninn = Rpc.define({
         })),
       }),
     },
+    gatePolicy: {
+      input: z.object({}),
+      output: z.object({
+        waitForAllStatusChecks: z.boolean(),
+        requireApproval: z.boolean(),
+        requireResolvedThreads: z.boolean(),
+        mergeMethod: z.enum(["merge", "squash", "rebase"]),
+        rev: z.number(),
+      }),
+    },
     setArmPolicy: {
       input: z.object({
         waitForAllStatusChecks: z.boolean(),

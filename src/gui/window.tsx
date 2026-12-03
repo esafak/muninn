@@ -1682,6 +1682,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!ok) return
       const current = session()
       const client = ctx.client
+      // Never arm against a revision whose write outcome is unresolved or
+      // whose committed content differs from the settings just confirmed.
+      const desired = armPolicy()
+      const confirmed = publishedPolicy !== "" && publishedPolicy === JSON.stringify(desired) && !policyWrite && !policyRetry
+      if (!confirmed) {
+        publishArmPolicy()
+        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
+        return
+      }
       const result = current && client
         ? await client.rpc(Muninn).arm({
             directory: current.directory,
@@ -1689,16 +1698,27 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             number: pull.number,
             method,
             policyRev: publishedRev,
-          }).catch((): { armed: boolean; armID?: string; policyRev?: number; policy?: ArmPolicyInput } => ({ armed: false }))
+          }).catch((): { armed: boolean; armID?: string } => ({ armed: false }))
         : { armed: false }
       if (!result.armed) {
-        publishArmPolicy()
-        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "The gate policy changed or is not yet confirmed; retry after it settles.", variant: "error" })
+        // Reconcile with the server's committed policy before republishing:
+        // a stale rejection must not keep replaying the same old revision.
+        const server = await client?.rpc(Muninn).gatePolicy({}).catch(() => undefined)
+        if (server) {
+          publishedRev = server.rev
+          publishedPolicy = JSON.stringify({
+            waitForAllStatusChecks: server.waitForAllStatusChecks,
+            requireApproval: server.requireApproval,
+            requireResolvedThreads: server.requireResolvedThreads,
+            mergeMethod: server.mergeMethod,
+          })
+        }
+        publishArmPolicy(true)
+        ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "Gate settings changed; retry once the confirmed policy settles.", variant: "error" })
         return
       }
-      // Acknowledge only the exact policy revision the server bound to the arm.
-      if (result.policyRev !== undefined) publishedRev = result.policyRev
-      if (result.policy) publishedPolicy = JSON.stringify(result.policy)
+      // Arm replies do not update the publisher's acknowledgement: a delayed
+      // reply must never replace a newer confirmed policy.
       ctx.stores.armed.update((draft) => {
         if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
           draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
@@ -1751,6 +1771,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   let policyWrite: Promise<void> | undefined
   let policyRetry: ReturnType<typeof setTimeout> | undefined
   let policyAttempts = 0
+  let policyDisposed = false
   const schedulePolicyRetry = (): void => {
     if (policyRetry) clearTimeout(policyRetry)
     const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
@@ -1760,7 +1781,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       publishArmPolicy()
     }, delay)
   }
-  const publishArmPolicy = () => {
+  const publishArmPolicy = (force = false) => {
+    if (policyDisposed) return
     const client = ctx.client
     if (!client) return
     const policy = armPolicy()
@@ -1768,20 +1790,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       clearTimeout(policyRetry)
       policyRetry = undefined
     }
-    if (JSON.stringify(policy) === publishedPolicy && !policyWrite) return
+    if (!force && JSON.stringify(policy) === publishedPolicy && !policyWrite) return
     desiredPolicy = policy
     if (policyWrite) return
     policyWrite = (async () => {
       for (;;) {
         const next = desiredPolicy
-        if (!next) return
+        if (!next || policyDisposed) return
         desiredPolicy = undefined
         try {
           const result = await client.rpc(Muninn).setArmPolicy(next)
+          if (policyDisposed) return
           publishedPolicy = JSON.stringify(next)
           publishedRev = result.rev
           policyAttempts = 0
         } catch {
+          if (policyDisposed) return
           // Unknown outcome: the write may have committed with a lost reply.
           // Retry the latest desired value with bounded backoff, regardless
           // of hydration or another settings change.
@@ -1797,7 +1821,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
     })().finally(() => { policyWrite = undefined })
   }
-  onCleanup(() => { if (policyRetry) clearTimeout(policyRetry) })
+  onCleanup(() => {
+    policyDisposed = true
+    if (policyRetry) clearTimeout(policyRetry)
+  })
   // Gate settings are published as soon as they change, independent of
   // hydration success or a superseded refresh.
   createEffect(() => {

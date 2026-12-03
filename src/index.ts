@@ -347,6 +347,16 @@ export default Plugin.define({
         })
       },
       disarm: async (input) => ({ removed: await disarmArm(ctx, input.repo, input.number, input.armID) }),
+      gatePolicy: async () => {
+        const policy = await readPolicy(ctx)
+        return {
+          waitForAllStatusChecks: policy.waitForAllStatusChecks,
+          requireApproval: policy.requireApproval,
+          requireResolvedThreads: policy.requireResolvedThreads,
+          mergeMethod: policy.mergeMethod,
+          rev: policy.rev,
+        }
+      },
       setArmPolicy: async (input) => {
         const committed = await writePolicy(ctx, {
           waitForAllStatusChecks: input.waitForAllStatusChecks,
