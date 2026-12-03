@@ -1,0 +1,20 @@
+src/armed-store.ts
+  h_ea91e2db23540f 148-151
+src/gui/window.tsx
+  h_ea91e2db23540f 1668-1670,1684-1687,1721-1723,1808,1810-1817
+src/index.ts
+  h_ea91e2db23540f 28,360-374
+src/rpc.ts
+  h_ea91e2db23540f 375-376,378
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "890c196692c14a12accfc37e1177857ecb295240",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
