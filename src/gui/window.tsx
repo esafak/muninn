@@ -1706,20 +1706,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           }).catch((): { armed: boolean; armID?: string } => ({ armed: false }))
         : { armed: false }
       if (!result.armed) {
-        // Reconcile with the server's committed policy before republishing:
-        // a stale rejection must not keep replaying the same old revision.
-        const server = await client?.rpc(Muninn).gatePolicy({}).catch(() => undefined)
-        if (server) {
-          publishedRev = server.rev
-          publishedPolicy = JSON.stringify({
-            waitForAllStatusChecks: server.waitForAllStatusChecks,
-            requireApproval: server.requireApproval,
-            requireResolvedThreads: server.requireResolvedThreads,
-            mergeMethod: server.mergeMethod,
-          })
-        }
-        // Recovery is read-only: never let a rejected arm rewrite the global
-        // gate from this window's snapshot. The settings effect owns writes.
+        // Read-only reconciliation: acknowledge the server's policy and block
+        // writes if it differs from local settings. A failed read retries the
+        // read, never replays this window's stale settings.
+        await reconcilePolicy()
         ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "Gate settings changed; review them and arm again.", variant: "error" })
         return
       }
@@ -1779,6 +1769,49 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   let policyAttempts = 0
   let policyDisposed = false
   let policyBlocked = false
+  let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+  let reconcileAttempts = 0
+  const scheduleReconcile = (): void => {
+    if (reconcileTimer || policyDisposed) return
+    const delay = [1_000, 2_000, 4_000][Math.min(reconcileAttempts, 2)]!
+    reconcileAttempts++
+    reconcileTimer = setTimeout(() => {
+      reconcileTimer = undefined
+      void reconcilePolicy()
+    }, delay)
+  }
+  /** Read-only reconciliation: acknowledge the server's committed policy and
+   * block local writes until an actual settings edit. A failed read retries
+   * the read, never replays a stale local snapshot. */
+  const reconcilePolicy = async (): Promise<void> => {
+    if (policyDisposed) return
+    const client = ctx.client
+    if (!client) return
+    const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
+    if (policyDisposed) return
+    if (!server) {
+      scheduleReconcile()
+      return
+    }
+    reconcileAttempts = 0
+    publishedRev = server.rev
+    publishedPolicy = JSON.stringify({
+      waitForAllStatusChecks: server.waitForAllStatusChecks,
+      requireApproval: server.requireApproval,
+      requireResolvedThreads: server.requireResolvedThreads,
+      mergeMethod: server.mergeMethod,
+    })
+    if (JSON.stringify(armPolicy()) !== publishedPolicy) {
+      policyBlocked = true
+      ctx.toast.show({
+        title: "Gate settings changed elsewhere",
+        description: "Review the settings to publish your version; nothing was overwritten.",
+        variant: "default",
+      })
+      return
+    }
+    policyBlocked = false
+  }
   const schedulePolicyRetry = (): void => {
     if (policyRetry) clearTimeout(policyRetry)
     const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
@@ -1809,37 +1842,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
           if (policyDisposed) return
           if (result.conflict) {
-            if (result.error) {
-              // Storage was unreadable: this is a temporary failure, not a
-              // policy divergence. Back off instead of retrying in a loop.
-              publishedPolicy = ""
-              schedulePolicyRetry()
-              return
-            }
-            // A newer policy won. Acknowledge it if our settings already match;
-            // otherwise stop and wait for an explicit settings change.
-            const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
-            if (server) {
-              publishedRev = server.rev
-              publishedPolicy = JSON.stringify({
-                waitForAllStatusChecks: server.waitForAllStatusChecks,
-                requireApproval: server.requireApproval,
-                requireResolvedThreads: server.requireResolvedThreads,
-                mergeMethod: server.mergeMethod,
-              })
-              if (JSON.stringify(armPolicy()) !== publishedPolicy) {
-                policyBlocked = true
-                ctx.toast.show({
-                  title: "Gate settings changed elsewhere",
-                  description: "Review the settings to publish your version; nothing was overwritten.",
-                  variant: "default",
-                })
-              }
-            } else {
-              publishedRev = result.rev
-              publishedPolicy = ""
-              schedulePolicyRetry()
-            }
+            // Block writes until the committed policy is known: neither an
+            // unreadable store nor a newer policy may be overwritten by this
+            // window's snapshot.
+            publishedRev = result.rev
+            publishedPolicy = ""
+            policyBlocked = true
+            scheduleReconcile()
             return
           }
           publishedPolicy = JSON.stringify(next)
@@ -1865,6 +1874,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   onCleanup(() => {
     policyDisposed = true
     if (policyRetry) clearTimeout(policyRetry)
+    if (reconcileTimer) clearTimeout(reconcileTimer)
   })
   // Gate settings are published as soon as they change, independent of
   // hydration success or a superseded refresh.
