@@ -945,7 +945,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           removeArmsForPR(pull.repo, pull.number)
           mergedAwaitingRefresh.delete(key)
         }
-        publishArmPolicy()
         return true
       } catch (error) {
         // Reservation release already happened at the hydrate site (same op
@@ -1136,11 +1135,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!isDebounceCurrent() || opId !== lastSentOp) return
       publishFreshSafety(opId, freshKeysFor(completed.entities), armedRuns)
       rechain()
-      // An active transcript keeps admitting new hydrate ops, which supersede
-      // the refresh operations that normally drive armed merges. Drive from
-      // this operation's freshly published evidence too, so "merge when ready"
-      // still fires while the user is talking about the PR.
-      publishArmPolicy()
     }, HYDRATE_DEBOUNCE_MS)
   })
 
@@ -1685,20 +1679,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!ok) return
       const current = session()
       const client = ctx.client
+      const policy = armPolicy()
       const result = current && client
         ? await client.rpc(Muninn).arm({
             directory: current.directory,
             repo: pull.repo,
             number: pull.number,
             method,
-            policy: armPolicy(),
-          }).catch((): { armed: boolean; armID?: string } => ({ armed: false }))
+            policy,
+          }).catch((): { armed: boolean; armID?: string; policy?: ArmPolicyInput } => ({ armed: false }))
         : { armed: false }
       if (!result.armed) {
         ctx.toast.show({ title: `PR #${pull.number} could not be armed`, description: "The server could not record this arm; nothing was scheduled.", variant: "error" })
         return
       }
-      publishedPolicy = JSON.stringify(armPolicy())
+      // Acknowledge only the exact policy the server committed with this arm.
+      publishedPolicy = JSON.stringify(result.policy ?? policy)
       ctx.stores.armed.update((draft) => {
         if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
           draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
@@ -1777,6 +1773,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
     })().finally(() => { policyWrite = undefined })
   }
+  // Gate settings are published as soon as they change, independent of
+  // hydration success or a superseded refresh.
+  createEffect(() => {
+    void JSON.stringify(armPolicy())
+    publishArmPolicy()
+  })
 
   // Diagnostics footer: the pills' full decision state, plus which builds are loaded.
   const debugLine = () => {

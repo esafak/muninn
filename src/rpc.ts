@@ -336,6 +336,12 @@ export const Muninn = Rpc.define({
       output: z.object({
         armed: z.boolean(),
         armID: z.string().optional(),
+        policy: z.object({
+          waitForAllStatusChecks: z.boolean(),
+          requireApproval: z.boolean(),
+          requireResolvedThreads: z.boolean(),
+          mergeMethod: z.enum(["merge", "squash", "rebase"]),
+        }).optional(),
         message: z.string().optional(),
       }),
     },

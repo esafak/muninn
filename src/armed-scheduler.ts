@@ -11,6 +11,7 @@ import {
   commitArmRequirements,
   commitArmRequirementsLocked,
   disarmArm,
+  hasPolicy,
   needsRequirementRepair,
   withArmLock,
   withPolicyLock,
@@ -21,7 +22,7 @@ import {
   type ArmRecord,
 } from "./armed-store"
 import { coordinateMerge } from "./merge-coordinator"
-import type { SourceProvider, Auth, MergeResult } from "./providers/types"
+import type { SourceProvider, Auth, MergeResult, UnavailableResult } from "./providers/types"
 import { withTelemetry } from "./telemetry"
 
 const TICK_MS = 30_000
@@ -36,7 +37,7 @@ export interface ArmedScheduler {
 interface Discovery {
   runIds: number[]
   complete: boolean
-  unavailable?: { retryAfter: number }
+  unavailable?: UnavailableResult
 }
 
 export const createArmedScheduler = (
@@ -82,6 +83,9 @@ export const createArmedScheduler = (
     try {
       await withTelemetry({ operation: "armed-scheduler", trigger: "recovery", cadence: "single" }, async () => {
         const arms = await readArms(ctx)
+        // No durable policy means no authorized gate: fail closed until the
+        // GUI or an arm RPC commits one.
+        if (!await hasPolicy(ctx).catch(() => false)) return
         const policy = await readPolicy(ctx).catch(() => undefined)
         if (!policy) return
         for (const stored of arms) {
@@ -134,6 +138,7 @@ export const createArmedScheduler = (
           const result: MergeResult = await withPolicyLock(() => withArmLock(arm.repo, arm.number, async () => {
             const current = await readArm(ctx, arm.repo, arm.number).catch(() => undefined)
             if (!current || current.armID !== arm.armID || current.method !== arm.method) return { merged: false, message: "arm superseded" }
+            if (!await hasPolicy(ctx).catch(() => false)) return { merged: false, message: "policy unavailable" }
             const currentPolicy = await readPolicy(ctx).catch(() => undefined)
             if (!currentPolicy) return { merged: false, message: "policy unavailable" }
             const currentRequired = await readRequiredRuns(ctx, arm.repo, arm.number)
@@ -142,10 +147,7 @@ export const createArmedScheduler = (
             // One authoritative discovery at the dispatch boundary. GitHub's
             // run list is outside our locks, so it must be read here.
             const latest = await discover(arm, head)
-            if (latest.unavailable) {
-              deferredUntil.set(key, latest.unavailable.retryAfter + 1_000)
-              return { merged: false, message: "run discovery deferred" }
-            }
+            if (latest.unavailable) return { merged: false, unavailable: latest.unavailable }
             if (!latest.complete) {
               deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
               return { merged: false, message: "run discovery incomplete" }
@@ -154,7 +156,9 @@ export const createArmedScheduler = (
               await commitArmRequirementsLocked(ctx, arm.repo, arm.number, arm.armID, head, latest.runIds)
               return { merged: false, message: "run set expanded" }
             }
-            const recheck = await source.mergeEvidence(arm.repo, arm.number, currentRequired.runIds, auth)
+            const recheck = await source.mergeEvidence(
+              arm.repo, arm.number, currentRequired.runIds, auth, currentPolicy.requireResolvedThreads,
+            )
             if (recheck.unavailable) return { merged: false, unavailable: recheck.unavailable }
             if (!recheck.pull || recheck.pull.headSha !== head)
               return { merged: false, message: "evidence changed" }

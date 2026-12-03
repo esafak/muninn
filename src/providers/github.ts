@@ -1464,7 +1464,7 @@ export const github: SourceProvider = {
   /** Fresh, uncached reads for one armed merge attempt. A display result can
    * never satisfy this path: detail, reviews, checks and threads are all read
    * now, and only a read observed for this attempt is returned. */
-  mergeEvidence: async (repo, number, requiredRunIds, auth) => withQuotaCollector(async () => {
+  mergeEvidence: async (repo, number, requiredRunIds, auth, requireThreads) => withQuotaCollector(async () => {
     const generation = repositoryEpoch(repo)
     const token = await auth()
     const suppressed = cooldownGate("core", token)
@@ -1481,7 +1481,7 @@ export const github: SourceProvider = {
           ? fetchStatusChecks(repo, pull.head.sha, token).then((raw) =>
               combineStatusCheckResults(pull.head.sha, raw.statuses, raw.checkRuns, shouldPreferCompletedOverQueued(entity.mergeState ?? null)))
           : Promise.resolve(undefined),
-        open && entity.nodeId ? loadUnresolvedThreads(entity.nodeId, resolved) : Promise.resolve(undefined),
+        open && requireThreads && entity.nodeId ? loadUnresolvedThreads(entity.nodeId, resolved) : Promise.resolve(undefined),
         Promise.all(requiredRunIds.map(async (id) => {
           const run = await request<RunJson>(`/repos/${repo.owner}/${repo.repo}/actions/runs/${id}`, resolved)
           // A required run from another head is not evidence for this head.

@@ -98,7 +98,7 @@ export interface SourceProvider {
     unavailable?: UnavailableResult
   }>
   /** Fresh evidence for an armed write. Never served from the display caches. */
-  mergeEvidence: (repo: RepoRef, number: number, requiredRunIds: readonly number[], auth: Auth) => Promise<MergeEvidence>
+  mergeEvidence: (repo: RepoRef, number: number, requiredRunIds: readonly number[], auth: Auth, requireThreads: boolean) => Promise<MergeEvidence>
   /** Arms (or disarms) auto-merge: merge when checks pass and required reviews approve. */
   setAutoMerge: (
     repo: RepoRef,

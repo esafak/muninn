@@ -330,7 +330,16 @@ export default Plugin.define({
           method: input.method,
           requiredRev: required.rev,
         })
-        return { armed: true, armID }
+        return {
+          armed: true,
+          armID,
+          policy: {
+            waitForAllStatusChecks: policy.waitForAllStatusChecks,
+            requireApproval: policy.requireApproval,
+            requireResolvedThreads: policy.requireResolvedThreads,
+            mergeMethod: policy.mergeMethod,
+          },
+        }
       },
       disarm: async (input) => ({ removed: await disarmArm(ctx, input.repo, input.number, input.armID) }),
       setArmPolicy: async (input) => {
