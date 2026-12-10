@@ -223,6 +223,7 @@ export const Muninn = Rpc.define({
         method: z.enum(["merge", "squash", "rebase"]),
         expectedHeadSha: z.string(),
         confirmedStack: z.array(z.number()).optional(),
+        attemptId: z.string().optional(),
         trace: Trace.optional(),
       }),
       output: z.object({
@@ -238,6 +239,7 @@ export const Muninn = Rpc.define({
         external: z.boolean().optional(),
         method: z.enum(["merge", "squash", "rebase"]).optional(),
         via: z.enum(["manual", "armed"]).optional(),
+        attemptId: z.string().optional(),
         unavailable: Unavailable.optional(),
       }),
     },

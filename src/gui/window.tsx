@@ -1504,13 +1504,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
     confirmedStack: readonly number[],
+    attemptId: string,
   ): Promise<MergeOutcome> => {
     const current = session()
     const client = ctx.client
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
     const deleteBranch = ctx.stores.settings.value.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; unavailable?: { reason: string; retryAfter: number } } | undefined
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: current.directory,
@@ -1518,6 +1519,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         method,
         expectedHeadSha: pull.headSha,
         confirmedStack: [...confirmedStack],
+        attemptId,
       })
     } catch (error) {
       console.warn("[muninn] merge RPC transport failure", error)
@@ -1582,10 +1584,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       ctx.toast.show({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })
       return "failed"
     }
-    // Claimable only when the original submission's intent matches this
-    // manual merge: a resumed armed (or differently-methoded) request is
-    // observed as already-handled, never audited or cleaned up here.
-    if ((result.via && result.via !== "manual") || (result.method && result.method !== method)) {
+    // Claimable only by the confirmed attempt that submitted it: a resumed
+    // request from any other attempt (another click, session, or an armed
+    // dispatch) is observed as already-handled, never audited or cleaned
+    // up here.
+    if (result.attemptId !== attemptId || (result.via && result.via !== "manual") || (result.method && result.method !== method)) {
       if (via === "manual")
         ctx.toast.show({ title: `PR #${pull.number} was already merged`, variant: "default" })
       return "already-handled"
@@ -1645,10 +1648,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
     confirmedStack: readonly number[],
+    attemptId: string,
   ): Promise<MergeOutcome> => {
     const attemptSession = session()
     for (let attempt = 0; ; attempt++) {
-      const outcome = await fireMergeOnce(pull, method, via, confirmedStack)
+      const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId)
       if (outcome !== "transport") return outcome
       // Armed merges must not outlive consent: a disarm or gate change during a
       // backoff would not be seen. Leave the arm intact and let the next poll's
@@ -1697,7 +1701,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       danger: true,
     })
     if (!ok) return
-    const outcome = await fireMerge(pull, method, "manual", scope.numbers)
+    // One identity for this confirmation: transport retries below reuse
+    // it, any later click gets a fresh one and can only observe.
+    const outcome = await fireMerge(pull, method, "manual", scope.numbers, crypto.randomUUID())
     if (outcome === "transport") {
       ctx.toast.show({
         title: `PR #${pull.number} merge unavailable`,

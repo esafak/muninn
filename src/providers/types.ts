@@ -54,7 +54,7 @@ export interface MergeSettings {
 export type Auth = () => Promise<string | undefined>
 
 export type MergeResult =
-  | { merged: true; method?: MergeMethod; via?: "manual" | "armed" }
+  | { merged: true; method?: MergeMethod; via?: "manual" | "armed"; attemptId?: string }
   | {
     merged: false
     message?: string
@@ -76,6 +76,10 @@ export type MergeResult =
      * result resumes a request submitted earlier. */
     method?: MergeMethod
     via?: "manual" | "armed"
+    /** Identity of the original confirmed attempt that submitted the
+     * retained request. Only a caller presenting the same attempt may
+     * claim its outcome; everyone else only observes it. */
+    attemptId?: string
     unavailable?: UnavailableResult
   }
 
@@ -87,6 +91,10 @@ export interface MergeOptions {
   /** Who is submitting: a retained request may only be claimed (audited,
    * cleaned up after) by a caller matching this origin and method. */
   origin?: "manual" | "armed"
+  /** Identity of this confirmed attempt (one dialog confirmation, or one
+   * armed dispatch). Retained with the submitted request; only a caller
+   * presenting the same attemptId may claim its outcome. */
+  attemptId?: string
 }
 
 export interface SourceProvider {

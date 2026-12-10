@@ -387,6 +387,7 @@ export default Plugin.define({
           source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx), undefined, {
             confirmedStackNumbers: input.confirmedStack,
             origin: "manual",
+            attemptId: input.attemptId,
           }),
         )
       }),

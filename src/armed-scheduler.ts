@@ -5,6 +5,7 @@
  * rather than reusing a display result.
  */
 
+import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { mergeEvidenceSufficient, mergeReadyEvidence } from "./model"
 import {
@@ -174,6 +175,10 @@ export const createArmedScheduler = (
 
           // Both mutation boundaries are held across final authorization and
           // dispatch: neither a disarm nor a policy change can interleave.
+          // One attempt identity per dispatch: only this dispatch may claim
+          // a request it submitted; a resumed request from another attempt
+          // (manual or an earlier dispatch) is only observed.
+          const dispatchAttemptId = randomUUID()
           const result: MergeResult = await withPolicyLock(() => withArmLock(arm.repo, arm.number, async () => {
             const current = await readArm(ctx, arm.repo, arm.number).catch(() => undefined)
             if (!current || current.armID !== arm.armID || current.method !== arm.method) return { merged: false, message: "arm superseded" }
@@ -214,7 +219,7 @@ export const createArmedScheduler = (
             return coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed" }),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId }),
             )
           }))
           if ("unavailable" in result && result.unavailable) {
@@ -228,9 +233,9 @@ export const createArmedScheduler = (
             continue
           }
           if (result.pending && result.uuid) {
-            // Claimable only when the retained submission is this arm's own
-            // (armed origin, same method); anything else is observed.
-            const mine = result.external !== true && result.via === "armed" && result.method === arm.method
+            // Claimable only by the dispatch that submitted it; a resumed
+            // request from any other attempt is only observed.
+            const mine = result.external !== true && result.attemptId === dispatchAttemptId
             launchPoll(arm, head, result.uuid, mine)
             continue
           }

@@ -8,7 +8,7 @@ import type { Credential, Plugin } from "@opencode/plugin"
 import type { AutoMergeMethod, Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
 import type { Auth, Hydration, MergeMethod, MergeOptions, MergeResult, MergeSettings, SourceProvider } from "./types"
 import { execFile } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { activeTelemetry, collectedQuota, credentialAlias, normalizeRoute, record, signalQuota, withQuotaCollector, type QuotaSignal, type TelemetryEvent, type TelemetryKind, type TelemetryOutcome } from "../telemetry"
 
@@ -1314,11 +1314,13 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
 interface RetainedAsyncMerge {
   uuid: string
   expectedHeadSha: string
-  /** The submission's own method and caller origin. A later caller on the
-   * same head may observe this request, but only a caller matching both
-   * may claim its outcome (audit attribution, local cleanup). */
+  /** The submission's own method, caller origin, and confirmed-attempt
+   * identity. A later caller on the same head may observe this request,
+   * but only the original attempt may claim its outcome (audit
+   * attribution, local cleanup). */
   method: MergeMethod
   via: "manual" | "armed"
+  attemptId: string
 }
 const retainedAsyncMerges = new Map<string, RetainedAsyncMerge>()
 const retainedMergeKey = (repo: RepoRef, number: number): string =>
@@ -1425,14 +1427,18 @@ const classifyAsyncFailure = async (repo: RepoRef, number: number, expectedHeadS
 const pollAsyncMerge = async (repo: RepoRef, number: number, uuid: string, expectedHeadSha: string, auth: Auth, known: boolean): Promise<MergeResult> => {
   const key = retainedMergeKey(repo, number)
   const resolved = tokenAuth(await auth())
+  // Lifecycle is separate from attribution: any observer of a terminal or
+  // expired result clears the matching retained UUID, so a finished
+  // request can never block a fresh submission on the same head. Clearing
+  // grants no claim — known=false results below stay external.
   const clearRetained = (): void => {
-    if (known && retainedAsyncMerges.get(key)?.uuid === uuid) retainedAsyncMerges.delete(key)
+    if (retainedAsyncMerges.get(key)?.uuid === uuid) retainedAsyncMerges.delete(key)
   }
   const external = known ? {} : { external: true }
   // The original submission's intent rides along on known results so a
   // caller that resumed someone else's request cannot claim it as its own.
   const retained = known ? retainedAsyncMerges.get(key) : undefined
-  const intent = retained && retained.uuid === uuid ? { method: retained.method, via: retained.via } : {}
+  const intent = retained && retained.uuid === uuid ? { method: retained.method, via: retained.via, attemptId: retained.attemptId } : {}
   for (let attempt = 0; attempt < ASYNC_MERGE_MAX_POLLS; attempt++) {
     await sleep(asyncMergePollDelayMs(attempt))
     let result: AsyncMergeStatus
@@ -1497,7 +1503,7 @@ const submitAsyncMerge = async (
   const retained = retainedAsyncMerges.get(key)
   if (retained && retained.expectedHeadSha === expectedHeadSha) {
     if (!consented()) return superseded
-    return { merged: false, pending: true, uuid: retained.uuid, attempted: true, method: retained.method, via: retained.via }
+    return { merged: false, pending: true, uuid: retained.uuid, attempted: true, method: retained.method, via: retained.via, attemptId: retained.attemptId }
   }
   let downstack: number[] | undefined
   try {
@@ -1558,7 +1564,7 @@ const submitAsyncMerge = async (
       const knownRetained = retainedAsyncMerges.get(key)
       const known = knownRetained?.uuid === parsed.uuid
       const external = known ? {} : { external: true }
-      const intent = known && knownRetained ? { method: knownRetained.method, via: knownRetained.via } : {}
+      const intent = known && knownRetained ? { method: knownRetained.method, via: knownRetained.via, attemptId: knownRetained.attemptId } : {}
       if (parsed.expectedHeadSha && parsed.expectedHeadSha !== expectedHeadSha)
         return { merged: false, inFlight: true, message: "A merge for a different head SHA is already in progress on GitHub", attempted: known, ...external, ...intent }
       return { merged: false, pending: true, uuid: parsed.uuid, attempted: known, ...external, ...intent }
@@ -1573,8 +1579,9 @@ const submitAsyncMerge = async (
   const parsed = asyncMergeResponse(body)
   if (parsed.status === "pending") {
     const via = options?.origin ?? "manual"
-    retainedAsyncMerges.set(key, { uuid: parsed.uuid, expectedHeadSha, method, via })
-    return { merged: false, pending: true, uuid: parsed.uuid, attempted: true, method, via }
+    const attemptId = options?.attemptId ?? randomUUID()
+    retainedAsyncMerges.set(key, { uuid: parsed.uuid, expectedHeadSha, method, via, attemptId })
+    return { merged: false, pending: true, uuid: parsed.uuid, attempted: true, method, via, attemptId }
   }
   // No retained entry is cleared by this submission's response (see the
   // 409 path): only polling that UUID to a terminal result may clear it.
@@ -1860,12 +1867,15 @@ export const github: SourceProvider = {
   },
 
   /** Submit then poll to a terminal result (bounded; see submitAsyncMerge).
-   * The manual convenience path claims a resumed request only when the
-   * original submission's origin and method match this call. */
+   * The manual convenience path claims a resumed request only when it
+   * presents the original confirmed attempt's identity — a second click
+   * (even same method, same head) only observes the first attempt's. */
   merge: async (repo, number, method, expectedHeadSha, auth, beforePut, options) => {
-    const submitted = await submitAsyncMerge(repo, number, method, expectedHeadSha, auth, beforePut, { ...options, origin: "manual" })
-    if (submitted.merged || !submitted.pending || !submitted.uuid) return submitted
-    const mine = submitted.external !== true && submitted.via === "manual" && submitted.method === method
+    const attemptId = options?.attemptId ?? randomUUID()
+    const submitted = await submitAsyncMerge(repo, number, method, expectedHeadSha, auth, beforePut, { ...options, origin: "manual", attemptId })
+    if (submitted.merged || !submitted.uuid) return submitted
+    if (!submitted.pending) return submitted
+    const mine = submitted.external !== true && submitted.attemptId === attemptId
     return pollAsyncMerge(repo, number, submitted.uuid, expectedHeadSha, auth, mine)
   },
 
