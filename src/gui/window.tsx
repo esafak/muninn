@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, locateCheckout, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, locateCheckout, MAX_AUTO_RESUME_WAITS, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
 import type { CheckoutKind } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -1731,7 +1731,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // the first one's local cleanup (the server coordinator dedupes the
     // merge itself, not the GUI-side tree/branch removal).
     const loopKey = mergeKey(pull.repo, pull.number)
-    if (mergeInFlight.has(loopKey)) return "in-flight"
+    if (mergeInFlight.has(loopKey)) {
+      // The click already confirmed its dialog; acknowledge it so the
+      // coalesced flow doesn't look silently dropped.
+      if (via === "manual") ctx.toast.show({ title: `PR #${pull.number} merge is already being checked in this window`, variant: "default" })
+      return "in-flight"
+    }
     mergeInFlight.add(loopKey)
     try {
       // Capture the origin repo for the flow: refresh can transiently
@@ -1767,7 +1772,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // metadata-free coordinator-busy reply returns immediately. Past
           // the wait bound (or after a session switch) the stored pending
           // attempt stays resumable by hand while it survives.
-          if (via !== "manual" || !shouldAutoResumeMerge({ sessionCurrent: sessionCurrent(), waitsUsed: autoResumeWaits })) return "in-flight"
+          if (via !== "manual" || !shouldAutoResumeMerge({ sessionCurrent: sessionCurrent(), waitsUsed: autoResumeWaits })) {
+            // Bound exit (session still current) tells the user once that
+            // automatic checking stopped; a session-switch exit stays quiet.
+            if (via === "manual" && sessionCurrent() && autoResumeWaits >= MAX_AUTO_RESUME_WAITS)
+              ctx.toast.show({ title: `PR #${pull.number} still merging on GitHub`, description: "Automatic checking stopped. Use Resume checking on the pull request to continue.", variant: "default" })
+            return "in-flight"
+          }
           autoResumeWaits++
           resume = true
           suppressInFlightToast = true
@@ -1775,6 +1786,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (!sessionCurrent()) return "in-flight"
           continue
         }
+        // A claim lost mid-loop (server restart emptied the retained
+        // request) must not fall through to a fresh confirmation dialog
+        // long after the click: the retention-loss toast already explained
+        // it, so just refresh. First-dispatch attempt-gone is unchanged.
+        if (outcome === "attempt-gone" && autoResumeWaits > 0) return "in-flight"
         return outcome
       }
     } finally {
