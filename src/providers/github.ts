@@ -1303,9 +1303,10 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
 }
 
 // ── Async merges ────────────────────────────────────────────────────────────
-// The synchronous endpoint cannot merge stacked PRs (503, directing callers
-// here), so submissions go through `PUT .../merge-async` and outcomes are
-// polled from `GET .../merge-async/{uuid}`. Accepted request UUIDs that
+// The synchronous endpoint cannot merge stacked PRs (403: "Merging stacked
+// PRs via this endpoint is not supported. Use the asynchronous merge
+// endpoint instead"), so submissions go through `PUT .../merge-async` and
+// outcomes are polled from `GET .../merge-async/{uuid}`. Accepted request UUIDs that
 // Muninn itself submitted are retained for this server's lifetime: a retry
 // resumes by polling the retained result instead of resubmitting and
 // hoping GitHub's 409 still carries it. UUIDs from a 409 that Muninn did
