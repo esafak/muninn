@@ -227,6 +227,7 @@ export const Muninn = Rpc.define({
         headChanged: z.boolean().optional(),
         inFlight: z.boolean().optional(),
         alreadyHandled: z.boolean().optional(),
+        enqueued: z.boolean().optional(),
         unavailable: Unavailable.optional(),
       }),
     },

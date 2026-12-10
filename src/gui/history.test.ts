@@ -57,6 +57,18 @@ describe("auditTitle", () => {
     expect(auditTitle([failed], pull({ number: 2, state: "closed" }))).toBeUndefined()
   })
 
+  test("an enqueued merge reports the queue handoff until it merges", () => {
+    const enqueued = {
+      at: 1_794_192_637_000,
+      repo: repo("octo", "repo"),
+      number: 1,
+      kind: "merge-enqueued" as const,
+      via: "manual" as const,
+    }
+    expect(auditTitle([enqueued], pull({ number: 1 }))).toMatch(new RegExp(`^added to the merge queue by Muninn ${clock}$`))
+    expect(auditTitle([enqueued], pull({ number: 2 }))).toBeUndefined()
+  })
+
   test("merged on the forge without ledger evidence says so, open without evidence says nothing", () => {
     expect(auditTitle([], pull({ number: 1, state: "merged" }))).toBe("merged on the forge — not by Muninn")
     expect(auditTitle([], pull({ number: 1, state: "closed" }))).toBeUndefined()

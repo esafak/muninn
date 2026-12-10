@@ -38,6 +38,12 @@ describe("normalizeRoute", () => {
     expect(normalizeRoute("/repos/acme/widget/commits/0123456789abcdef/statuses", "github"))
       .toBe("/repos/:id/:id/commits/:sha/statuses")
   })
+  test("names the async merge surface and hides the request uuid", () => {
+    expect(normalizeRoute("/repos/acme/widget/pulls/4821/merge-async", "github"))
+      .toBe("/repos/:id/:id/pulls/:n/merge-async")
+    expect(normalizeRoute("/repos/acme/widget/pulls/4821/merge-async/630b9d5e-3f2a-4f7e-8b0c-2d5f9a8c1e42", "github"))
+      .toBe("/repos/:id/:id/pulls/:n/merge-async/:id")
+  })
 })
 
 describe("record", () => {

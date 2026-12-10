@@ -1476,7 +1476,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   /** Appends an evidence entry to the activity ledger, newest first, capped. */
   const record = (
     pull: PullEntity,
-    kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed",
+    kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed" | "merge-enqueued",
     via: "manual" | "when-ready",
     method?: "merge" | "squash" | "rebase",
     detail?: string,
@@ -1494,7 +1494,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (draft.entries.length > 200) draft.entries.length = 200
     })
 
-  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "transport" | "quota"
+  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "enqueued" | "transport" | "quota"
 
   /** Provider refusals are RETURNED as `{merged:false, message:"GitHub ..."}`;
    * transport failures (plugin reload → unregistered RPC, network abort) THROW.
@@ -1509,7 +1509,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
     const deleteBranch = ctx.stores.settings.value.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: current.directory,
@@ -1532,7 +1532,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       if (result.inFlight) {
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, description: result.message, variant: "default" })
         return "in-flight"
       }
       if (result.alreadyHandled) {
@@ -1549,6 +1549,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           variant: "default",
         })
         return "head-changed"
+      }
+      if (result.enqueued) {
+        // In the forge's merge queue, not merged yet: no local cleanup runs,
+        // the queue owns the outcome now.
+        record(pull, "merge-enqueued", via, method, result.message)
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number} added to the merge queue`, description: result.message ?? "GitHub will merge it once the queue processes it.", variant: "success" })
+        return "enqueued"
       }
       record(pull, "merge-failed", via, method, result.message)
       ctx.toast.show({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })

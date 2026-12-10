@@ -177,7 +177,9 @@ export const createArmedScheduler = (
             deferredUntil.set(key, result.unavailable.retryAfter + 1_000)
             continue
           }
-          if (result.merged || result.alreadyHandled) {
+          // Enqueued hands the PR to the forge's merge queue, which owns the
+          // outcome now; retrying would only re-report the same queue entry.
+          if (result.merged || result.alreadyHandled || result.enqueued) {
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }

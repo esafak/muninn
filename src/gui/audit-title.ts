@@ -5,7 +5,7 @@ export interface AuditEntry {
   at: number
   repo: RepoRef
   number: number
-  kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed"
+  kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed" | "merge-enqueued"
   method?: "merge" | "squash" | "rebase"
   via: "manual" | "when-ready"
   detail?: string
@@ -28,6 +28,8 @@ export const auditTitle = (entries: readonly AuditEntry[], pull: PullEntity): st
   const merged = match("merged")
   if (merged)
     return `${merged.method ?? "squash"} merged by Muninn (${time(merged.at)})${merged.via === "when-ready" ? " · when ready" : ""}${match("branch-deleted") ? " · branch deleted" : ""}${match("branch-delete-failed") ? " · branch deletion failed" : ""}`
+  const enqueued = match("merge-enqueued")
+  if (enqueued) return `added to the merge queue by Muninn (${time(enqueued.at)})${enqueued.via === "when-ready" ? " · when ready" : ""}`
   const failed = match("merge-failed")
   if (failed) return `merge failed (${time(failed.at)})${failed.detail ? ` — ${failed.detail}` : ""}`
   if (pull.state === "merged") return "merged on the forge — not by Muninn"

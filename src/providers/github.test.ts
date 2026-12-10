@@ -1,67 +1,63 @@
 import { describe, expect, test } from "bun:test"
-import { mergeResponse, staleHeadConflict, mergeAlreadyHandled, toPullEntity, runEntity, toIssueEntity, checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, cachedPromise, statusCheckCacheKey, statusSnapshotCacheKey, tokenAuth, repoMetadataCacheKey, directRunKeys, shouldFetchBranchJobs, withCachedChecks, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot, invalidatePullCacheEntries, entityTtlFor, repoFromUrl, repoFromFullName, unresolvedThreadCount } from "./github"
+import { asyncMergeResponse, asyncMergePollDelayMs, ASYNC_MERGE_MAX_POLLS, toPullEntity, runEntity, toIssueEntity, checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, cachedPromise, statusCheckCacheKey, statusSnapshotCacheKey, tokenAuth, repoMetadataCacheKey, directRunKeys, shouldFetchBranchJobs, withCachedChecks, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot, invalidatePullCacheEntries, entityTtlFor, repoFromUrl, repoFromFullName, unresolvedThreadCount } from "./github"
 import { PullEntity, RunEntity as RunEntitySchema } from "../rpc"
 
-describe("mergeResponse", () => {
-  test("a confirmed merge succeeds, with or without a message", () => {
-    expect(mergeResponse({ merged: true })).toEqual({ merged: true })
-    expect(mergeResponse({ merged: true, message: "squashed" })).toEqual({ merged: true })
+describe("asyncMergeResponse", () => {
+  const invalid = { status: "invalid", message: "GitHub returned an invalid async merge response" } as const
+
+  test("a pending result carries its uuid, message, and submitted head", () => {
+    expect(asyncMergeResponse({
+      status: "pending",
+      details: { message: "Merge request enqueued.", uuid: "u-1", merge_method: "squash", merge_action: "default", expected_head_sha: "abc" },
+    })).toEqual({ status: "pending", uuid: "u-1", message: "Merge request enqueued.", expectedHeadSha: "abc" })
   })
 
-  test("an unconfirmed 200 fails with the provider's message", () => {
-    expect(mergeResponse({ merged: false, message: "Already merged" })).toEqual({
-      merged: false,
-      message: "Already merged",
-    })
-    expect(mergeResponse({ merged: false })).toEqual({
-      merged: false,
-      message: "GitHub did not confirm that the pull request merged",
-    })
+  test("a pending result without a uuid cannot be polled and is invalid", () => {
+    expect(asyncMergeResponse({ status: "pending", details: { message: "Merge request enqueued." } })).toEqual(invalid)
+    expect(asyncMergeResponse({ status: "pending", details: { uuid: "" } })).toEqual(invalid)
+    expect(asyncMergeResponse({ status: "pending" })).toEqual(invalid)
   })
 
-  test("an object body without confirmation fails with the unconfirmed message", () => {
-    expect(mergeResponse({})).toEqual({
-      merged: false,
-      message: "GitHub did not confirm that the pull request merged",
-    })
-    expect(mergeResponse({ merged: "yes" })).toEqual({
-      merged: false,
-      message: "GitHub did not confirm that the pull request merged",
-    })
+  test("a merged result keeps its message when present", () => {
+    expect(asyncMergeResponse({ status: "merged", details: { message: "Pull request was merged.", sha: "def" } }))
+      .toEqual({ status: "merged", message: "Pull request was merged." })
+    expect(asyncMergeResponse({ status: "merged", details: { sha: "def" } })).toEqual({ status: "merged" })
   })
 
-  test("non-object bodies fail with the invalid-response message", () => {
-    const invalid = { merged: false, message: "GitHub returned an invalid merge response" }
-    expect(mergeResponse(null)).toEqual(invalid)
-    expect(mergeResponse(undefined)).toEqual(invalid)
-    expect(mergeResponse("merged")).toEqual(invalid)
-    expect(mergeResponse(42)).toEqual(invalid)
+  test("an enqueued result defaults its message — queued is not merged", () => {
+    expect(asyncMergeResponse({ status: "enqueued", details: { message: "Pull request was added to the merge queue." } }))
+      .toEqual({ status: "enqueued", message: "Pull request was added to the merge queue." })
+    expect(asyncMergeResponse({ status: "enqueued", details: {} }))
+      .toEqual({ status: "enqueued", message: "GitHub added the pull request to the merge queue" })
+  })
+
+  test("a failed result keeps the provider's message, with a default fallback", () => {
+    expect(asyncMergeResponse({ status: "failed", details: { message: "Merge conflict." } }))
+      .toEqual({ status: "failed", message: "Merge conflict." })
+    expect(asyncMergeResponse({ status: "failed" })).toEqual({ status: "failed", message: "GitHub async merge failed" })
+  })
+
+  test("unknown statuses and non-object bodies are invalid", () => {
+    expect(asyncMergeResponse({ status: "running", details: {} })).toEqual(invalid)
+    expect(asyncMergeResponse({})).toEqual(invalid)
+    expect(asyncMergeResponse(null)).toEqual(invalid)
+    expect(asyncMergeResponse(undefined)).toEqual(invalid)
+    expect(asyncMergeResponse("merged")).toEqual(invalid)
+    expect(asyncMergeResponse(42)).toEqual(invalid)
   })
 })
 
-describe("staleHeadConflict", () => {
-  test("classifies only a 409 confirmed against a different current head", () => {
-    expect(staleHeadConflict(409, "old-head", "new-head")).toBe(true)
-    expect(staleHeadConflict(409, "head", "head")).toBe(false)
-    expect(staleHeadConflict(409, "head", undefined)).toBe(false)
-    expect(staleHeadConflict(422, "old-head", "new-head")).toBe(false)
-  })
-})
-
-describe("mergeAlreadyHandled", () => {
-  test("a 405 against a merged PR is already handled", () => {
-    expect(mergeAlreadyHandled(405, { merged_at: "2026-11-10T00:33:47Z" })).toBe(true)
+describe("asyncMergePollDelayMs", () => {
+  test("backs off exponentially from 1s and caps at 8s", () => {
+    expect(Array.from({ length: 6 }, (_, attempt) => asyncMergePollDelayMs(attempt)))
+      .toEqual([1_000, 2_000, 4_000, 8_000, 8_000, 8_000])
   })
 
-  test("closed-unmerged, open, and absent PRs keep the original 405 failure", () => {
-    expect(mergeAlreadyHandled(405, { merged_at: null })).toBe(false)
-    expect(mergeAlreadyHandled(405, undefined)).toBe(false)
-  })
-
-  test("other statuses never count, even with a merge timestamp", () => {
-    expect(mergeAlreadyHandled(409, { merged_at: "2026-11-10T00:33:47Z" })).toBe(false)
-    expect(mergeAlreadyHandled(422, { merged_at: "2026-11-10T00:33:47Z" })).toBe(false)
-    expect(mergeAlreadyHandled(200, { merged_at: "2026-11-10T00:33:47Z" })).toBe(false)
+  test("the bounded poll budget stays near two minutes and sixteen reads", () => {
+    const total = Array.from({ length: ASYNC_MERGE_MAX_POLLS }, (_, attempt) => asyncMergePollDelayMs(attempt))
+      .reduce((sum, delay) => sum + delay, 0)
+    expect(ASYNC_MERGE_MAX_POLLS).toBe(16)
+    expect(total).toBe(111_000)
   })
 })
 

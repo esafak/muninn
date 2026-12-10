@@ -55,7 +55,7 @@ export type Auth = () => Promise<string | undefined>
 
 export type MergeResult =
   | { merged: true }
-  | { merged: false; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; unavailable?: UnavailableResult }
+  | { merged: false; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; unavailable?: UnavailableResult }
 
 export interface SourceProvider {
   /** Registry id, e.g. "github". */

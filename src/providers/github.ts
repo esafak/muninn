@@ -6,7 +6,7 @@
 
 import type { Credential, Plugin } from "@opencode/plugin"
 import type { AutoMergeMethod, Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
-import type { Auth, Hydration, MergeMethod, MergeSettings, SourceProvider } from "./types"
+import type { Auth, Hydration, MergeMethod, MergeResult, MergeSettings, SourceProvider } from "./types"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { promisify } from "node:util"
@@ -282,24 +282,70 @@ interface RepoJson {
   delete_branch_on_merge: boolean
 }
 
-export const mergeResponse = (body: unknown): { merged: boolean; message?: string } => {
-  if (!body || typeof body !== "object") return { merged: false, message: "GitHub returned an invalid merge response" }
-  const result = body as { merged?: unknown; message?: unknown }
-  if (result.merged === true) return { merged: true }
-  return {
-    merged: false,
-    message: typeof result.message === "string" ? result.message : "GitHub did not confirm that the pull request merged",
+/** Normalized async-merge result shared by the submit (`PUT .../merge-async`)
+ * and poll (`GET .../merge-async/{uuid}`) endpoints. `pending` carries the
+ * request UUID to poll, plus the head SHA the request was submitted for when
+ * GitHub reports it. `enqueued` is terminal for the request but NOT a merge:
+ * the merge queue owns the outcome from there. */
+export type AsyncMergeStatus =
+  | { status: "pending"; uuid: string; message?: string; expectedHeadSha?: string }
+  | { status: "merged"; message?: string }
+  | { status: "enqueued"; message: string }
+  | { status: "failed"; message: string }
+  | { status: "invalid"; message: string }
+
+const ASYNC_MERGE_INVALID = "GitHub returned an invalid async merge response"
+
+export const asyncMergeResponse = (body: unknown): AsyncMergeStatus => {
+  if (!body || typeof body !== "object") return { status: "invalid", message: ASYNC_MERGE_INVALID }
+  const result = body as { status?: unknown; details?: unknown }
+  const raw = result.details && typeof result.details === "object"
+    ? result.details as { message?: unknown; uuid?: unknown; expected_head_sha?: unknown }
+    : {}
+  const message = typeof raw.message === "string" && raw.message ? raw.message : undefined
+  switch (result.status) {
+    case "pending": {
+      const uuid = typeof raw.uuid === "string" && raw.uuid ? raw.uuid : undefined
+      if (!uuid) return { status: "invalid", message: ASYNC_MERGE_INVALID }
+      const expectedHeadSha = typeof raw.expected_head_sha === "string" && raw.expected_head_sha ? raw.expected_head_sha : undefined
+      return {
+        status: "pending",
+        uuid,
+        ...(message ? { message } : {}),
+        ...(expectedHeadSha ? { expectedHeadSha } : {}),
+      }
+    }
+    case "merged":
+      return { status: "merged", ...(message ? { message } : {}) }
+    case "enqueued":
+      return { status: "enqueued", message: message ?? "GitHub added the pull request to the merge queue" }
+    case "failed":
+      return { status: "failed", message: message ?? "GitHub async merge failed" }
+    default:
+      return { status: "invalid", message: ASYNC_MERGE_INVALID }
   }
 }
 
-export const staleHeadConflict = (status: number, expectedHeadSha: string, currentHeadSha: string | undefined): boolean =>
-  status === 409 && currentHeadSha !== undefined && currentHeadSha !== expectedHeadSha
+/** Bounded polling for an async merge: exponential backoff 1s→8s across
+ * `ASYNC_MERGE_MAX_POLLS` waits (~110s total, at most 16 result reads). A
+ * stack merge can take minutes; a still-pending request is then reported
+ * in-flight instead of blocking forever, and the caller's next attempt
+ * resumes the same request through the submit endpoint's 409. */
+export const ASYNC_MERGE_MAX_POLLS = 16
+const ASYNC_MERGE_POLL_BASE_MS = 1_000
+const ASYNC_MERGE_POLL_MAX_MS = 8_000
+export const asyncMergePollDelayMs = (attempt: number): number =>
+  Math.min(ASYNC_MERGE_POLL_MAX_MS, ASYNC_MERGE_POLL_BASE_MS * 2 ** attempt)
 
-/** A failed merge PUT that actually confirms an already-merged PR: a post-grace
- * retry reaching the forge after dedupe expiry. Only a truthy `merged_at`
- * counts — a closed-unmerged or open PR keeps the original failure. */
-export const mergeAlreadyHandled = (status: number, latest: { merged_at: string | null } | undefined): boolean =>
-  status === 405 && !!latest?.merged_at
+const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** The synchronous GitHub error shape (`{message, ...}`), for failures that
+ * are not async-merge results. */
+const apiErrorMessage = (body: unknown): string | undefined => {
+  if (!body || typeof body !== "object") return undefined
+  const message = (body as { message?: unknown }).message
+  return typeof message === "string" && message ? message : undefined
+}
 
 const request = async <T>(path: string, auth: Auth): Promise<T | undefined> => {
   const token = await auth()
@@ -1507,25 +1553,69 @@ export const github: SourceProvider = {
     }
   }),
 
+  /** Submits via the async merge endpoint (`PUT .../merge-async`) and polls
+   * its result: the synchronous endpoint cannot merge stacked PRs (it
+   * answers 503 directing callers here). A still-pending request after the
+   * poll budget resolves in-flight; the next attempt resumes the same
+   * request through the submit endpoint's 409. */
   merge: async (repo, number, method, expectedHeadSha, auth, beforePut) => {
     const token = await auth()
     const resolved = tokenAuth(token)
     const suppressed = cooldownGate("core", token)
     if (suppressed) return { merged: false, unavailable: suppressed }
     if (beforePut && !beforePut(repositoryEpoch(repo))) return { merged: false, message: "arm superseded before dispatch" }
+    // A failed async merge is classified against a fresh pull read: the PR
+    // may have merged anyway, or its head may have moved past the guarded
+    // SHA (a push between submit and execution cancels the request).
+    const classifyFailure = async (message: string): Promise<MergeResult> => {
+      const latest = await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved).catch(() => undefined)
+      if (latest?.merged_at) {
+        invalidatePullCaches(repo, number)
+        return { merged: false, alreadyHandled: true }
+      }
+      if (latest && latest.head.sha !== expectedHeadSha) {
+        invalidatePullCaches(repo, number)
+        return { merged: false, headChanged: true, message }
+      }
+      return { merged: false, message }
+    }
+    const pollAsync = async (uuid: string): Promise<MergeResult> => {
+      for (let attempt = 0; attempt < ASYNC_MERGE_MAX_POLLS; attempt++) {
+        await sleep(asyncMergePollDelayMs(attempt))
+        let result: AsyncMergeStatus
+        try {
+          const body = await request<unknown>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async/${encodeURIComponent(uuid)}`, resolved)
+          if (body === undefined)
+            return { merged: false, message: "GitHub async merge result expired before completing; check the pull request before retrying" }
+          result = asyncMergeResponse(body)
+        } catch (error) {
+          if (error instanceof RateLimitError) return { merged: false, unavailable: unavailable(armCooldown(error)) }
+          throw error
+        }
+        if (result.status === "pending") continue
+        if (result.status === "merged") {
+          invalidatePullCaches(repo, number)
+          return { merged: true }
+        }
+        if (result.status === "enqueued") return { merged: false, enqueued: true, message: result.message }
+        if (result.status === "failed") return classifyFailure(result.message)
+        return { merged: false, message: result.message }
+      }
+      return { merged: false, inFlight: true, message: "GitHub is still merging this pull request in the background; retry to resume checking its status" }
+    }
     const gate = fetchGate("core", token)
     if (gate.blocked) return { merged: false, unavailable: unavailable(gate.blocked) }
-    const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, "github")
+    const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, "github")
     const headers = {
       accept: "application/vnd.github+json",
       "user-agent": "muninn",
       ...(token ? { authorization: `Bearer ${token}` } : {}),
     }
     const started = Date.now()
-    const merge = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, {
+    const submit = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, {
       method: "PUT",
       headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ sha: expectedHeadSha, merge_method: method }),
+      body: JSON.stringify({ sha: expectedHeadSha, merge_method: method, merge_action: "default" }),
       signal: AbortSignal.timeout(20_000),
     }).catch((error: unknown) => {
       gate.release?.()
@@ -1534,36 +1624,40 @@ export const github: SourceProvider = {
     })
     gate.release?.()
     const durationMs = Date.now() - started
-    const observed = quotaObservation(merge.headers)
-    noteQuota(merge.headers, token, "core")
-    if (!merge.ok) {
-      const limited = merge.status === 429 || (merge.status === 403 && (observed.remaining === 0 || merge.headers.get("retry-after")))
+    const observed = quotaObservation(submit.headers)
+    noteQuota(submit.headers, token, "core")
+    const body: unknown = await submit.json().catch(() => undefined)
+    if (!submit.ok) {
+      const limited = submit.status === 429 || (submit.status === 403 && (observed.remaining === 0 || submit.headers.get("retry-after")))
       note("fetch", "core", "PUT", route, limited ? "rate-limited" : "error", token, { durationMs, ...observed })
       if (limited) {
-        const error = new RateLimitError("core", observed.reset, retrySeconds(merge.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
+        const error = new RateLimitError("core", observed.reset, retrySeconds(submit.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
         return { merged: false, unavailable: unavailable(armCooldown(error)) }
       }
-      const detail = await merge.json().catch(() => ({ message: merge.statusText }))
-      const latest = merge.status === 409 || merge.status === 405
-        ? await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved).catch(() => undefined)
-        : undefined
-      const headChanged = staleHeadConflict(merge.status, expectedHeadSha, latest?.head.sha)
-      if (headChanged && latest) invalidatePullCaches(repo, number)
-      if (mergeAlreadyHandled(merge.status, latest)) {
-        invalidatePullCaches(repo, number)
-        return { merged: false, alreadyHandled: true }
+      const parsed = asyncMergeResponse(body)
+      // 409: a merge request is already pending. Resume polling it when it
+      // was submitted for the head we are guarding; its options may differ
+      // from ours, but a different expected head is not ours to wait on.
+      if (submit.status === 409 && parsed.status === "pending") {
+        if (parsed.expectedHeadSha && parsed.expectedHeadSha !== expectedHeadSha)
+          return { merged: false, inFlight: true, message: "A merge for a different head SHA is already in progress on GitHub" }
+        return pollAsync(parsed.uuid)
       }
-      return {
-        merged: false,
-        message: `GitHub ${merge.status}: ${(detail as { message?: string }).message ?? merge.statusText}`,
-        ...(headChanged ? { headChanged: true } : {}),
-      }
+      if (submit.status === 400 && parsed.status === "failed") return classifyFailure(parsed.message)
+      return { merged: false, message: `GitHub ${submit.status}: ${apiErrorMessage(body) ?? submit.statusText}` }
     }
     note("fetch", "core", "PUT", route, "ok", token, { durationMs, ...observed })
-    const outcome = mergeResponse(await merge.json().catch(() => undefined))
-    if (!outcome.merged) return outcome
-    invalidatePullCaches(repo, number)
-    return { merged: true }
+    const parsed = asyncMergeResponse(body)
+    if (parsed.status === "invalid") return { merged: false, message: parsed.message }
+    // A merged submit result (200) means the PR was already merged before
+    // this request; only a polled merge is one this attempt waited for.
+    if (parsed.status === "merged") {
+      invalidatePullCaches(repo, number)
+      return { merged: false, alreadyHandled: true }
+    }
+    if (parsed.status === "enqueued") return { merged: false, enqueued: true, message: parsed.message }
+    if (parsed.status === "failed") return classifyFailure(parsed.message)
+    return pollAsync(parsed.uuid)
   },
 
   /** Arms or disarms auto-merge — merge when CI is green and required reviews pass.
