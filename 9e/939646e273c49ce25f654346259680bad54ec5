@@ -1,0 +1,14 @@
+src/providers/github.ts
+  h_ea91e2db23540f 1306-1309
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9e939646e273c49ce25f654346259680bad54ec5",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
