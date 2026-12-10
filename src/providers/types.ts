@@ -80,6 +80,15 @@ export type MergeResult =
      * retained request. Only a caller presenting the same attempt may
      * claim its outcome; everyone else only observes it. */
     attemptId?: string
+    /** The submission would merge PRs below this one in its stack and the
+     * caller confirmed none of them: deterministic until the stack or the
+     * caller's consent changes, so schedulers should defer long. */
+    stackConsentRequired?: boolean
+    /** The request's outcome could not be established (its status record
+     * expired): unknown, not failed. */
+    outcomeUnknown?: boolean
+    /** A resume-only attempt found no retained request to resume. */
+    attemptGone?: boolean
     unavailable?: UnavailableResult
   }
 
@@ -95,6 +104,9 @@ export interface MergeOptions {
    * armed dispatch). Retained with the submitted request; only a caller
    * presenting the same attemptId may claim its outcome. */
   attemptId?: string
+  /** Only resume the retained request for `attemptId`; never submit a new
+   * one. Resolves `attemptGone` when nothing retained matches. */
+  resumeOnly?: boolean
 }
 
 export interface SourceProvider {

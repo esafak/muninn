@@ -1445,8 +1445,15 @@ const pollAsyncMerge = async (repo: RepoRef, number: number, uuid: string, expec
     try {
       const body = await request<unknown>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async/${encodeURIComponent(uuid)}`, resolved)
       if (body === undefined) {
+        // The retained result expired (24h) or never existed: classify
+        // against a fresh pull read, but an unconfirmed outcome stays
+        // unknown — losing the status record does not prove failure.
         clearRetained()
-        return { merged: false, message: "GitHub async merge result expired before completing; check the pull request before retrying", attempted: known, ...external, ...intent }
+        const message = "GitHub no longer has the async merge result and Muninn could not confirm the outcome; check the pull request before retrying"
+        const classified = await classifyAsyncFailure(repo, number, expectedHeadSha, message, resolved)
+        if (classified.alreadyHandled || classified.headChanged)
+          return known ? { ...classified, ...intent } : { ...classified, external: true }
+        return { merged: false, outcomeUnknown: true, message, attempted: known, ...external, ...intent }
       }
       result = asyncMergeResponse(body)
     } catch (error) {
@@ -1501,6 +1508,11 @@ const submitAsyncMerge = async (
   // Resume, never resubmit: a retained request for this exact head is
   // polled by the caller via its UUID.
   const retained = retainedAsyncMerges.get(key)
+  // Resume-only callers (a GUI re-presenting its confirmed attempt) must
+  // never silently submit a new request: without the matching retained
+  // entry there is nothing to resume.
+  if (options?.resumeOnly && (!retained || retained.attemptId !== options.attemptId || retained.expectedHeadSha !== expectedHeadSha))
+    return { merged: false, attemptGone: true, attemptId: options.attemptId, message: "The pending merge request from that confirmation is no longer retained; confirm a new merge to submit it again" }
   if (retained && retained.expectedHeadSha === expectedHeadSha) {
     if (!consented()) return superseded
     return { merged: false, pending: true, uuid: retained.uuid, attempted: true, method: retained.method, via: retained.via, attemptId: retained.attemptId }
@@ -1519,6 +1531,7 @@ const submitAsyncMerge = async (
   if (unconfirmed.length)
     return {
       merged: false,
+      stackConsentRequired: true,
       message: `Merging PR #${number} would also merge ${
         unconfirmed.map((entry) => `#${entry}`).join(", ")
       } below it in the stack; confirm the full stack scope to merge it`,
@@ -1573,7 +1586,13 @@ const submitAsyncMerge = async (
     // it may belong to an earlier submission (e.g. a different head) whose
     // own terminal poll result is the only thing that may clear it.
     if (submit.status === 400 && parsed.status === "failed") return classifyAsyncFailure(repo, number, expectedHeadSha, parsed.message, resolved)
-    return { merged: false, message: `GitHub ${submit.status}: ${apiErrorMessage(body) ?? submit.statusText}` }
+    const detail = `GitHub ${submit.status}: ${apiErrorMessage(body) ?? submit.statusText}`
+    // Non-envelope refusals that may mean stale head or already-merged
+    // (the synchronous endpoint's 409/405 heritage) get the same fresh
+    // pull classification; the original detail survives when neither fits.
+    if (submit.status === 405 || submit.status === 409 || submit.status === 422)
+      return classifyAsyncFailure(repo, number, expectedHeadSha, detail, resolved)
+    return { merged: false, message: detail }
   }
   note("fetch", "core", "PUT", route, "ok", token, { durationMs, ...observed })
   const parsed = asyncMergeResponse(body)

@@ -28,9 +28,13 @@ export const auditTitle = (entries: readonly AuditEntry[], pull: PullEntity): st
   const merged = match("merged")
   if (merged)
     return `${merged.method ?? "squash"} merged by Muninn (${time(merged.at)})${merged.via === "when-ready" ? " · when ready" : ""}${match("branch-deleted") ? " · branch deleted" : ""}${match("branch-delete-failed") ? " · branch deletion failed" : ""}`
+  // A queue handoff is not terminal: a newer failure (e.g. the queue later
+  // ejected the PR and a retry failed) outranks an older enqueue.
   const enqueued = match("merge-enqueued")
-  if (enqueued) return `added to the merge queue by Muninn (${time(enqueued.at)})${enqueued.via === "when-ready" ? " · when ready" : ""}`
   const failed = match("merge-failed")
+  if (failed && (!enqueued || failed.at >= enqueued.at))
+    return `merge failed (${time(failed.at)})${failed.detail ? ` — ${failed.detail}` : ""}`
+  if (enqueued) return `added to the merge queue by Muninn (${time(enqueued.at)})${enqueued.via === "when-ready" ? " · when ready" : ""}`
   if (failed) return `merge failed (${time(failed.at)})${failed.detail ? ` — ${failed.detail}` : ""}`
   if (pull.state === "merged") return "merged on the forge — not by Muninn"
   return undefined

@@ -388,6 +388,7 @@ export default Plugin.define({
             confirmedStackNumbers: input.confirmedStack,
             origin: "manual",
             attemptId: input.attemptId,
+            resumeOnly: input.resumeOnly,
           }),
         )
       }),

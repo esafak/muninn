@@ -67,6 +67,10 @@ describe("auditTitle", () => {
     }
     expect(auditTitle([enqueued], pull({ number: 1 }))).toMatch(new RegExp(`^added to the merge queue by Muninn ${clock}$`))
     expect(auditTitle([enqueued], pull({ number: 2 }))).toBeUndefined()
+    const laterFailure = { ...enqueued, at: enqueued.at + 60_000, kind: "merge-failed" as const, detail: "queue ejected" }
+    expect(auditTitle([enqueued, laterFailure], pull({ number: 1 }))).toMatch(new RegExp(`^merge failed ${clock} — queue ejected$`))
+    const laterEnqueue = { ...laterFailure, at: enqueued.at + 120_000, kind: "merge-enqueued" as const, detail: undefined }
+    expect(auditTitle([laterFailure, laterEnqueue], pull({ number: 1 }))).toMatch(new RegExp(`^added to the merge queue by Muninn ${clock}$`))
   })
 
   test("merged on the forge without ledger evidence says so, open without evidence says nothing", () => {

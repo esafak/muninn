@@ -224,6 +224,7 @@ export const Muninn = Rpc.define({
         expectedHeadSha: z.string(),
         confirmedStack: z.array(z.number()).optional(),
         attemptId: z.string().optional(),
+        resumeOnly: z.boolean().optional(),
         trace: Trace.optional(),
       }),
       output: z.object({
@@ -240,6 +241,9 @@ export const Muninn = Rpc.define({
         method: z.enum(["merge", "squash", "rebase"]).optional(),
         via: z.enum(["manual", "armed"]).optional(),
         attemptId: z.string().optional(),
+        stackConsentRequired: z.boolean().optional(),
+        outcomeUnknown: z.boolean().optional(),
+        attemptGone: z.boolean().optional(),
         unavailable: Unavailable.optional(),
       }),
     },
