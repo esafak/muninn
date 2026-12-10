@@ -1501,7 +1501,10 @@ const submitAsyncMerge = async (
   const token = await auth()
   const resolved = tokenAuth(token)
   const suppressed = cooldownGate("core", token)
-  if (suppressed) return { merged: false, unavailable: suppressed }
+  // A resume-only caller already submitted this request earlier: a
+  // submit-stage cooldown still happened after that attempt, so report it
+  // attempted (without attemptId — the GUI keeps its stored attempt).
+  if (suppressed) return { merged: false, unavailable: suppressed, ...(options?.resumeOnly ? { attempted: true } : {}) }
   const key = retainedMergeKey(repo, number)
   const consented = (): boolean => !beforePut || beforePut(repositoryEpoch(repo))
   const superseded: MergeFailure = { merged: false, message: "arm superseded before dispatch" }

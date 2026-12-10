@@ -127,6 +127,12 @@ export const createArmedScheduler = (
     try {
       await withTelemetry({ operation: "armed-scheduler", trigger: "recovery", cadence: "single" }, async () => {
         const arms = await readArms(ctx)
+        // Prune deferrals for arm IDs no longer listed (disarmed/re-armed):
+        // schedule() derives its cadence from every entry, and a stale
+        // expired key would otherwise force permanent 5s ticks.
+        const activeDeferKeys = new Set(arms.map((arm) => `${keyOf(arm)}@${arm.armID}`))
+        for (const deferKey of deferredUntil.keys())
+          if (!activeDeferKeys.has(deferKey)) deferredUntil.delete(deferKey)
         // No durable policy means no authorized gate: fail closed until the
         // GUI or an arm RPC commits one.
         if (!await hasPolicy(ctx).catch(() => false)) return

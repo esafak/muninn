@@ -361,6 +361,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   const session = () => ctx.sessions.current()
 
+  /** This window's still-pending confirmed attempt for a pull, when it is
+   * bound to the live session/checkout and the pull's current head. */
+  const resumableAttemptFor = (pull: PullEntity): PendingMergeAttempt | undefined => {
+    const stored = pendingMergeAttempts.get(mergeKey(pull.repo, pull.number))
+    const current = session()
+    return stored && current && stored.sessionID === current.id && stored.directory === current.directory && stored.headSha === pull.headSha
+      ? stored
+      : undefined
+  }
+
   /** The projected messages of the mounted session — the only text Muninn scans. */
   const messageList = () => {
     const current = session()
@@ -1521,8 +1531,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     attemptId: string,
     resumeOnly: boolean,
     choices: { deleteBranch: boolean; fastForward: boolean },
+    // The session/checkout captured at confirmation: dispatch and cleanup
+    // stay pinned to it even if the user switches sessions mid-flight.
+    originSession: { id: string; directory: string },
   ): Promise<MergeOutcome> => {
-    const current = session()
+    const current = originSession
     const client = ctx.client
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
@@ -1575,7 +1588,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           ctx.toast.show({
             title: `PR #${pull.number} merge unavailable`,
             description: result.attempted
-              ? "The merge was submitted, but the forge quota was exhausted while checking its result. After the quota resets, click Merge again to resume checking it."
+              ? "The merge was submitted, but the forge quota was exhausted while checking its result. After the quota resets, resume checking from the pull request to check its result."
               : "The forge quota is exhausted; the merge was not attempted. Try merging again after the quota resets.",
             variant: "default",
           })
@@ -1699,10 +1712,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     attemptId: string,
     resumeOnly: boolean,
     choices: { deleteBranch: boolean; fastForward: boolean },
+    originSession: { id: string; directory: string },
   ): Promise<MergeOutcome> => {
-    const attemptSession = session()
+    const attemptSession = originSession
     for (let attempt = 0; ; attempt++) {
-      const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId, resumeOnly, choices)
+      const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId, resumeOnly, choices, originSession)
       if (outcome !== "transport") return outcome
       // Armed merges must not outlive consent: a disarm or gate change during a
       // backoff would not be seen. Leave the arm intact and let the next poll's
@@ -1736,11 +1750,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // retained request is gone, fall through to a fresh confirmation.
     const pendingKey = mergeKey(pull.repo, pull.number)
     const stored = pendingMergeAttempts.get(pendingKey)
-    const resumable = stored && session()?.id === stored.sessionID && session()?.directory === stored.directory && stored.headSha === pull.headSha
+    const sessionBeforeResume = session()
+    const resumable = stored && sessionBeforeResume && stored.sessionID === sessionBeforeResume.id && stored.directory === sessionBeforeResume.directory && stored.headSha === pull.headSha
       ? stored
       : undefined
     if (stored && !resumable) pendingMergeAttempts.delete(pendingKey)
-    if (resumable) {
+    const sessionChangedAbort = (): void => {
+      ctx.toast.show({
+        title: `PR #${pull.number} merge not dispatched`,
+        description: "The session changed while confirming. Review the pull request and try again.",
+        variant: "default",
+      })
+    }
+    if (resumable && sessionBeforeResume) {
       const resumeMethodName = `${resumable.method[0]!.toUpperCase()}${resumable.method.slice(1)}`
       const resume = await ctx.dialogs.confirm({
         title: `Resume checking PR #${pull.number}?`,
@@ -1748,10 +1770,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         confirm: "Resume checking",
       })
       if (!resume) return
+      if (!sessionAttemptCurrent(sessionBeforeResume, session())) {
+        sessionChangedAbort()
+        return
+      }
       const outcome = await fireMerge(pull, resumable.method, "manual", [], resumable.attemptId, true, {
         deleteBranch: resumable.deleteBranch,
         fastForward: resumable.fastForward,
-      })
+      }, sessionBeforeResume)
       if (outcome !== "attempt-gone") {
         finish(outcome)
         return
@@ -1791,12 +1817,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       danger: true,
     })
     if (!ok) return
+    if (!current || !sessionAttemptCurrent(current, session())) {
+      sessionChangedAbort()
+      return
+    }
     // One identity for this confirmation: transport retries below reuse
     // it, any later click gets a fresh one and can only observe.
     const outcome = await fireMerge(pull, method, "manual", scope.numbers, crypto.randomUUID(), false, {
       deleteBranch,
       fastForward: fastForward ?? false,
-    })
+    }, current)
     finish(outcome)
   }
 
@@ -2511,6 +2541,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
                   requireResolvedThreads={requireResolvedThreads}
                   onMerge={mergePull}
                   onArm={armPull}
+                  resumable={resumableAttemptFor(pull) !== undefined}
                 />
                 <button class="mn-copy-link" type="button" title="Copy PR link" aria-label="Copy PR link" onClick={(event) => copyLink(event, pull.url)}><CopyGlyph /></button>
               </div>
@@ -2772,6 +2803,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             sessionReady={sessionReady}
             onOpen={open}
             onMerge={mergePull}
+            canResume={(pull) => resumableAttemptFor(pull) !== undefined}
             onArm={armPull}
             isArmed={isArmed}
             isPinned={isPinned}
