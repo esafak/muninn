@@ -1,0 +1,20 @@
+src/armed-scheduler.ts
+  h_ea91e2db23540f 130-135
+src/gui/history.tsx
+  h_ea91e2db23540f 30-32,54-56,69-71,101,103-117,178-179,351
+src/gui/window.tsx
+  h_ea91e2db23540f 364-373,1534-1536,1538,1591,1715,1717,1719,1753-1754,1758-1765,1773-1776,1780,1820-1823,1829,2544,2806
+src/providers/github.ts
+  h_ea91e2db23540f 1504-1507
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c322637c927af20be4ccd3ad52b467b276576048",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
