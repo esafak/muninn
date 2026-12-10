@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, locateCheckout, safeFastForward, sessionMoveConfirmed, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, locateCheckout, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
 import type { CheckoutKind } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -1518,7 +1518,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (draft.entries.length > 200) draft.entries.length = 200
     })
 
-  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "enqueued" | "attempt-gone" | "transport" | "quota"
+  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "in-flight-owned" | "already-handled" | "enqueued" | "attempt-gone" | "transport" | "quota"
 
   /** Provider refusals are RETURNED as `{merged:false, message:"GitHub ..."}`;
    * transport failures (plugin reload → unregistered RPC, network abort) THROW.
@@ -1531,19 +1531,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     attemptId: string,
     resumeOnly: boolean,
     choices: { deleteBranch: boolean; fastForward: boolean },
-    // The session/checkout captured at confirmation: dispatch and cleanup
-    // stay pinned to it even if the user switches sessions mid-flight.
-    originSession: { id: string; directory: string },
+    // The session/checkout/repo captured once by fireMerge at confirmation:
+    // dispatch and cleanup stay pinned to it even if the user switches
+    // sessions mid-flight or refresh transiently clears meta.repo.
+    origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
+    // Automatic resume rechecks of this same attempt stay quiet: only the
+    // first dispatch tells the user the merge is still in progress.
+    suppressInFlightToast = false,
   ): Promise<MergeOutcome> => {
-    const current = originSession
     const client = ctx.client
-    if (!current || !client) return "transport"
-    const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
+    if (!origin.sessionID || !client) return "transport"
     const deleteBranch = choices.deleteBranch
     let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
-        directory: current.directory,
+        directory: origin.directory,
         number: pull.number,
         method,
         expectedHeadSha: pull.headSha,
@@ -1565,8 +1567,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (result.attemptId === attemptId && (result.pending === true || result.inFlight === true)) {
       pendingMergeAttempts.set(pendingKey, {
         attemptId,
-        sessionID: current.id,
-        directory: current.directory,
+        sessionID: origin.sessionID,
+        directory: origin.directory,
         headSha: pull.headSha,
         method,
         deleteBranch: choices.deleteBranch,
@@ -1595,9 +1597,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return "quota"
       }
       if (result.inFlight) {
-        if (via === "manual")
+        if (via === "manual" && !suppressInFlightToast)
           ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, description: result.message, variant: "default" })
-        return "in-flight"
+        // Owned only when THIS response confirms it (attemptId carried):
+        // a metadata-free coordinator-busy reply is not ours to resume,
+        // even if an earlier response stored a claim for this attempt.
+        return result.attemptId === attemptId ? "in-flight-owned" : "in-flight"
       }
       if (result.alreadyHandled) {
         if (via === "manual")
@@ -1702,7 +1707,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * Provider refusals resolve normally and never enter the transport retry
    * loop (a stale-head response can still start a fresh armed attempt against
    * the updated head). The server's process-local coordinateMerge dedupes a
-   * retry racing a success committed before the connection died. */
+   * retry racing a success committed before the connection died. A manual
+   * merge still pending when the server poll budget expires resumes
+   * checking automatically — bounded, owned-response only, and only while
+   * the originating session stays current — so a merged outcome claims
+   * its cleanup in the same flow in the common case; past the bound, a
+   * session switch, or a lost claim it remains resumable by hand only
+   * while the stored attempt survives. */
   const MERGE_TRANSPORT_BACKOFF_MS = [1_000, 2_000, 4_000]
   const fireMerge = async (
     pull: PullEntity,
@@ -1715,17 +1726,59 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     originSession: { id: string; directory: string },
   ): Promise<MergeOutcome> => {
     const attemptSession = originSession
-    for (let attempt = 0; ; attempt++) {
-      const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId, resumeOnly, choices, originSession)
-      if (outcome !== "transport") return outcome
-      // Armed merges must not outlive consent: a disarm or gate change during a
-      // backoff would not be seen. Leave the arm intact and let the next poll's
-      // publishArmPolicy recheck it. Manual clicks have no such long-lived intent.
-      if (via === "when-ready") return "transport"
-      const backoff = MERGE_TRANSPORT_BACKOFF_MS[attempt]
-      if (backoff === undefined || !sessionAttemptCurrent(attemptSession, session())) return "transport"
-      await new Promise<void>((resolve) => setTimeout(resolve, backoff + Math.floor(Math.random() * backoff / 4)))
-      if (!sessionAttemptCurrent(attemptSession, session())) return "transport"
+    const sessionCurrent = (): boolean => sessionAttemptCurrent(attemptSession, session())
+    // Coalesce same-window clicks for this PR: a second flow here would race
+    // the first one's local cleanup (the server coordinator dedupes the
+    // merge itself, not the GUI-side tree/branch removal).
+    const loopKey = mergeKey(pull.repo, pull.number)
+    if (mergeInFlight.has(loopKey)) return "in-flight"
+    mergeInFlight.add(loopKey)
+    try {
+      // Capture the origin repo for the flow: refresh can transiently
+      // clear meta.repo between retries, and cleanup must not lose its
+      // same-repo gate after the pending claim is cleared. A missing
+      // snapshot is refilled from meta on later iterations once refresh
+      // recovers it — never frozen for the whole loop.
+      const origin: { sessionID: string; directory: string; repo: RepoRef | null } = { sessionID: originSession.id, directory: originSession.directory, repo: meta.repo ?? null }
+      let transportAttempt = 0
+      let autoResumeWaits = 0
+      let resume = resumeOnly
+      let suppressInFlightToast = false
+      for (;;) {
+        if (!origin.repo) origin.repo = meta.repo ?? null
+        const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId, resume, choices, origin, suppressInFlightToast)
+        if (outcome === "transport") {
+          // Armed merges must not outlive consent: a disarm or gate change during a
+          // backoff would not be seen. Leave the arm intact and let the next poll's
+          // publishArmPolicy recheck it. Manual clicks have no such long-lived intent.
+          if (via === "when-ready") return outcome
+          const backoff = MERGE_TRANSPORT_BACKOFF_MS[transportAttempt++]
+          if (backoff === undefined || !sessionCurrent()) return outcome
+          await new Promise<void>((resolve) => setTimeout(resolve, backoff + Math.floor(Math.random() * backoff / 4)))
+          if (!sessionCurrent()) return outcome
+          continue
+        }
+        if (outcome === "in-flight-owned") {
+          // The server poll budget expired while this attempt is still merging
+          // on the forge (stack merges take minutes): resume checking the same
+          // request automatically, so a merged outcome claims its local
+          // cleanup in this same flow instead of depending on a second click.
+          // Only a response owned by this attempt in THIS reply resumes — a
+          // metadata-free coordinator-busy reply returns immediately. Past
+          // the wait bound (or after a session switch) the stored pending
+          // attempt stays resumable by hand while it survives.
+          if (via !== "manual" || !shouldAutoResumeMerge({ sessionCurrent: sessionCurrent(), waitsUsed: autoResumeWaits })) return "in-flight"
+          autoResumeWaits++
+          resume = true
+          suppressInFlightToast = true
+          await new Promise<void>((resolve) => setTimeout(resolve, 1_000 + Math.floor(Math.random() * 250)))
+          if (!sessionCurrent()) return "in-flight"
+          continue
+        }
+        return outcome
+      }
+    } finally {
+      mergeInFlight.delete(loopKey)
     }
   }
 

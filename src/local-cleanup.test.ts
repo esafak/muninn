@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, fastForwardDecision, isCleanStatus, isSameRepo, locateCheckout, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, fastForwardDecision, isCleanStatus, isSameRepo, locateCheckout, MAX_AUTO_RESUME_WAITS, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -289,6 +289,16 @@ describe("cleanupResultMessage", () => {
     expect(cleanupResultMessage(false, false, "worktree was dirty")).toBe("worktree was dirty")
     expect(cleanupResultMessage(true, true, undefined, true)).toBe("session switched to the base checkout; local tree and branch deleted")
     expect(cleanupResultMessage(false, false, "removal failed", true)).toBe("session switched to the base checkout; old worktree left intact: removal failed")
+  })
+})
+
+describe("shouldAutoResumeMerge", () => {
+  test("resumes only while the originating session is current and the wait bound lasts", () => {
+    expect(MAX_AUTO_RESUME_WAITS).toBe(20)
+    expect(shouldAutoResumeMerge({ sessionCurrent: true, waitsUsed: 0 })).toBe(true)
+    expect(shouldAutoResumeMerge({ sessionCurrent: true, waitsUsed: MAX_AUTO_RESUME_WAITS - 1 })).toBe(true)
+    expect(shouldAutoResumeMerge({ sessionCurrent: true, waitsUsed: MAX_AUTO_RESUME_WAITS })).toBe(false)
+    expect(shouldAutoResumeMerge({ sessionCurrent: false, waitsUsed: 0 })).toBe(false)
   })
 })
 
