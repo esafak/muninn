@@ -1503,19 +1503,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     pull: PullEntity,
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
+    includeStack: boolean,
   ): Promise<MergeOutcome> => {
     const current = session()
     const client = ctx.client
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
     const deleteBranch = ctx.stores.settings.value.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: current.directory,
         number: pull.number,
         method,
         expectedHeadSha: pull.headSha,
+        includeStack,
       })
     } catch (error) {
       console.warn("[muninn] merge RPC transport failure", error)
@@ -1527,7 +1529,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // Temporary forge unavailability: never a merge failure, never an arm
         // removal. The server scheduler schedules the recovery retry.
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge unavailable`, description: "The forge quota is exhausted; the merge was not attempted. Muninn will retry after the reset.", variant: "default" })
+          ctx.toast.show({
+            title: `PR #${pull.number} merge unavailable`,
+            description: result.attempted
+              ? "The merge was submitted, but the forge quota was exhausted while checking its result. Muninn will retry checking after the reset; check the PR before merging again."
+              : "The forge quota is exhausted; the merge was not attempted. Muninn will retry after the reset.",
+            variant: "default",
+          })
         return "quota"
       }
       if (result.inFlight) {
@@ -1552,11 +1560,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       if (result.enqueued) {
         // In the forge's merge queue, not merged yet: no local cleanup runs,
-        // the queue owns the outcome now.
-        record(pull, "merge-enqueued", via, method, result.message)
+        // the queue owns the outcome now. An external request is observed
+        // only — never recorded as Muninn's own action.
+        if (!result.external) record(pull, "merge-enqueued", via, method, result.message)
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} added to the merge queue`, description: result.message ?? "GitHub will merge it once the queue processes it.", variant: "success" })
+          ctx.toast.show({
+            title: result.external ? `PR #${pull.number} already in the merge queue` : `PR #${pull.number} added to the merge queue`,
+            description: result.message ?? "GitHub will merge it once the queue processes it.",
+            variant: "success",
+          })
         return "enqueued"
+      }
+      if (result.external) {
+        // Someone else's pending merge request failed: observed, but not
+        // Muninn's attempt — no merge-failed ledger entry.
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number}'s pending merge request failed`, description: result.message, variant: "default" })
+        return "failed"
       }
       record(pull, "merge-failed", via, method, result.message)
       ctx.toast.show({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })
@@ -1616,10 +1636,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     pull: PullEntity,
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
+    includeStack: boolean,
   ): Promise<MergeOutcome> => {
     const attemptSession = session()
     for (let attempt = 0; ; attempt++) {
-      const outcome = await fireMergeOnce(pull, method, via)
+      const outcome = await fireMergeOnce(pull, method, via, includeStack)
       if (outcome !== "transport") return outcome
       // Armed merges must not outlive consent: a disarm or gate change during a
       // backoff would not be seen. Leave the arm intact and let the next poll's
@@ -1649,14 +1670,26 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const ffClause = fastForward && (!deleteBranch || kind !== "canonical")
       ? ` and fast-forwards the local ${pull.baseBranch} when safe`
       : ""
+    // A stack merge includes every open PR below this one atomically, so
+    // the confirmation must name that scope and carry it as consent. The
+    // server rechecks it authoritatively at dispatch and fails closed
+    // without it; a failed scope read only loses the disclosure here.
+    const current = session()
+    const client = ctx.client
+    const scope = current && client
+      ? await client.rpc(Muninn).stackScope({ directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] as number[] }))
+      : { numbers: [] as number[] }
+    const stackClause = scope.numbers.length
+      ? ` This also merges ${scope.numbers.map((entry) => `#${entry}`).join(", ")} below it in the stack, atomically.`
+      : ""
     const ok = await ctx.dialogs.confirm({
       title: reviewNotice ? `Merge PR #${pull.number} without approval?` : `Merge PR #${pull.number}?`,
-      description: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
+      description: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${stackClause}${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
       confirm: "Merge",
       danger: true,
     })
     if (!ok) return
-    const outcome = await fireMerge(pull, method, "manual")
+    const outcome = await fireMerge(pull, method, "manual", scope.numbers.length > 0)
     if (outcome === "transport") {
       ctx.toast.show({
         title: `PR #${pull.number} merge unavailable`,

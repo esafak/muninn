@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { asyncMergeResponse, asyncMergePollDelayMs, ASYNC_MERGE_MAX_POLLS, toPullEntity, runEntity, toIssueEntity, checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, cachedPromise, statusCheckCacheKey, statusSnapshotCacheKey, tokenAuth, repoMetadataCacheKey, directRunKeys, shouldFetchBranchJobs, withCachedChecks, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot, invalidatePullCacheEntries, entityTtlFor, repoFromUrl, repoFromFullName, unresolvedThreadCount } from "./github"
+import { asyncMergeResponse, asyncMergePollDelayMs, ASYNC_MERGE_MAX_POLLS, downstackFromStacks, toPullEntity, runEntity, toIssueEntity, checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, cachedPromise, statusCheckCacheKey, statusSnapshotCacheKey, tokenAuth, repoMetadataCacheKey, directRunKeys, shouldFetchBranchJobs, withCachedChecks, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot, invalidatePullCacheEntries, entityTtlFor, repoFromUrl, repoFromFullName, unresolvedThreadCount } from "./github"
 import { PullEntity, RunEntity as RunEntitySchema } from "../rpc"
 
 describe("asyncMergeResponse", () => {
@@ -58,6 +58,44 @@ describe("asyncMergePollDelayMs", () => {
       .reduce((sum, delay) => sum + delay, 0)
     expect(ASYNC_MERGE_MAX_POLLS).toBe(16)
     expect(total).toBe(111_000)
+  })
+})
+
+describe("downstackFromStacks", () => {
+  const entry = (number: number, overrides: Record<string, unknown> = {}) =>
+    ({ number, state: "open", draft: false, merged_at: null, ...overrides })
+
+  test("returns the open PRs below the requested one, bottom first", () => {
+    const stacks = [{ number: 7, pull_requests: [entry(101), entry(102), entry(103), entry(104)] }]
+    expect(downstackFromStacks(stacks, 103)).toEqual([101, 102])
+    expect(downstackFromStacks(stacks, 101)).toEqual([])
+  })
+
+  test("closed and merged entries below are not included", () => {
+    const stacks = [{ pull_requests: [entry(101), entry(102, { state: "closed" }), entry(103, { merged_at: "2026-11-10T00:33:47Z" }), entry(104)] }]
+    expect(downstackFromStacks(stacks, 104)).toEqual([101])
+  })
+
+  test("draft entries below still count as included scope", () => {
+    const stacks = [{ pull_requests: [entry(101, { draft: true }), entry(102)] }]
+    expect(downstackFromStacks(stacks, 102)).toEqual([101])
+  })
+
+  test("finds the containing stack among several and ignores malformed rows", () => {
+    const stacks = [
+      { pull_requests: [entry(201), entry(202)] },
+      null,
+      { pull_requests: "nope" },
+      { pull_requests: [entry(101), entry(102), { number: "103" }] },
+    ]
+    expect(downstackFromStacks(stacks, 102)).toEqual([101])
+    expect(downstackFromStacks(stacks, 999)).toEqual([])
+  })
+
+  test("non-array bodies have no stack scope", () => {
+    expect(downstackFromStacks(null, 101)).toEqual([])
+    expect(downstackFromStacks(undefined, 101)).toEqual([])
+    expect(downstackFromStacks({}, 101)).toEqual([])
   })
 })
 

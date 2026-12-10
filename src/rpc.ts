@@ -212,13 +212,16 @@ export const Muninn = Rpc.define({
       input: z.object({ summary: z.boolean().optional() }),
       output: TelemetrySnapshot,
     },
-    /** Merge a pull request. `expectedHeadSha` guards against stale renders. */
+    /** Merge a pull request. `expectedHeadSha` guards against stale renders.
+     * `includeStack` is the caller's consent, after being shown the scope,
+     * to merging the PRs below this one in its stack atomically. */
     merge: {
       input: z.object({
         directory: z.string(),
         number: z.number(),
         method: z.enum(["merge", "squash", "rebase"]),
         expectedHeadSha: z.string(),
+        includeStack: z.boolean().optional(),
         trace: Trace.optional(),
       }),
       output: z.object({
@@ -228,8 +231,18 @@ export const Muninn = Rpc.define({
         inFlight: z.boolean().optional(),
         alreadyHandled: z.boolean().optional(),
         enqueued: z.boolean().optional(),
+        pending: z.boolean().optional(),
+        uuid: z.string().optional(),
+        attempted: z.boolean().optional(),
+        external: z.boolean().optional(),
         unavailable: Unavailable.optional(),
       }),
+    },
+    /** The open PRs below this one that merging it would include atomically
+     * (its provider stack), bottom first; empty when it stands alone. */
+    stackScope: {
+      input: z.object({ directory: z.string(), number: z.number() }),
+      output: z.object({ numbers: z.array(z.number()) }),
     },
     /** Check the exact local tree and head before a worktree can be removed. trackedOnly gives the canonical caller tracked-only cleanliness (branch/head-SHA validation unchanged); the removal caller omits it and keeps the strict all-files check. */
     checkLocalWorktree: {

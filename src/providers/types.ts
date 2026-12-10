@@ -55,7 +55,32 @@ export type Auth = () => Promise<string | undefined>
 
 export type MergeResult =
   | { merged: true }
-  | { merged: false; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; unavailable?: UnavailableResult }
+  | {
+    merged: false
+    message?: string
+    headChanged?: boolean
+    inFlight?: boolean
+    alreadyHandled?: boolean
+    enqueued?: boolean
+    /** A merge request was accepted and this result is not terminal yet;
+     * `uuid` identifies it for polling. */
+    pending?: boolean
+    uuid?: string
+    /** This attempt chain submitted the request, so a later quota failure
+     * happened after the merge was attempted — not instead of it. */
+    attempted?: boolean
+    /** The pending request was submitted by someone else and is only being
+     * observed: its outcome must not be attributed to this caller. */
+    external?: boolean
+    unavailable?: UnavailableResult
+  }
+
+export interface MergeOptions {
+  /** Consent to include the PRs below this one when the provider merges a
+   * stack atomically. Without it, a submission that would include other
+   * PRs fails closed instead of dispatching. */
+  includeStack?: boolean
+}
 
 export interface SourceProvider {
   /** Registry id, e.g. "github". */
@@ -72,8 +97,23 @@ export interface SourceProvider {
   hydrate: (refs: readonly (Ref & { repo: RepoRef })[], sessionRepo: RepoRef | undefined, auth: Auth) => Promise<Hydration>
   /** Recent runs of one branch plus the branch's open PRs, for GUI-side association. */
   branchRuns: (repo: RepoRef, branch: string, auth: Auth) => Promise<{ runs: RunEntity[]; prs: PullEntity[]; unavailable?: UnavailableResult }>
-  /** Merge a pull request; `expectedHeadSha` guards against stale renders. Returns a user-facing message on failure. */
+  /** Merge a pull request end to end (submit, then poll to a terminal
+   * result); `expectedHeadSha` guards against stale renders. */
   merge: (
+    repo: RepoRef,
+    number: number,
+    method: "merge" | "squash" | "rebase",
+    expectedHeadSha: string,
+    auth: Auth,
+    beforePut?: (generation: number) => boolean,
+    options?: MergeOptions,
+  ) => Promise<MergeResult>
+  /** Submit a merge request without waiting for its outcome. Resolves
+   * `pending` with the request UUID when the provider accepted it for
+   * background execution; terminal outcomes resolve as a normal result. A
+   * previously submitted, still-retained request for the same head resumes
+   * as `pending` without a second submission. */
+  submitMerge: (
     repo: RepoRef,
     number: number,
     method: "merge" | "squash" | "rebase",
@@ -82,7 +122,23 @@ export interface SourceProvider {
     /** Called after auth and preparation, immediately before the PUT. An armed
      * write fails closed if consent, policy or evidence changed meanwhile. */
     beforePut?: (generation: number) => boolean,
+    options?: MergeOptions,
   ) => Promise<MergeResult>
+  /** Poll one submitted merge request to a terminal result (or until the
+   * provider's poll budget expires, resolving `pending` again). `known` is
+   * false for a request submitted by someone else: only observed, never
+   * attributed to the caller. */
+  pollMerge: (
+    repo: RepoRef,
+    number: number,
+    uuid: string,
+    expectedHeadSha: string,
+    auth: Auth,
+    known: boolean,
+  ) => Promise<MergeResult>
+  /** Numbers of the open PRs below this one that a merge of this PR would
+   * include atomically (a provider stack), bottom first; empty when none. */
+  downstackNumbers: (repo: RepoRef, number: number, auth: Auth) => Promise<number[]>
   /** Cheap fresh probe for an armed PR: one detail GET, no reviews/statuses. */
   mergeHead: (repo: RepoRef, number: number, auth: Auth) => Promise<{
     headSha?: string

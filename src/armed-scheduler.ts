@@ -49,6 +49,9 @@ export const createArmedScheduler = (
   let timer: ReturnType<typeof setTimeout> | undefined
   let running = false
   const deferredUntil = new Map<string, number>()
+  /** Arms with a background result poll in flight: ticks skip them until
+   * the poll settles, so one accepted merge is never submitted twice. */
+  const pollingKeys = new Set<string>()
   const keyOf = (arm: ArmRecord): string =>
     `${arm.repo.host}/${arm.repo.owner}/${arm.repo.repo}#${arm.number}`
 
@@ -77,6 +80,41 @@ export const createArmedScheduler = (
     return current !== undefined && current.armID === arm.armID && current.method === arm.method
   }
 
+  /** Poll an accepted merge request outside the policy/arm locks and the
+   * serial tick loop: GitHub owns the request once submitted, so waiting
+   * for it must not block disarming, policy changes, or other arms. The
+   * next tick resumes a still-pending request (the provider retained its
+   * UUID) and polls again from there. */
+  const launchPoll = (arm: ArmRecord, head: string, uuid: string, external: boolean): void => {
+    const key = keyOf(arm)
+    if (pollingKeys.has(key)) return
+    pollingKeys.add(key)
+    void (async (): Promise<void> => {
+      try {
+        const result = await source.pollMerge(arm.repo, arm.number, uuid, head, auth, !external)
+        if (disposed) return
+        if ("unavailable" in result && result.unavailable) {
+          deferredUntil.set(key, result.unavailable.retryAfter + 1_000)
+          return
+        }
+        // Enqueued hands the PR to the forge's merge queue, which owns the
+        // outcome now; retrying would only re-report the same queue entry.
+        if (result.merged || result.alreadyHandled || result.enqueued) {
+          await disarmArm(ctx, arm.repo, arm.number, arm.armID).catch(() => false)
+          return
+        }
+        deferredUntil.set(key, Date.now() + TICK_MS)
+      } catch (error) {
+        if (!disposed) {
+          console.warn("[muninn] armed scheduler result poll failed", { key, error })
+          deferredUntil.set(key, Date.now() + TICK_MS)
+        }
+      } finally {
+        pollingKeys.delete(key)
+      }
+    })()
+  }
+
   const tick = async (): Promise<void> => {
     if (running || disposed) return
     running = true
@@ -91,6 +129,7 @@ export const createArmedScheduler = (
         for (const stored of arms) {
           if (disposed) return
           const key = keyOf(stored)
+          if (pollingKeys.has(key)) continue
           if ((deferredUntil.get(key) ?? 0) > Date.now()) continue
           deferredUntil.delete(key)
           try {
@@ -167,10 +206,15 @@ export const createArmedScheduler = (
               return { merged: false, message: "evidence no longer ready" }
             const beforePut = (generation: number): boolean =>
               !disposed && generation === recheck.generation && current.armID === arm.armID
+            // Submit only, under the locks: an accepted request is polled
+            // after they release (launchPoll below). No stack consent is
+            // ever inferred for an arm — a submission that would also merge
+            // PRs below this one in its stack fails closed here and waits
+            // for a manual, scope-confirmed merge instead.
             return coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.merge(arm.repo, arm.number, arm.method, head, auth, beforePut),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { includeStack: false }),
             )
           }))
           if ("unavailable" in result && result.unavailable) {
@@ -181,6 +225,10 @@ export const createArmedScheduler = (
           // outcome now; retrying would only re-report the same queue entry.
           if (result.merged || result.alreadyHandled || result.enqueued) {
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
+            continue
+          }
+          if (result.pending && result.uuid) {
+            launchPoll(arm, head, result.uuid, result.external === true)
             continue
           }
           deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
