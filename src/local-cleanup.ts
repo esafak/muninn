@@ -54,6 +54,17 @@ export const worktreeOccupancyDecision = (
 
 export const shouldRecordCleanupFailure = (branchDeleteAttempted: boolean, deleted: boolean): boolean => branchDeleteAttempted && !deleted
 
+/** Bound on automatic resume-only rechecks of a still-pending manual merge
+ * whose server poll budget expired: each recheck polls server-side again
+ * (~110s), so 20 waits cover ~37 minutes of forge-side merging (stacks)
+ * without pinning a window session forever. Past the bound (or after the
+ * user switches sessions) checking stops and the stored pending attempt
+ * stays resumable by hand. */
+export const MAX_AUTO_RESUME_WAITS = 20
+
+export const shouldAutoResumeMerge = (checks: { sessionCurrent: boolean; waitsUsed: number }): boolean =>
+  checks.sessionCurrent && checks.waitsUsed < MAX_AUTO_RESUME_WAITS
+
 export const baseCheckoutDecision = (checks: { differentTree: boolean; onBaseBranch: boolean; clean: boolean; cleanMessage?: string }): { move: boolean; message?: string } => {
   if (!checks.differentTree) return { move: false, message: "worktree is the canonical checkout; left it intact" }
   if (!checks.onBaseBranch) return { move: false, message: "canonical checkout is not on the PR base branch; worktree left intact" }
