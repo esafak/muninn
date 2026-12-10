@@ -1,0 +1,34 @@
+src/armed-scheduler.ts
+  h_ea91e2db23540f 180-182
+src/gui/audit-title.ts
+  h_ea91e2db23540f 8,31-32
+src/gui/definition.ts
+  h_ea91e2db23540f 158
+src/gui/history.test.ts
+  h_ea91e2db23540f 60-71
+src/gui/window.tsx
+  h_ea91e2db23540f 1479,1497,1512,1535,1553-1560
+src/providers/github.test.ts
+  h_ea91e2db23540f 2,5-12,15-18,21-24,27-31,34-37,40-46,48,50-53,56-60
+src/providers/github.ts
+  h_ea91e2db23540f 9,285-325,329-340,342-348,1556-1560,1567-1605,1608,1615,1618,1627-1631,1634,1637-1644,1646-1647,1650-1660
+src/providers/types.ts
+  h_ea91e2db23540f 58
+src/rpc.ts
+  h_ea91e2db23540f 230
+src/telemetry.test.ts
+  h_ea91e2db23540f 41-46
+src/telemetry.ts
+  h_ea91e2db23540f 142
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "90a5ddd5ed3f58a612906478a4e1cb46a00115d6",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
