@@ -139,7 +139,7 @@ export const normalizeRoute = (path: string, provider: string): string => {
     if (/^[0-9a-f]{7,40}$/i.test(segment)) return ":sha"
     if (/^\d+$/.test(segment)) return ":n"
     if (segment.includes(":") && segment.split(":").length === 2) return ":ref"
-    if (["users", "repos", "issues", "pulls", "commits", "actions", "runs", "jobs", "statuses", "check-runs", "reviews", "comments", "graphql", "contents", "searches", "merge", "rate_limit"].includes(segment)) return segment
+    if (["users", "repos", "issues", "pulls", "commits", "actions", "runs", "jobs", "statuses", "check-runs", "reviews", "comments", "graphql", "contents", "searches", "merge", "merge-async", "rate_limit"].includes(segment)) return segment
     return ":id"
   })
   return `/${named.join("/")}`

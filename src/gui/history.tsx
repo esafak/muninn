@@ -27,6 +27,9 @@ export interface HistoryProps {
   onOpen: (url: string) => void
   /** Merges the pull request now (method + delete-branch from settings, head-SHA guarded). */
   onMerge: (pull: PullEntity) => Promise<void>
+  /** Whether this window still owns a pending confirmed merge attempt for
+   * the pull, resumable even after the PR leaves the open/ready states. */
+  canResume: (pull: PullEntity) => boolean
   /** Arms or disarms merge-when-ready (Muninn drives the merge when green). */
   onArm: (pull: PullEntity, enable: boolean) => Promise<void>
   /** Whether the PR is armed — locally by Muninn, or already on the forge. */
@@ -48,7 +51,9 @@ export interface HistoryProps {
  * still running or unavailable (click to arm); a state-tinted spinner once
  * watched (green = merging next check, red = blocked, amber = still waiting —
  * click stops it). Every state is icon-only; the full description lives in the
- * label. Nothing renders for merged/closed PRs.
+ * label. Nothing renders for merged/closed PRs — except Resume checking,
+ * which stays available while this window owns a pending confirmed attempt
+ * for the PR, whatever state hydration now reports.
  */
 export const MergeButton = (props: {
   chain: Chain
@@ -61,6 +66,9 @@ export const MergeButton = (props: {
   onOpen: (url: string) => void
   onMerge: (pull: PullEntity) => Promise<void>
   onArm: (pull: PullEntity, enable: boolean) => Promise<void>
+  /** A confirmed merge attempt from this window is still pending checking:
+   * show Resume checking regardless of PR state or merge readiness. */
+  resumable?: boolean
 }): JSX.Element => {
   const wait = () => props.waitForAllStatusChecks()
   const approval = () => props.requireApproval()
@@ -90,8 +98,23 @@ export const MergeButton = (props: {
   }
   const pendingLabel = () => `${mergeWhy(props.chain, props.pull, wait(), approval(), threads())} — click to merge when ready (auto-merge)`
   const readyLabel = "Merge now — method and delete-branch follow the pill menu's choices"
+  const resumeLabel = "Resume checking — a merge you confirmed is still being checked on GitHub"
   return (
-  <Show when={props.pull.state === "open"}>
+  <Switch>
+    <Match when={props.resumable}>
+      <button
+        class="mn-merge pending icon"
+        aria-label={resumeLabel}
+        title={resumeLabel}
+        onClick={(event) => {
+          event.stopPropagation()
+          void props.onMerge(props.pull)
+        }}
+      >
+        <QueuedGlyph />
+      </button>
+    </Match>
+    <Match when={props.pull.state === "open"}>
     <Switch>
       <Match when={props.isArmed(props.pull)}>
         <button
@@ -152,7 +175,8 @@ export const MergeButton = (props: {
         </button>
       </Match>
     </Switch>
-  </Show>
+    </Match>
+  </Switch>
   )
 }
 
@@ -324,7 +348,7 @@ export const History = (props: HistoryProps) => {
                         {copied() === `p${chain.key}${pull.number}` ? "✓" : `#${pull.number}`}
                       </span>
                       <span class="mn-title" title={pull.title || `#${pull.number}`}>{pull.title || `#${pull.number}`}</span>
-                      <MergeButton chain={chain} pull={pull} isArmed={props.isArmed} onOpen={props.onOpen} waitForAllStatusChecks={props.waitForAllStatusChecks} requireApproval={props.requireApproval} requireResolvedThreads={props.requireResolvedThreads} onMerge={props.onMerge} onArm={props.onArm} />
+                      <MergeButton chain={chain} pull={pull} isArmed={props.isArmed} onOpen={props.onOpen} waitForAllStatusChecks={props.waitForAllStatusChecks} requireApproval={props.requireApproval} requireResolvedThreads={props.requireResolvedThreads} onMerge={props.onMerge} onArm={props.onArm} resumable={props.canResume(pull)} />
                       <Show when={prIndex() === 0}>
                         <PinButton
                           pinned={props.isPinned(chain)}

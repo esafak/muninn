@@ -6,9 +6,9 @@
 
 import type { Credential, Plugin } from "@opencode/plugin"
 import type { AutoMergeMethod, Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
-import type { Auth, Hydration, MergeMethod, MergeSettings, SourceProvider } from "./types"
+import type { Auth, Hydration, MergeMethod, MergeOptions, MergeResult, MergeSettings, SourceProvider } from "./types"
 import { execFile } from "node:child_process"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { activeTelemetry, collectedQuota, credentialAlias, normalizeRoute, record, signalQuota, withQuotaCollector, type QuotaSignal, type TelemetryEvent, type TelemetryKind, type TelemetryOutcome } from "../telemetry"
 
@@ -282,24 +282,70 @@ interface RepoJson {
   delete_branch_on_merge: boolean
 }
 
-export const mergeResponse = (body: unknown): { merged: boolean; message?: string } => {
-  if (!body || typeof body !== "object") return { merged: false, message: "GitHub returned an invalid merge response" }
-  const result = body as { merged?: unknown; message?: unknown }
-  if (result.merged === true) return { merged: true }
-  return {
-    merged: false,
-    message: typeof result.message === "string" ? result.message : "GitHub did not confirm that the pull request merged",
+/** Normalized async-merge result shared by the submit (`PUT .../merge-async`)
+ * and poll (`GET .../merge-async/{uuid}`) endpoints. `pending` carries the
+ * request UUID to poll, plus the head SHA the request was submitted for when
+ * GitHub reports it. `enqueued` is terminal for the request but NOT a merge:
+ * the merge queue owns the outcome from there. */
+export type AsyncMergeStatus =
+  | { status: "pending"; uuid: string; message?: string; expectedHeadSha?: string }
+  | { status: "merged"; message?: string }
+  | { status: "enqueued"; message: string }
+  | { status: "failed"; message: string }
+  | { status: "invalid"; message: string }
+
+const ASYNC_MERGE_INVALID = "GitHub returned an invalid async merge response"
+
+export const asyncMergeResponse = (body: unknown): AsyncMergeStatus => {
+  if (!body || typeof body !== "object") return { status: "invalid", message: ASYNC_MERGE_INVALID }
+  const result = body as { status?: unknown; details?: unknown }
+  const raw = result.details && typeof result.details === "object"
+    ? result.details as { message?: unknown; uuid?: unknown; expected_head_sha?: unknown }
+    : {}
+  const message = typeof raw.message === "string" && raw.message ? raw.message : undefined
+  switch (result.status) {
+    case "pending": {
+      const uuid = typeof raw.uuid === "string" && raw.uuid ? raw.uuid : undefined
+      if (!uuid) return { status: "invalid", message: ASYNC_MERGE_INVALID }
+      const expectedHeadSha = typeof raw.expected_head_sha === "string" && raw.expected_head_sha ? raw.expected_head_sha : undefined
+      return {
+        status: "pending",
+        uuid,
+        ...(message ? { message } : {}),
+        ...(expectedHeadSha ? { expectedHeadSha } : {}),
+      }
+    }
+    case "merged":
+      return { status: "merged", ...(message ? { message } : {}) }
+    case "enqueued":
+      return { status: "enqueued", message: message ?? "GitHub added the pull request to the merge queue" }
+    case "failed":
+      return { status: "failed", message: message ?? "GitHub async merge failed" }
+    default:
+      return { status: "invalid", message: ASYNC_MERGE_INVALID }
   }
 }
 
-export const staleHeadConflict = (status: number, expectedHeadSha: string, currentHeadSha: string | undefined): boolean =>
-  status === 409 && currentHeadSha !== undefined && currentHeadSha !== expectedHeadSha
+/** Bounded polling for an async merge: exponential backoff 1s→8s across
+ * `ASYNC_MERGE_MAX_POLLS` waits (~110s total, at most 16 result reads). A
+ * stack merge can take minutes; a still-pending request is then reported
+ * in-flight instead of blocking forever, and the caller's next attempt
+ * resumes the same request through the submit endpoint's 409. */
+export const ASYNC_MERGE_MAX_POLLS = 16
+const ASYNC_MERGE_POLL_BASE_MS = 1_000
+const ASYNC_MERGE_POLL_MAX_MS = 8_000
+export const asyncMergePollDelayMs = (attempt: number): number =>
+  Math.min(ASYNC_MERGE_POLL_MAX_MS, ASYNC_MERGE_POLL_BASE_MS * 2 ** attempt)
 
-/** A failed merge PUT that actually confirms an already-merged PR: a post-grace
- * retry reaching the forge after dedupe expiry. Only a truthy `merged_at`
- * counts — a closed-unmerged or open PR keeps the original failure. */
-export const mergeAlreadyHandled = (status: number, latest: { merged_at: string | null } | undefined): boolean =>
-  status === 405 && !!latest?.merged_at
+const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+/** The synchronous GitHub error shape (`{message, ...}`), for failures that
+ * are not async-merge results. */
+const apiErrorMessage = (body: unknown): string | undefined => {
+  if (!body || typeof body !== "object") return undefined
+  const message = (body as { message?: unknown }).message
+  return typeof message === "string" && message ? message : undefined
+}
 
 const request = async <T>(path: string, auth: Auth): Promise<T | undefined> => {
   const token = await auth()
@@ -1256,6 +1302,325 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
   return { runs: runEntities, prs }
 }
 
+// ── Async merges ────────────────────────────────────────────────────────────
+// The synchronous endpoint cannot merge stacked PRs (403: "Merging stacked
+// PRs via this endpoint is not supported. Use the asynchronous merge
+// endpoint instead"), so submissions go through `PUT .../merge-async` and
+// outcomes are polled from `GET .../merge-async/{uuid}`. Accepted request UUIDs that
+// Muninn itself submitted are retained for this server's lifetime: a retry
+// resumes by polling the retained result instead of resubmitting and
+// hoping GitHub's 409 still carries it. UUIDs from a 409 that Muninn did
+// not submit are never retained or attributed — they are only observed.
+
+interface RetainedAsyncMerge {
+  uuid: string
+  expectedHeadSha: string
+  /** The submission's own method, caller origin, and confirmed-attempt
+   * identity. A later caller on the same head may observe this request,
+   * but only the original attempt may claim its outcome (audit
+   * attribution, local cleanup). */
+  method: MergeMethod
+  via: "manual" | "armed"
+  attemptId: string
+}
+const retainedAsyncMerges = new Map<string, RetainedAsyncMerge>()
+const retainedMergeKey = (repo: RepoRef, number: number): string =>
+  `${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}#${number}`
+
+/** Open PRs below `number` in its stack, bottom first, from a stacks-list
+ * response. Entries are ordered bottom→top; anything at or above `number`,
+ * closed, or merged is not included in an async merge of `number`.
+ * `undefined` means the scope is unknown (undecodable or malformed
+ * response) — callers must fail closed rather than treat it as empty. */
+export const downstackFromStacks = (body: unknown, number: number): number[] | undefined => {
+  if (!Array.isArray(body)) return undefined
+  let found: number[] | undefined
+  for (const stack of body) {
+    if (!stack || typeof stack !== "object") return undefined
+    const entries = (stack as { pull_requests?: unknown }).pull_requests
+    if (!Array.isArray(entries)) return undefined
+    const rows: { number: number; state: string; merged_at: string | null }[] = []
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object") return undefined
+      const row = entry as { number?: unknown; state?: unknown; merged_at?: unknown }
+      if (typeof row.number !== "number" || typeof row.state !== "string") return undefined
+      if (row.merged_at !== null && row.merged_at !== undefined && typeof row.merged_at !== "string") return undefined
+      rows.push({ number: row.number, state: row.state, merged_at: typeof row.merged_at === "string" ? row.merged_at : null })
+    }
+    const index = rows.findIndex((row) => row.number === number)
+    if (index >= 0 && !found)
+      found = rows.slice(0, index).filter((row) => row.state === "open" && !row.merged_at).map((row) => row.number)
+  }
+  return found ?? []
+}
+
+/** The authoritative stack scope for one PR, from the stacks API (which
+ * needs the 2026 API version). A 404 means stacks are unavailable for this
+ * repository/PR — no other PR can be included. `undefined` is an unknown
+ * scope (undecodable response); rate limits throw `RateLimitError` so
+ * submitters can fail closed as unavailable. */
+const fetchDownstackNumbers = async (repo: RepoRef, number: number, token: string | undefined): Promise<number[] | undefined> => {
+  const gate = fetchGate("core", token)
+  if (gate.blocked) throw gate.blocked
+  const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/stacks`, "github")
+  const started = Date.now()
+  let response: Response
+  try {
+    response = await fetch(`${API}/repos/${repo.owner}/${repo.repo}/stacks?pull_request=${number}&per_page=100`, {
+      headers: {
+        accept: "application/vnd.github+json",
+        "x-github-api-version": "2026-03-10",
+        "user-agent": "muninn",
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch (error) {
+    gate.release?.()
+    note("fetch", "core", "GET", route, "error", token, { durationMs: Date.now() - started })
+    throw error
+  }
+  gate.release?.()
+  const durationMs = Date.now() - started
+  const observed = quotaObservation(response.headers)
+  noteQuota(response.headers, token, "core")
+  if (response.status === 404) {
+    note("fetch", "core", "GET", route, "not-found", token, { durationMs, ...observed })
+    return []
+  }
+  if (!response.ok) {
+    const limited = response.status === 429 || (response.status === 403 && (observed.remaining === 0 || response.headers.get("retry-after")))
+    note("fetch", "core", "GET", route, limited ? "rate-limited" : "error", token, { durationMs, ...observed })
+    if (limited) {
+      const error = new RateLimitError("core", observed.reset, retrySeconds(response.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
+      armCooldown(error)
+      throw error
+    }
+    throw new Error(`GitHub ${response.status} on /repos/${repo.owner}/${repo.repo}/stacks`)
+  }
+  note("fetch", "core", "GET", route, "ok", token, { durationMs, ...observed })
+  return downstackFromStacks(await response.json().catch(() => undefined), number)
+}
+
+type MergeFailure = Extract<MergeResult, { merged: false }>
+
+/** A failed async merge classified against a fresh pull read: the PR may
+ * have merged anyway, or its head may have moved past the guarded SHA (a
+ * push between submit and execution cancels the request). */
+const classifyAsyncFailure = async (repo: RepoRef, number: number, expectedHeadSha: string, message: string, resolved: Auth): Promise<MergeFailure> => {
+  const latest = await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved).catch(() => undefined)
+  if (latest?.merged_at) {
+    invalidatePullCaches(repo, number)
+    return { merged: false, alreadyHandled: true }
+  }
+  if (latest && latest.head.sha !== expectedHeadSha) {
+    invalidatePullCaches(repo, number)
+    return { merged: false, headChanged: true, message }
+  }
+  return { merged: false, message }
+}
+
+/** Poll one async merge request until it resolves or the bounded poll
+ * budget expires (still `pending`, UUID retained for the next attempt).
+ * A request Muninn did not submit (`known: false`) is observed only: its
+ * merge is reported already-handled and its failure external, so neither
+ * audit attribution nor local cleanup can attach to it. */
+const pollAsyncMerge = async (repo: RepoRef, number: number, uuid: string, expectedHeadSha: string, auth: Auth, known: boolean): Promise<MergeResult> => {
+  const key = retainedMergeKey(repo, number)
+  const resolved = tokenAuth(await auth())
+  // Lifecycle is separate from attribution: any observer of a terminal or
+  // expired result clears the matching retained UUID, so a finished
+  // request can never block a fresh submission on the same head. Clearing
+  // grants no claim — known=false results below stay external.
+  const clearRetained = (): void => {
+    if (retainedAsyncMerges.get(key)?.uuid === uuid) retainedAsyncMerges.delete(key)
+  }
+  const external = known ? {} : { external: true }
+  // The original submission's intent rides along on known results so a
+  // caller that resumed someone else's request cannot claim it as its own.
+  const retained = known ? retainedAsyncMerges.get(key) : undefined
+  const intent = retained && retained.uuid === uuid ? { method: retained.method, via: retained.via, attemptId: retained.attemptId } : {}
+  for (let attempt = 0; attempt < ASYNC_MERGE_MAX_POLLS; attempt++) {
+    await sleep(asyncMergePollDelayMs(attempt))
+    let result: AsyncMergeStatus
+    try {
+      const body = await request<unknown>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async/${encodeURIComponent(uuid)}`, resolved)
+      if (body === undefined) {
+        // The retained result expired (24h) or never existed: classify
+        // against a fresh pull read, but an unconfirmed outcome stays
+        // unknown — losing the status record does not prove failure.
+        clearRetained()
+        const message = "GitHub no longer has the async merge result and Muninn could not confirm the outcome; check the pull request before retrying"
+        const classified = await classifyAsyncFailure(repo, number, expectedHeadSha, message, resolved)
+        if (classified.alreadyHandled || classified.headChanged)
+          return known ? { ...classified, ...intent } : { ...classified, external: true }
+        return { merged: false, outcomeUnknown: true, message, attempted: known, ...external, ...intent }
+      }
+      result = asyncMergeResponse(body)
+    } catch (error) {
+      if (error instanceof RateLimitError)
+        return { merged: false, unavailable: unavailable(armCooldown(error)), pending: true, uuid, attempted: known, ...external, ...intent }
+      throw error
+    }
+    if (result.status === "pending") continue
+    if (result.status === "merged") {
+      clearRetained()
+      if (!known) {
+        invalidatePullCaches(repo, number)
+        return { merged: false, alreadyHandled: true, external: true }
+      }
+      invalidatePullCaches(repo, number)
+      return { merged: true, ...intent }
+    }
+    if (result.status === "enqueued") {
+      clearRetained()
+      return { merged: false, enqueued: true, message: result.message, attempted: known, ...external, ...intent }
+    }
+    if (result.status === "failed") {
+      clearRetained()
+      const classified = await classifyAsyncFailure(repo, number, expectedHeadSha, result.message, resolved)
+      return known ? { ...classified, ...intent } : { ...classified, external: true }
+    }
+    return { merged: false, message: result.message, attempted: known, ...external, ...intent }
+  }
+  return { merged: false, inFlight: true, pending: true, uuid, attempted: known, message: "GitHub is still merging this pull request in the background; retry to resume checking its status", ...external, ...intent }
+}
+
+/** Submit one async merge request (or resume the retained one for this
+ * head). The current stack scope is established before dispatch: an
+ * unknown scope, or any included PR the caller did not confirm by number,
+ * fails closed without submitting. */
+const submitAsyncMerge = async (
+  repo: RepoRef,
+  number: number,
+  method: MergeMethod,
+  expectedHeadSha: string,
+  auth: Auth,
+  beforePut: ((generation: number) => boolean) | undefined,
+  options?: MergeOptions,
+): Promise<MergeResult> => {
+  const token = await auth()
+  const resolved = tokenAuth(token)
+  const suppressed = cooldownGate("core", token)
+  // A resume-only caller already submitted this request earlier: a
+  // submit-stage cooldown still happened after that attempt, so report it
+  // attempted (without attemptId — the GUI keeps its stored attempt).
+  if (suppressed) return { merged: false, unavailable: suppressed, ...(options?.resumeOnly ? { attempted: true } : {}) }
+  const key = retainedMergeKey(repo, number)
+  const consented = (): boolean => !beforePut || beforePut(repositoryEpoch(repo))
+  const superseded: MergeFailure = { merged: false, message: "arm superseded before dispatch" }
+  // Resume, never resubmit: a retained request for this exact head is
+  // polled by the caller via its UUID.
+  const retained = retainedAsyncMerges.get(key)
+  // Resume-only callers (a GUI re-presenting its confirmed attempt) must
+  // never silently submit a new request: without the matching retained
+  // entry there is nothing to resume.
+  if (options?.resumeOnly && (!retained || retained.attemptId !== options.attemptId || retained.expectedHeadSha !== expectedHeadSha))
+    return { merged: false, attemptGone: true, attemptId: options.attemptId, message: "The pending merge request from that confirmation is no longer retained; confirm a new merge to submit it again" }
+  if (retained && retained.expectedHeadSha === expectedHeadSha) {
+    if (!consented()) return superseded
+    return { merged: false, pending: true, uuid: retained.uuid, attempted: true, method: retained.method, via: retained.via, attemptId: retained.attemptId }
+  }
+  let downstack: number[] | undefined
+  try {
+    downstack = await fetchDownstackNumbers(repo, number, token)
+  } catch (error) {
+    if (error instanceof RateLimitError) return { merged: false, unavailable: unavailable(armCooldown(error)) }
+    return { merged: false, message: `Could not verify the stack scope for PR #${number}; refusing to merge without it` }
+  }
+  if (downstack === undefined)
+    return { merged: false, message: `Could not verify the stack scope for PR #${number}; refusing to merge without it` }
+  const confirmed = new Set(options?.confirmedStackNumbers ?? [])
+  const unconfirmed = downstack.filter((entry) => !confirmed.has(entry))
+  if (unconfirmed.length)
+    return {
+      merged: false,
+      stackConsentRequired: true,
+      message: `Merging PR #${number} would also merge ${
+        unconfirmed.map((entry) => `#${entry}`).join(", ")
+      } below it in the stack; confirm the full stack scope to merge it`,
+    }
+  if (!consented()) return superseded
+  const gate = fetchGate("core", token)
+  if (gate.blocked) return { merged: false, unavailable: unavailable(gate.blocked) }
+  const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, "github")
+  const headers = {
+    accept: "application/vnd.github+json",
+    "user-agent": "muninn",
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+  }
+  const started = Date.now()
+  const submit = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, {
+    method: "PUT",
+    headers: { ...headers, "content-type": "application/json" },
+    body: JSON.stringify({ sha: expectedHeadSha, merge_method: method, merge_action: "default" }),
+    signal: AbortSignal.timeout(20_000),
+  }).catch((error: unknown) => {
+    gate.release?.()
+    note("fetch", "core", "PUT", route, "error", token, { durationMs: Date.now() - started })
+    throw error
+  })
+  gate.release?.()
+  const durationMs = Date.now() - started
+  const observed = quotaObservation(submit.headers)
+  noteQuota(submit.headers, token, "core")
+  const body: unknown = await submit.json().catch(() => undefined)
+  if (!submit.ok) {
+    const limited = submit.status === 429 || (submit.status === 403 && (observed.remaining === 0 || submit.headers.get("retry-after")))
+    note("fetch", "core", "PUT", route, limited ? "rate-limited" : "error", token, { durationMs, ...observed })
+    if (limited) {
+      const error = new RateLimitError("core", observed.reset, retrySeconds(submit.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
+      return { merged: false, unavailable: unavailable(armCooldown(error)) }
+    }
+    const parsed = asyncMergeResponse(body)
+    // 409: a merge request is already pending. Resume polling it only when
+    // it is the request Muninn itself submitted (retained above); an
+    // unknown request is observed externally, never attributed. A pending
+    // request for a different head SHA is not ours to wait on either way.
+    if (submit.status === 409 && parsed.status === "pending") {
+      const knownRetained = retainedAsyncMerges.get(key)
+      const known = knownRetained?.uuid === parsed.uuid
+      const external = known ? {} : { external: true }
+      const intent = known && knownRetained ? { method: knownRetained.method, via: knownRetained.via, attemptId: knownRetained.attemptId } : {}
+      if (parsed.expectedHeadSha && parsed.expectedHeadSha !== expectedHeadSha)
+        return { merged: false, inFlight: true, message: "A merge for a different head SHA is already in progress on GitHub", attempted: known, ...external, ...intent }
+      return { merged: false, pending: true, uuid: parsed.uuid, attempted: known, ...external, ...intent }
+    }
+    // Terminal for this submission only: never clear a retained UUID here —
+    // it may belong to an earlier submission (e.g. a different head) whose
+    // own terminal poll result is the only thing that may clear it.
+    if (submit.status === 400 && parsed.status === "failed") return classifyAsyncFailure(repo, number, expectedHeadSha, parsed.message, resolved)
+    const detail = `GitHub ${submit.status}: ${apiErrorMessage(body) ?? submit.statusText}`
+    // Non-envelope refusals that may mean stale head or already-merged
+    // (the synchronous endpoint's 409/405 heritage) get the same fresh
+    // pull classification; the original detail survives when neither fits.
+    if (submit.status === 405 || submit.status === 409 || submit.status === 422)
+      return classifyAsyncFailure(repo, number, expectedHeadSha, detail, resolved)
+    return { merged: false, message: detail }
+  }
+  note("fetch", "core", "PUT", route, "ok", token, { durationMs, ...observed })
+  const parsed = asyncMergeResponse(body)
+  if (parsed.status === "pending") {
+    const via = options?.origin ?? "manual"
+    const attemptId = options?.attemptId ?? randomUUID()
+    retainedAsyncMerges.set(key, { uuid: parsed.uuid, expectedHeadSha, method, via, attemptId })
+    return { merged: false, pending: true, uuid: parsed.uuid, attempted: true, method, via, attemptId }
+  }
+  // No retained entry is cleared by this submission's response (see the
+  // 409 path): only polling that UUID to a terminal result may clear it.
+  if (parsed.status === "invalid") return { merged: false, message: parsed.message }
+  // A merged submit result (200) means the PR was already merged before
+  // this request; only a polled merge is one this attempt waited for.
+  if (parsed.status === "merged") {
+    invalidatePullCaches(repo, number)
+    return { merged: false, alreadyHandled: true }
+  }
+  // Likewise an enqueued submit result (200) means the PR was already in
+  // the queue before this request: observed, never Muninn's queue entry.
+  if (parsed.status === "enqueued") return { merged: false, enqueued: true, external: true, message: parsed.message }
+  return classifyAsyncFailure(repo, number, expectedHeadSha, parsed.message, resolved)
+}
+
 // ── The provider ────────────────────────────────────────────────────────────
 
 export const github: SourceProvider = {
@@ -1506,64 +1871,35 @@ export const github: SourceProvider = {
       throw error
     }
   }),
+  submitMerge: async (repo, number, method, expectedHeadSha, auth, beforePut, options) =>
+    submitAsyncMerge(repo, number, method, expectedHeadSha, auth, beforePut, options),
 
-  merge: async (repo, number, method, expectedHeadSha, auth, beforePut) => {
+  pollMerge: async (repo, number, uuid, expectedHeadSha, auth, known) =>
+    pollAsyncMerge(repo, number, uuid, expectedHeadSha, auth, known),
+
+  downstackNumbers: async (repo, number, auth) => {
     const token = await auth()
-    const resolved = tokenAuth(token)
-    const suppressed = cooldownGate("core", token)
-    if (suppressed) return { merged: false, unavailable: suppressed }
-    if (beforePut && !beforePut(repositoryEpoch(repo))) return { merged: false, message: "arm superseded before dispatch" }
-    const gate = fetchGate("core", token)
-    if (gate.blocked) return { merged: false, unavailable: unavailable(gate.blocked) }
-    const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, "github")
-    const headers = {
-      accept: "application/vnd.github+json",
-      "user-agent": "muninn",
-      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    if (cooldownGate("core", token)) return []
+    try {
+      // Best-effort disclosure source: an unknown scope reads as empty
+      // here, but submission rechecks authoritatively and fails closed.
+      return await fetchDownstackNumbers(repo, number, token) ?? []
+    } catch {
+      return []
     }
-    const started = Date.now()
-    const merge = await fetch(`https://api.github.com/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge`, {
-      method: "PUT",
-      headers: { ...headers, "content-type": "application/json" },
-      body: JSON.stringify({ sha: expectedHeadSha, merge_method: method }),
-      signal: AbortSignal.timeout(20_000),
-    }).catch((error: unknown) => {
-      gate.release?.()
-      note("fetch", "core", "PUT", route, "error", token, { durationMs: Date.now() - started })
-      throw error
-    })
-    gate.release?.()
-    const durationMs = Date.now() - started
-    const observed = quotaObservation(merge.headers)
-    noteQuota(merge.headers, token, "core")
-    if (!merge.ok) {
-      const limited = merge.status === 429 || (merge.status === 403 && (observed.remaining === 0 || merge.headers.get("retry-after")))
-      note("fetch", "core", "PUT", route, limited ? "rate-limited" : "error", token, { durationMs, ...observed })
-      if (limited) {
-        const error = new RateLimitError("core", observed.reset, retrySeconds(merge.headers.get("retry-after")), credentialAlias(activeTelemetry(), token), observed.remaining === 0 ? "primary" : "secondary")
-        return { merged: false, unavailable: unavailable(armCooldown(error)) }
-      }
-      const detail = await merge.json().catch(() => ({ message: merge.statusText }))
-      const latest = merge.status === 409 || merge.status === 405
-        ? await request<PullJson>(`/repos/${repo.owner}/${repo.repo}/pulls/${number}`, resolved).catch(() => undefined)
-        : undefined
-      const headChanged = staleHeadConflict(merge.status, expectedHeadSha, latest?.head.sha)
-      if (headChanged && latest) invalidatePullCaches(repo, number)
-      if (mergeAlreadyHandled(merge.status, latest)) {
-        invalidatePullCaches(repo, number)
-        return { merged: false, alreadyHandled: true }
-      }
-      return {
-        merged: false,
-        message: `GitHub ${merge.status}: ${(detail as { message?: string }).message ?? merge.statusText}`,
-        ...(headChanged ? { headChanged: true } : {}),
-      }
-    }
-    note("fetch", "core", "PUT", route, "ok", token, { durationMs, ...observed })
-    const outcome = mergeResponse(await merge.json().catch(() => undefined))
-    if (!outcome.merged) return outcome
-    invalidatePullCaches(repo, number)
-    return { merged: true }
+  },
+
+  /** Submit then poll to a terminal result (bounded; see submitAsyncMerge).
+   * The manual convenience path claims a resumed request only when it
+   * presents the original confirmed attempt's identity — a second click
+   * (even same method, same head) only observes the first attempt's. */
+  merge: async (repo, number, method, expectedHeadSha, auth, beforePut, options) => {
+    const attemptId = options?.attemptId ?? randomUUID()
+    const submitted = await submitAsyncMerge(repo, number, method, expectedHeadSha, auth, beforePut, { ...options, origin: "manual", attemptId })
+    if (submitted.merged || !submitted.uuid) return submitted
+    if (!submitted.pending) return submitted
+    const mine = submitted.external !== true && submitted.attemptId === attemptId
+    return pollAsyncMerge(repo, number, submitted.uuid, expectedHeadSha, auth, mine)
   },
 
   /** Arms or disarms auto-merge — merge when CI is green and required reviews pass.

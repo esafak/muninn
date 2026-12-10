@@ -5,6 +5,7 @@
  * rather than reusing a display result.
  */
 
+import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { mergeEvidenceSufficient, mergeReadyEvidence } from "./model"
 import {
@@ -27,6 +28,10 @@ import { withTelemetry } from "./telemetry"
 
 const TICK_MS = 30_000
 const MIN_BACKOFF_MS = 5_000
+/** An arm that would merge a stack without consent can only proceed after a
+ * manual, scope-confirmed merge changes the stack — retrying the full
+ * evidence path every tick would just burn quota. */
+const STACK_CONSENT_DEFER_MS = 10 * 60_000
 
 export interface ArmedScheduler {
   start(): void
@@ -49,6 +54,9 @@ export const createArmedScheduler = (
   let timer: ReturnType<typeof setTimeout> | undefined
   let running = false
   const deferredUntil = new Map<string, number>()
+  /** Arms with a background result poll in flight: ticks skip them until
+   * the poll settles, so one accepted merge is never submitted twice. */
+  const pollingKeys = new Set<string>()
   const keyOf = (arm: ArmRecord): string =>
     `${arm.repo.host}/${arm.repo.owner}/${arm.repo.repo}#${arm.number}`
 
@@ -77,12 +85,54 @@ export const createArmedScheduler = (
     return current !== undefined && current.armID === arm.armID && current.method === arm.method
   }
 
+  /** Poll an accepted merge request outside the policy/arm locks and the
+   * serial tick loop: GitHub owns the request once submitted, so waiting
+   * for it must not block disarming, policy changes, or other arms. The
+   * next tick resumes a still-pending request (the provider retained its
+   * UUID) and polls again from there. */
+  const launchPoll = (arm: ArmRecord, head: string, uuid: string, known: boolean): void => {
+    const key = keyOf(arm)
+    const dkey = `${key}@${arm.armID}`
+    if (pollingKeys.has(key)) return
+    pollingKeys.add(key)
+    void (async (): Promise<void> => {
+      try {
+        const result = await source.pollMerge(arm.repo, arm.number, uuid, head, auth, known)
+        if (disposed) return
+        if ("unavailable" in result && result.unavailable) {
+          deferredUntil.set(dkey, result.unavailable.retryAfter + 1_000)
+          return
+        }
+        // Enqueued hands the PR to the forge's merge queue, which owns the
+        // outcome now; retrying would only re-report the same queue entry.
+        if (result.merged || result.alreadyHandled || result.enqueued) {
+          await disarmArm(ctx, arm.repo, arm.number, arm.armID).catch(() => false)
+          return
+        }
+        deferredUntil.set(dkey, Date.now() + TICK_MS)
+      } catch (error) {
+        if (!disposed) {
+          console.warn("[muninn] armed scheduler result poll failed", { key, error })
+          deferredUntil.set(dkey, Date.now() + TICK_MS)
+        }
+      } finally {
+        pollingKeys.delete(key)
+      }
+    })()
+  }
+
   const tick = async (): Promise<void> => {
     if (running || disposed) return
     running = true
     try {
       await withTelemetry({ operation: "armed-scheduler", trigger: "recovery", cadence: "single" }, async () => {
         const arms = await readArms(ctx)
+        // Prune deferrals for arm IDs no longer listed (disarmed/re-armed):
+        // schedule() derives its cadence from every entry, and a stale
+        // expired key would otherwise force permanent 5s ticks.
+        const activeDeferKeys = new Set(arms.map((arm) => `${keyOf(arm)}@${arm.armID}`))
+        for (const deferKey of deferredUntil.keys())
+          if (!activeDeferKeys.has(deferKey)) deferredUntil.delete(deferKey)
         // No durable policy means no authorized gate: fail closed until the
         // GUI or an arm RPC commits one.
         if (!await hasPolicy(ctx).catch(() => false)) return
@@ -91,8 +141,10 @@ export const createArmedScheduler = (
         for (const stored of arms) {
           if (disposed) return
           const key = keyOf(stored)
-          if ((deferredUntil.get(key) ?? 0) > Date.now()) continue
-          deferredUntil.delete(key)
+          const dkey = `${key}@${stored.armID}`
+          if (pollingKeys.has(key)) continue
+          if ((deferredUntil.get(dkey) ?? 0) > Date.now()) continue
+          deferredUntil.delete(dkey)
           try {
           if (!await stillConsented(stored).catch(() => false)) continue
           const arm = await readArm(ctx, stored.repo, stored.number)
@@ -103,7 +155,7 @@ export const createArmedScheduler = (
           // the locks at dispatch.
           const probe = await source.mergeHead(arm.repo, arm.number, auth)
           if (probe.unavailable) {
-            deferredUntil.set(key, probe.unavailable.retryAfter + 1_000)
+            deferredUntil.set(dkey, probe.unavailable.retryAfter + 1_000)
             continue
           }
           if (!probe.headSha || !probe.state) continue
@@ -119,11 +171,11 @@ export const createArmedScheduler = (
             // A complete empty discovery is authoritative and reaches the gate.
             const found = await discover(arm, head)
             if (found.unavailable) {
-              deferredUntil.set(key, found.unavailable.retryAfter + 1_000)
+              deferredUntil.set(dkey, found.unavailable.retryAfter + 1_000)
               continue
             }
             if (!found.complete) {
-              deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+              deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
               continue
             }
             const committed = await commitArmRequirements(ctx, arm.repo, arm.number, arm.armID, head, found.runIds)
@@ -135,6 +187,10 @@ export const createArmedScheduler = (
 
           // Both mutation boundaries are held across final authorization and
           // dispatch: neither a disarm nor a policy change can interleave.
+          // One attempt identity per dispatch: only this dispatch may claim
+          // a request it submitted; a resumed request from another attempt
+          // (manual or an earlier dispatch) is only observed.
+          const dispatchAttemptId = randomUUID()
           const result: MergeResult = await withPolicyLock(() => withArmLock(arm.repo, arm.number, async () => {
             const current = await readArm(ctx, arm.repo, arm.number).catch(() => undefined)
             if (!current || current.armID !== arm.armID || current.method !== arm.method) return { merged: false, message: "arm superseded" }
@@ -149,7 +205,7 @@ export const createArmedScheduler = (
             const latest = await discover(arm, head)
             if (latest.unavailable) return { merged: false, unavailable: latest.unavailable }
             if (!latest.complete) {
-              deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+              deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
               return { merged: false, message: "run discovery incomplete" }
             }
             if (latest.runIds.some((id) => !currentRequired.runIds.includes(id))) {
@@ -167,26 +223,44 @@ export const createArmedScheduler = (
               return { merged: false, message: "evidence no longer ready" }
             const beforePut = (generation: number): boolean =>
               !disposed && generation === recheck.generation && current.armID === arm.armID
+            // Submit only, under the locks: an accepted request is polled
+            // after they release (launchPoll below). No stack consent is
+            // ever inferred for an arm — a submission that would also merge
+            // PRs below this one in its stack fails closed here and waits
+            // for a manual, scope-confirmed merge instead.
             return coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.merge(arm.repo, arm.number, arm.method, head, auth, beforePut),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId }),
             )
           }))
           if ("unavailable" in result && result.unavailable) {
-            deferredUntil.set(key, result.unavailable.retryAfter + 1_000)
+            deferredUntil.set(dkey, result.unavailable.retryAfter + 1_000)
             continue
           }
-          if (result.merged || result.alreadyHandled) {
+          // Enqueued hands the PR to the forge's merge queue, which owns the
+          // outcome now; retrying would only re-report the same queue entry.
+          if (result.merged || result.alreadyHandled || result.enqueued) {
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }
-          deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+          if (result.stackConsentRequired) {
+            deferredUntil.set(dkey, Date.now() + STACK_CONSENT_DEFER_MS)
+            continue
+          }
+          if (result.pending && result.uuid) {
+            // Claimable only by the dispatch that submitted it; a resumed
+            // request from any other attempt is only observed.
+            const mine = result.external !== true && result.attemptId === dispatchAttemptId
+            launchPoll(arm, head, result.uuid, mine)
+            continue
+          }
+          deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
           } catch (error) {
             // One broken arm (network blip, storage error) must not starve the
             // others or reject the timer-owned promise.
             console.warn("[muninn] armed scheduler arm failed", { key, error })
-            deferredUntil.set(key, Date.now() + TICK_MS)
+            deferredUntil.set(dkey, Date.now() + TICK_MS)
           }
         }
       })

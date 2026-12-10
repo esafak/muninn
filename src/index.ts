@@ -384,9 +384,23 @@ export default Plugin.define({
         if (!source) return { merged: false, message: `no provider for ${repo.host}` }
         const key = `${repo.host.toLowerCase()}/${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}#${input.number}`
         return coordinateMerge(key, input.expectedHeadSha, () =>
-          source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx)),
+          source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx), undefined, {
+            confirmedStackNumbers: input.confirmedStack,
+            origin: "manual",
+            attemptId: input.attemptId,
+            resumeOnly: input.resumeOnly,
+          }),
         )
       }),
+      stackScope: async (input) => {
+        const repo = await readRemote(input.directory)
+        if (!repo) return { numbers: [] }
+        const source = sourceFor(repo.host)
+        if (!source) return { numbers: [] }
+        // Best-effort disclosure source: the merge itself rechecks the
+        // authoritative scope server-side and fails closed without consent.
+        return { numbers: await source.downstackNumbers(repo, input.number, () => source.auth(ctx)).catch(() => []) }
+      },
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),

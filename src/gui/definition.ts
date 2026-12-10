@@ -155,7 +155,7 @@ export const definition = Plugin.define({
             at: Schema.Number,
             repo: Repo,
             number: Schema.Number,
-            kind: Schema.Literals(["merged", "branch-deleted", "branch-delete-failed", "merge-failed"]),
+            kind: Schema.Literals(["merged", "branch-deleted", "branch-delete-failed", "merge-failed", "merge-enqueued"]),
             method: Schema.optional(Schema.Literals(["merge", "squash", "rebase"])),
             via: Schema.Literals(["manual", "when-ready"]),
             detail: Schema.optional(Schema.String),

@@ -316,6 +316,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * detached-HEAD (""/detached) from not-yet-loaded or mid-refresh (""). */
   let branchLoaded = false
   const mergeKey = (repo: RepoRef, number: number): string => `${repoKey(repo)}#${number}`
+  /** A manual merge this window confirmed whose outcome is still pending
+   * on the forge. Only a later click bound to the same session, checkout,
+   * head, and preserved choices may re-present its attemptId to claim the
+   * result; every other caller only observes. */
+  type PendingMergeAttempt = {
+    attemptId: string
+    sessionID: string
+    directory: string
+    headSha: string
+    method: "merge" | "squash" | "rebase"
+    deleteBranch: boolean
+    fastForward: boolean
+  }
+  const pendingMergeAttempts = new Map<string, PendingMergeAttempt>()
   const sameArm = (candidate: ArmedEntry, original: ArmedEntry): boolean =>
     mergeKey(candidate.repo, candidate.number) === mergeKey(original.repo, original.number) &&
     candidate.method === original.method &&
@@ -346,6 +360,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
 
   const session = () => ctx.sessions.current()
+
+  /** This window's still-pending confirmed attempt for a pull, when it is
+   * bound to the live session/checkout and the pull's current head. */
+  const resumableAttemptFor = (pull: PullEntity): PendingMergeAttempt | undefined => {
+    const stored = pendingMergeAttempts.get(mergeKey(pull.repo, pull.number))
+    const current = session()
+    return stored && current && stored.sessionID === current.id && stored.directory === current.directory && stored.headSha === pull.headSha
+      ? stored
+      : undefined
+  }
 
   /** The projected messages of the mounted session — the only text Muninn scans. */
   const messageList = () => {
@@ -1476,7 +1500,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   /** Appends an evidence entry to the activity ledger, newest first, capped. */
   const record = (
     pull: PullEntity,
-    kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed",
+    kind: "merged" | "branch-deleted" | "branch-delete-failed" | "merge-failed" | "merge-enqueued",
     via: "manual" | "when-ready",
     method?: "merge" | "squash" | "rebase",
     detail?: string,
@@ -1494,7 +1518,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (draft.entries.length > 200) draft.entries.length = 200
     })
 
-  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "transport" | "quota"
+  type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "already-handled" | "enqueued" | "attempt-gone" | "transport" | "quota"
 
   /** Provider refusals are RETURNED as `{merged:false, message:"GitHub ..."}`;
    * transport failures (plugin reload → unregistered RPC, network abort) THROW.
@@ -1503,36 +1527,76 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     pull: PullEntity,
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
+    confirmedStack: readonly number[],
+    attemptId: string,
+    resumeOnly: boolean,
+    choices: { deleteBranch: boolean; fastForward: boolean },
+    // The session/checkout captured at confirmation: dispatch and cleanup
+    // stay pinned to it even if the user switches sessions mid-flight.
+    originSession: { id: string; directory: string },
   ): Promise<MergeOutcome> => {
-    const current = session()
+    const current = originSession
     const client = ctx.client
     if (!current || !client) return "transport"
     const origin = { sessionID: current.id, directory: current.directory, repo: meta.repo }
-    const deleteBranch = ctx.stores.settings.value.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
+    const deleteBranch = choices.deleteBranch
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: current.directory,
         number: pull.number,
         method,
         expectedHeadSha: pull.headSha,
+        confirmedStack: [...confirmedStack],
+        attemptId,
+        resumeOnly,
       })
     } catch (error) {
       console.warn("[muninn] merge RPC transport failure", error)
       return "transport"
     }
     if (!result) return "transport"
+    // Track this window's own confirmed attempt while it is pending on the
+    // forge, so a later click can resume claiming it. Only a response
+    // confirming this same attempt still pending records it; a response
+    // without attempt metadata (e.g. a submit-stage cooldown) neither
+    // records nor clears — transient failures keep the pending claim.
+    const pendingKey = mergeKey(pull.repo, pull.number)
+    if (result.attemptId === attemptId && (result.pending === true || result.inFlight === true)) {
+      pendingMergeAttempts.set(pendingKey, {
+        attemptId,
+        sessionID: current.id,
+        directory: current.directory,
+        headSha: pull.headSha,
+        method,
+        deleteBranch: choices.deleteBranch,
+        fastForward: choices.fastForward,
+      })
+    } else if (result.attemptId === attemptId) {
+      pendingMergeAttempts.delete(pendingKey)
+    }
     if (!result.merged) {
+      if (result.attemptGone) {
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number} merge no longer retained`, description: result.message, variant: "default" })
+        return "attempt-gone"
+      }
       if (result.unavailable) {
         // Temporary forge unavailability: never a merge failure, never an arm
         // removal. The server scheduler schedules the recovery retry.
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge unavailable`, description: "The forge quota is exhausted; the merge was not attempted. Muninn will retry after the reset.", variant: "default" })
+          ctx.toast.show({
+            title: `PR #${pull.number} merge unavailable`,
+            description: result.attempted
+              ? "The merge was submitted, but the forge quota was exhausted while checking its result. After the quota resets, resume checking from the pull request to check its result."
+              : "The forge quota is exhausted; the merge was not attempted. Try merging again after the quota resets.",
+            variant: "default",
+          })
         return "quota"
       }
       if (result.inFlight) {
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, description: result.message, variant: "default" })
         return "in-flight"
       }
       if (result.alreadyHandled) {
@@ -1550,14 +1614,50 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         })
         return "head-changed"
       }
+      if (result.enqueued) {
+        // In the forge's merge queue, not merged yet: no local cleanup runs,
+        // the queue owns the outcome now. An external request is observed
+        // only — never recorded as Muninn's own action.
+        if (!result.external) record(pull, "merge-enqueued", via, method, result.message)
+        if (via === "manual")
+          ctx.toast.show({
+            title: result.external ? `PR #${pull.number} already in the merge queue` : `PR #${pull.number} added to the merge queue`,
+            description: result.message ?? "GitHub will merge it once the queue processes it.",
+            variant: "success",
+          })
+        return "enqueued"
+      }
+      if (result.outcomeUnknown) {
+        // The forge lost the status record without confirming an outcome:
+        // unknown is not a failure, so nothing is recorded against the PR.
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number} merge outcome unknown`, description: result.message, variant: "default" })
+        return "failed"
+      }
+      if (result.external) {
+        // Someone else's pending merge request failed: observed, but not
+        // Muninn's attempt — no merge-failed ledger entry.
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number}'s pending merge request failed`, description: result.message, variant: "default" })
+        return "failed"
+      }
       record(pull, "merge-failed", via, method, result.message)
       ctx.toast.show({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })
       return "failed"
     }
+    // Claimable only by the confirmed attempt that submitted it: a resumed
+    // request from any other attempt (another click, session, or an armed
+    // dispatch) is observed as already-handled, never audited or cleaned
+    // up here.
+    if (result.attemptId !== attemptId || (result.via && result.via !== "manual") || (result.method && result.method !== method)) {
+      if (via === "manual")
+        ctx.toast.show({ title: `PR #${pull.number} was already merged`, variant: "default" })
+      return "already-handled"
+    }
     mergedAwaitingRefresh.set(mergeKey(pull.repo, pull.number), Date.now())
     record(pull, "merged", via, method)
     let description = `${method} into ${pull.baseBranch}`
-    const fastForward = shouldFastForwardBase(ctx.stores.settings.value.fastForwardBase ?? false, result.merged)
+    const fastForward = shouldFastForwardBase(choices.fastForward, result.merged)
     if (deleteBranch) {
       // Canonical checkouts skip the standalone fast-forward: the canonical
       // flow fast-forwards after switching to the base branch instead.
@@ -1608,10 +1708,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     pull: PullEntity,
     method: "merge" | "squash" | "rebase",
     via: "manual" | "when-ready",
+    confirmedStack: readonly number[],
+    attemptId: string,
+    resumeOnly: boolean,
+    choices: { deleteBranch: boolean; fastForward: boolean },
+    originSession: { id: string; directory: string },
   ): Promise<MergeOutcome> => {
-    const attemptSession = session()
+    const attemptSession = originSession
     for (let attempt = 0; ; attempt++) {
-      const outcome = await fireMergeOnce(pull, method, via)
+      const outcome = await fireMergeOnce(pull, method, via, confirmedStack, attemptId, resumeOnly, choices, originSession)
       if (outcome !== "transport") return outcome
       // Armed merges must not outlive consent: a disarm or gate change during a
       // backoff would not be seen. Leave the arm intact and let the next poll's
@@ -1627,6 +1732,58 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   /** Merges a pull request now: confirms in the app's dialog (naming exactly what
    * happens), then fires the provider merge guarded by the PR's head SHA. */
   const mergePull = async (pull: PullEntity): Promise<void> => {
+    const finish = (outcome: MergeOutcome): void => {
+      if (outcome === "transport") {
+        ctx.toast.show({
+          title: `PR #${pull.number} merge unavailable`,
+          description: "Muninn couldn't confirm the merge outcome while its forge connection was reloading. Check the PR before retrying.",
+          variant: "default",
+        })
+        return
+      }
+      void refresh({ full: true })
+    }
+    // Resume first: a still-pending attempt this window confirmed earlier
+    // (same session, checkout, and head) can only be claimable by
+    // re-presenting its attemptId with its preserved method and cleanup
+    // choices. Resume-only dispatch never submits a new merge; if the
+    // retained request is gone, fall through to a fresh confirmation.
+    const pendingKey = mergeKey(pull.repo, pull.number)
+    const stored = pendingMergeAttempts.get(pendingKey)
+    const sessionBeforeResume = session()
+    const resumable = stored && sessionBeforeResume && stored.sessionID === sessionBeforeResume.id && stored.directory === sessionBeforeResume.directory && stored.headSha === pull.headSha
+      ? stored
+      : undefined
+    if (stored && !resumable) pendingMergeAttempts.delete(pendingKey)
+    const sessionChangedAbort = (): void => {
+      ctx.toast.show({
+        title: `PR #${pull.number} merge not dispatched`,
+        description: "The session changed while confirming. Review the pull request and try again.",
+        variant: "default",
+      })
+    }
+    if (resumable && sessionBeforeResume) {
+      const resumeMethodName = `${resumable.method[0]!.toUpperCase()}${resumable.method.slice(1)}`
+      const resume = await ctx.dialogs.confirm({
+        title: `Resume checking PR #${pull.number}?`,
+        description: `A merge you confirmed earlier (${resumeMethodName}) is still being checked on GitHub${resumable.deleteBranch ? ", with the local cleanup from that confirmation" : ""}. Resuming only checks that request's result — it does not submit a new merge.`,
+        confirm: "Resume checking",
+      })
+      if (!resume) return
+      if (!sessionAttemptCurrent(sessionBeforeResume, session())) {
+        sessionChangedAbort()
+        return
+      }
+      const outcome = await fireMerge(pull, resumable.method, "manual", [], resumable.attemptId, true, {
+        deleteBranch: resumable.deleteBranch,
+        fastForward: resumable.fastForward,
+      }, sessionBeforeResume)
+      if (outcome !== "attempt-gone") {
+        finish(outcome)
+        return
+      }
+      pendingMergeAttempts.delete(pendingKey)
+    }
     const method = ctx.stores.settings.value.mergeMethod
     const deleteBranch = ctx.stores.settings.value.deleteBranch
     const fastForward = ctx.stores.settings.value.fastForwardBase
@@ -1641,23 +1798,36 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const ffClause = fastForward && (!deleteBranch || kind !== "canonical")
       ? ` and fast-forwards the local ${pull.baseBranch} when safe`
       : ""
+    // A stack merge includes every open PR below this one atomically, so
+    // the confirmation must name that scope and carry it as consent. The
+    // server rechecks it authoritatively at dispatch and fails closed
+    // without it; a failed scope read only loses the disclosure here.
+    const current = session()
+    const client = ctx.client
+    const scope = current && client
+      ? await client.rpc(Muninn).stackScope({ directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] as number[] }))
+      : { numbers: [] as number[] }
+    const stackClause = scope.numbers.length
+      ? ` This also merges ${scope.numbers.map((entry) => `#${entry}`).join(", ")} below it in the stack, atomically.`
+      : ""
     const ok = await ctx.dialogs.confirm({
       title: reviewNotice ? `Merge PR #${pull.number} without approval?` : `Merge PR #${pull.number}?`,
-      description: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
+      description: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${stackClause}${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
       confirm: "Merge",
       danger: true,
     })
     if (!ok) return
-    const outcome = await fireMerge(pull, method, "manual")
-    if (outcome === "transport") {
-      ctx.toast.show({
-        title: `PR #${pull.number} merge unavailable`,
-        description: "Muninn couldn't confirm the merge outcome while its forge connection was reloading. Check the PR before retrying.",
-        variant: "default",
-      })
+    if (!current || !sessionAttemptCurrent(current, session())) {
+      sessionChangedAbort()
       return
     }
-    void refresh({ full: true })
+    // One identity for this confirmation: transport retries below reuse
+    // it, any later click gets a fresh one and can only observe.
+    const outcome = await fireMerge(pull, method, "manual", scope.numbers, crypto.randomUUID(), false, {
+      deleteBranch,
+      fastForward: fastForward ?? false,
+    }, current)
+    finish(outcome)
   }
 
   /** Arms or disarms merge-when-ready. Arming is local — Muninn watches the chain
@@ -2371,6 +2541,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
                   requireResolvedThreads={requireResolvedThreads}
                   onMerge={mergePull}
                   onArm={armPull}
+                  resumable={resumableAttemptFor(pull) !== undefined}
                 />
                 <button class="mn-copy-link" type="button" title="Copy PR link" aria-label="Copy PR link" onClick={(event) => copyLink(event, pull.url)}><CopyGlyph /></button>
               </div>
@@ -2632,6 +2803,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             sessionReady={sessionReady}
             onOpen={open}
             onMerge={mergePull}
+            canResume={(pull) => resumableAttemptFor(pull) !== undefined}
             onArm={armPull}
             isArmed={isArmed}
             isPinned={isPinned}

@@ -54,8 +54,60 @@ export interface MergeSettings {
 export type Auth = () => Promise<string | undefined>
 
 export type MergeResult =
-  | { merged: true }
-  | { merged: false; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; unavailable?: UnavailableResult }
+  | { merged: true; method?: MergeMethod; via?: "manual" | "armed"; attemptId?: string }
+  | {
+    merged: false
+    message?: string
+    headChanged?: boolean
+    inFlight?: boolean
+    alreadyHandled?: boolean
+    enqueued?: boolean
+    /** A merge request was accepted and this result is not terminal yet;
+     * `uuid` identifies it for polling. */
+    pending?: boolean
+    uuid?: string
+    /** This attempt chain submitted the request, so a later quota failure
+     * happened after the merge was attempted — not instead of it. */
+    attempted?: boolean
+    /** The pending request was submitted by someone else and is only being
+     * observed: its outcome must not be attributed to this caller. */
+    external?: boolean
+    /** The original submission's method and caller origin, when this
+     * result resumes a request submitted earlier. */
+    method?: MergeMethod
+    via?: "manual" | "armed"
+    /** Identity of the original confirmed attempt that submitted the
+     * retained request. Only a caller presenting the same attempt may
+     * claim its outcome; everyone else only observes it. */
+    attemptId?: string
+    /** The submission would merge PRs below this one in its stack and the
+     * caller confirmed none of them: deterministic until the stack or the
+     * caller's consent changes, so schedulers should defer long. */
+    stackConsentRequired?: boolean
+    /** The request's outcome could not be established (its status record
+     * expired): unknown, not failed. */
+    outcomeUnknown?: boolean
+    /** A resume-only attempt found no retained request to resume. */
+    attemptGone?: boolean
+    unavailable?: UnavailableResult
+  }
+
+export interface MergeOptions {
+  /** The exact PR numbers below this one the caller confirmed (after being
+   * shown the scope) may be merged atomically with it. A submission whose
+   * current included scope contains any other PR fails closed. */
+  confirmedStackNumbers?: readonly number[]
+  /** Who is submitting: a retained request may only be claimed (audited,
+   * cleaned up after) by a caller matching this origin and method. */
+  origin?: "manual" | "armed"
+  /** Identity of this confirmed attempt (one dialog confirmation, or one
+   * armed dispatch). Retained with the submitted request; only a caller
+   * presenting the same attemptId may claim its outcome. */
+  attemptId?: string
+  /** Only resume the retained request for `attemptId`; never submit a new
+   * one. Resolves `attemptGone` when nothing retained matches. */
+  resumeOnly?: boolean
+}
 
 export interface SourceProvider {
   /** Registry id, e.g. "github". */
@@ -72,8 +124,23 @@ export interface SourceProvider {
   hydrate: (refs: readonly (Ref & { repo: RepoRef })[], sessionRepo: RepoRef | undefined, auth: Auth) => Promise<Hydration>
   /** Recent runs of one branch plus the branch's open PRs, for GUI-side association. */
   branchRuns: (repo: RepoRef, branch: string, auth: Auth) => Promise<{ runs: RunEntity[]; prs: PullEntity[]; unavailable?: UnavailableResult }>
-  /** Merge a pull request; `expectedHeadSha` guards against stale renders. Returns a user-facing message on failure. */
+  /** Merge a pull request end to end (submit, then poll to a terminal
+   * result); `expectedHeadSha` guards against stale renders. */
   merge: (
+    repo: RepoRef,
+    number: number,
+    method: "merge" | "squash" | "rebase",
+    expectedHeadSha: string,
+    auth: Auth,
+    beforePut?: (generation: number) => boolean,
+    options?: MergeOptions,
+  ) => Promise<MergeResult>
+  /** Submit a merge request without waiting for its outcome. Resolves
+   * `pending` with the request UUID when the provider accepted it for
+   * background execution; terminal outcomes resolve as a normal result. A
+   * previously submitted, still-retained request for the same head resumes
+   * as `pending` without a second submission. */
+  submitMerge: (
     repo: RepoRef,
     number: number,
     method: "merge" | "squash" | "rebase",
@@ -82,7 +149,23 @@ export interface SourceProvider {
     /** Called after auth and preparation, immediately before the PUT. An armed
      * write fails closed if consent, policy or evidence changed meanwhile. */
     beforePut?: (generation: number) => boolean,
+    options?: MergeOptions,
   ) => Promise<MergeResult>
+  /** Poll one submitted merge request to a terminal result (or until the
+   * provider's poll budget expires, resolving `pending` again). `known` is
+   * false for a request submitted by someone else: only observed, never
+   * attributed to the caller. */
+  pollMerge: (
+    repo: RepoRef,
+    number: number,
+    uuid: string,
+    expectedHeadSha: string,
+    auth: Auth,
+    known: boolean,
+  ) => Promise<MergeResult>
+  /** Numbers of the open PRs below this one that a merge of this PR would
+   * include atomically (a provider stack), bottom first; empty when none. */
+  downstackNumbers: (repo: RepoRef, number: number, auth: Auth) => Promise<number[]>
   /** Cheap fresh probe for an armed PR: one detail GET, no reviews/statuses. */
   mergeHead: (repo: RepoRef, number: number, auth: Auth) => Promise<{
     headSha?: string
