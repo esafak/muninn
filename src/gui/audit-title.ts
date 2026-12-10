@@ -35,7 +35,6 @@ export const auditTitle = (entries: readonly AuditEntry[], pull: PullEntity): st
   if (failed && (!enqueued || failed.at >= enqueued.at))
     return `merge failed (${time(failed.at)})${failed.detail ? ` — ${failed.detail}` : ""}`
   if (enqueued) return `added to the merge queue by Muninn (${time(enqueued.at)})${enqueued.via === "when-ready" ? " · when ready" : ""}`
-  if (failed) return `merge failed (${time(failed.at)})${failed.detail ? ` — ${failed.detail}` : ""}`
   if (pull.state === "merged") return "merged on the forge — not by Muninn"
   return undefined
 }
