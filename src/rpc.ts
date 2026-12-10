@@ -213,15 +213,16 @@ export const Muninn = Rpc.define({
       output: TelemetrySnapshot,
     },
     /** Merge a pull request. `expectedHeadSha` guards against stale renders.
-     * `includeStack` is the caller's consent, after being shown the scope,
-     * to merging the PRs below this one in its stack atomically. */
+     * `confirmedStack` is the exact list of PR numbers below this one the
+     * caller confirmed, after being shown the scope, may merge atomically
+     * with it. */
     merge: {
       input: z.object({
         directory: z.string(),
         number: z.number(),
         method: z.enum(["merge", "squash", "rebase"]),
         expectedHeadSha: z.string(),
-        includeStack: z.boolean().optional(),
+        confirmedStack: z.array(z.number()).optional(),
         trace: Trace.optional(),
       }),
       output: z.object({
@@ -235,6 +236,8 @@ export const Muninn = Rpc.define({
         uuid: z.string().optional(),
         attempted: z.boolean().optional(),
         external: z.boolean().optional(),
+        method: z.enum(["merge", "squash", "rebase"]).optional(),
+        via: z.enum(["manual", "armed"]).optional(),
         unavailable: Unavailable.optional(),
       }),
     },

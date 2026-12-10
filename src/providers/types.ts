@@ -54,7 +54,7 @@ export interface MergeSettings {
 export type Auth = () => Promise<string | undefined>
 
 export type MergeResult =
-  | { merged: true }
+  | { merged: true; method?: MergeMethod; via?: "manual" | "armed" }
   | {
     merged: false
     message?: string
@@ -72,14 +72,21 @@ export type MergeResult =
     /** The pending request was submitted by someone else and is only being
      * observed: its outcome must not be attributed to this caller. */
     external?: boolean
+    /** The original submission's method and caller origin, when this
+     * result resumes a request submitted earlier. */
+    method?: MergeMethod
+    via?: "manual" | "armed"
     unavailable?: UnavailableResult
   }
 
 export interface MergeOptions {
-  /** Consent to include the PRs below this one when the provider merges a
-   * stack atomically. Without it, a submission that would include other
-   * PRs fails closed instead of dispatching. */
-  includeStack?: boolean
+  /** The exact PR numbers below this one the caller confirmed (after being
+   * shown the scope) may be merged atomically with it. A submission whose
+   * current included scope contains any other PR fails closed. */
+  confirmedStackNumbers?: readonly number[]
+  /** Who is submitting: a retained request may only be claimed (audited,
+   * cleaned up after) by a caller matching this origin and method. */
+  origin?: "manual" | "armed"
 }
 
 export interface SourceProvider {

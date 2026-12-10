@@ -85,13 +85,13 @@ export const createArmedScheduler = (
    * for it must not block disarming, policy changes, or other arms. The
    * next tick resumes a still-pending request (the provider retained its
    * UUID) and polls again from there. */
-  const launchPoll = (arm: ArmRecord, head: string, uuid: string, external: boolean): void => {
+  const launchPoll = (arm: ArmRecord, head: string, uuid: string, known: boolean): void => {
     const key = keyOf(arm)
     if (pollingKeys.has(key)) return
     pollingKeys.add(key)
     void (async (): Promise<void> => {
       try {
-        const result = await source.pollMerge(arm.repo, arm.number, uuid, head, auth, !external)
+        const result = await source.pollMerge(arm.repo, arm.number, uuid, head, auth, known)
         if (disposed) return
         if ("unavailable" in result && result.unavailable) {
           deferredUntil.set(key, result.unavailable.retryAfter + 1_000)
@@ -214,7 +214,7 @@ export const createArmedScheduler = (
             return coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { includeStack: false }),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed" }),
             )
           }))
           if ("unavailable" in result && result.unavailable) {
@@ -228,7 +228,10 @@ export const createArmedScheduler = (
             continue
           }
           if (result.pending && result.uuid) {
-            launchPoll(arm, head, result.uuid, result.external === true)
+            // Claimable only when the retained submission is this arm's own
+            // (armed origin, same method); anything else is observed.
+            const mine = result.external !== true && result.via === "armed" && result.method === arm.method
+            launchPoll(arm, head, result.uuid, mine)
             continue
           }
           deferredUntil.set(key, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))

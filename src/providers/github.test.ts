@@ -81,21 +81,24 @@ describe("downstackFromStacks", () => {
     expect(downstackFromStacks(stacks, 102)).toEqual([101])
   })
 
-  test("finds the containing stack among several and ignores malformed rows", () => {
+  test("finds the containing stack among several", () => {
     const stacks = [
       { pull_requests: [entry(201), entry(202)] },
-      null,
-      { pull_requests: "nope" },
-      { pull_requests: [entry(101), entry(102), { number: "103" }] },
+      { pull_requests: [entry(101), entry(102)] },
     ]
     expect(downstackFromStacks(stacks, 102)).toEqual([101])
     expect(downstackFromStacks(stacks, 999)).toEqual([])
+    expect(downstackFromStacks([], 999)).toEqual([])
   })
 
-  test("non-array bodies have no stack scope", () => {
-    expect(downstackFromStacks(null, 101)).toEqual([])
-    expect(downstackFromStacks(undefined, 101)).toEqual([])
-    expect(downstackFromStacks({}, 101)).toEqual([])
+  test("undecodable or malformed responses have unknown scope, never empty", () => {
+    expect(downstackFromStacks(null, 101)).toBeUndefined()
+    expect(downstackFromStacks(undefined, 101)).toBeUndefined()
+    expect(downstackFromStacks({}, 101)).toBeUndefined()
+    expect(downstackFromStacks([null, { pull_requests: "nope" }], 101)).toBeUndefined()
+    const malformed = [{ pull_requests: [entry(101), { number: "102" }] }]
+    expect(downstackFromStacks(malformed, 102)).toBeUndefined()
+    expect(downstackFromStacks([{ pull_requests: [entry(101), { number: 102, state: 3 }] }], 102)).toBeUndefined()
   })
 })
 

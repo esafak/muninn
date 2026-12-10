@@ -385,7 +385,8 @@ export default Plugin.define({
         const key = `${repo.host.toLowerCase()}/${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}#${input.number}`
         return coordinateMerge(key, input.expectedHeadSha, () =>
           source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx), undefined, {
-            includeStack: input.includeStack === true,
+            confirmedStackNumbers: input.confirmedStack,
+            origin: "manual",
           }),
         )
       }),
