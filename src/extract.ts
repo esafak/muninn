@@ -71,7 +71,7 @@ export const stripQuoted = (text: string): string => {
  * (redirections like `2>&1`, background `&`) never splits. Shared by CLI
  * addressing (extract) and creation attribution (created).
  */
-export interface CommandClause {
+interface CommandClause {
   text: string
   sep: "&&" | "||" | "|" | ";" | "\n" | null
 }
@@ -207,7 +207,7 @@ export const unquoteToken = (value: string): string | undefined => {
  * needs a dot), or a full URL. Anything else is ambiguous — undefined, and
  * the caller must reject without falling back to the session repository.
  */
-export const parseRepoFlag = (value: string, host: string): RepoRef | undefined => {
+const parseRepoFlag = (value: string, host: string): RepoRef | undefined => {
   const scoped = /^(?:https?:\/\/([^/]+)\/)?([\w.-]+)\/([\w.-]+)\/?$/.exec(value)
   if (scoped) return { host: scoped[1] ?? host, owner: scoped[2]!, repo: scoped[3]! }
   const bareHost = /^([\w.-]*\.[\w.-]+)\/([\w.-]+)\/([\w.-]+)\/?$/.exec(value)
@@ -243,8 +243,34 @@ const kindWordMap = {
  * human reconstructing provenance) can cite. `kindword` outranks the explicit
  * syntaxes: a kind word singles a number out of its surroundings, even when a
  * URL or shorthand also carries it, and that is the deliberateness signal. */
-export type Origin = "kindword" | "url" | "shorthand" | "bare"
+type Origin = "kindword" | "url" | "shorthand" | "bare"
 const originRank: Record<Origin, number> = { kindword: 0, url: 1, shorthand: 2, bare: 3 }
+
+/** A syntax-recognized reference with its origin — the evidence a judge cites. */
+type DetailedRef = Ref & { origin: Origin }
+
+/**
+ * One home for the syntax-recognition merge: dedupe by repo+number, keep the
+ * learned kind and the strongest origin. scanDetailed, scanCommandRefs and
+ * scanCommandDetailed all collect through this so the three can never diverge.
+ */
+const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void => {
+  const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
+  const existing = found.get(key)
+  // A kind learned from a URL or a kind word replaces an unknown kind; an
+  // explicit repository wins over a session-repository reference only when it
+  // differs; the strongest origin sticks.
+  if (!existing) {
+    found.set(key, ref)
+    return
+  }
+  found.set(key, {
+    number: ref.number,
+    kind: existing.kind ?? ref.kind,
+    repo: existing.repo ?? ref.repo,
+    origin: originRank[ref.origin] < originRank[existing.origin] ? ref.origin : existing.origin,
+  })
+}
 
 /**
  * Pure syntax recognition: collects every reference from one block of session
@@ -259,23 +285,7 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
   /** Numbers seen in explicit references (URLs, shorthand) — they win over bare mentions. */
   const explicitNumbers = new Set<number>()
 
-  const add = (ref: Ref & { origin: Origin }) => {
-    const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
-    const existing = found.get(key)
-    // A kind learned from a URL or a kind word replaces an unknown kind; an
-    // explicit repository wins over a session-repository reference only when it
-    // differs; the strongest origin sticks.
-    if (!existing) {
-      found.set(key, ref)
-      return
-    }
-    found.set(key, {
-      number: ref.number,
-      kind: existing.kind ?? ref.kind,
-      repo: existing.repo ?? ref.repo,
-      origin: originRank[ref.origin] < originRank[existing.origin] ? ref.origin : existing.origin,
-    })
-  }
+  const add = (ref: DetailedRef): void => mergeDetailed(found, ref)
 
   for (const lexicon of lexicons) {
     for (const pattern of lexicon.urls)
@@ -347,26 +357,13 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
  * ambiguous. Quoted numbers (`"$p"`, `"5"`) never count; zero or several
  * remaining numbers reject the clause.
  */
-export const scanCommandRefs = (
+const scanCommandRefs = (
   text: string,
   repo?: RepoRef,
   lexicons: readonly Lexicon[] = [],
 ): (Ref & { origin: Origin })[] => {
-  const found = new Map<string, Ref & { origin: Origin }>()
-  const add = (ref: Ref & { origin: Origin }) => {
-    const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
-    const existing = found.get(key)
-    if (!existing) {
-      found.set(key, ref)
-      return
-    }
-    found.set(key, {
-      number: ref.number,
-      kind: existing.kind ?? ref.kind,
-      repo: existing.repo ?? ref.repo,
-      origin: originRank[ref.origin] < originRank[existing.origin] ? ref.origin : existing.origin,
-    })
-  }
+  const found = new Map<string, DetailedRef>()
+  const add = (ref: DetailedRef): void => mergeDetailed(found, ref)
   for (const lexicon of lexicons) {
     const patterns = lexicon.commands ?? []
     if (patterns.length === 0) continue
@@ -474,21 +471,8 @@ export const scanCommandDetailed = (
   repo?: RepoRef,
   lexicons: readonly Lexicon[] = [],
 ): (Ref & { origin: Origin })[] => {
-  const merged = new Map<string, Ref & { origin: Origin }>()
-  const put = (ref: Ref & { origin: Origin }) => {
-    const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
-    const existing = merged.get(key)
-    if (!existing) {
-      merged.set(key, ref)
-      return
-    }
-    merged.set(key, {
-      number: ref.number,
-      kind: existing.kind ?? ref.kind,
-      repo: existing.repo ?? ref.repo,
-      origin: originRank[ref.origin] < originRank[existing.origin] ? ref.origin : existing.origin,
-    })
-  }
+  const merged = new Map<string, DetailedRef>()
+  const put = (ref: DetailedRef): void => mergeDetailed(merged, ref)
   for (const ref of scanDetailed(text, repo, lexicons)) put(ref)
   for (const ref of scanCommandRefs(text, repo, lexicons)) put(ref)
   return [...merged.values()]
@@ -566,7 +550,7 @@ export const messagesText = (messages: readonly unknown[]): string => {
  * outputs stay grouped per tool call so the listing rule can judge each
  * output on its own — and each output carries its own invoking command, so
  * provenance never depends on parallel-array position. */
-export interface ToolOutput {
+interface ToolOutput {
   /** The invoked command of this tool call, when it had one. */
   command?: string
   texts: string[]
@@ -624,7 +608,7 @@ export const messageBuckets = (messages: readonly unknown[]): Buckets => {
  * an enumeration (`gh pr list`, a search): enumerations are not candidates. */
 export const LISTING_THRESHOLD = 3
 
-export type Tier = "user" | "command" | "prose" | "output"
+type Tier = "user" | "command" | "prose" | "output"
 export type TieredRef = Ref & { tier: Tier }
 
 /**
@@ -641,7 +625,12 @@ export const deliberateRefs = (
   buckets: Buckets,
   repo: RepoRef | undefined,
   lexicons: readonly Lexicon[] = [],
+  options: { listingThreshold?: number } = {},
 ): TieredRef[] => {
+  // Per-kind enumeration guard for tool outputs: one or two refs is a focused
+  // look (kept); a dump is an enumeration (dropped). The DecisionModel path
+  // relaxes this so the judge sees borderline enumerations semantically.
+  const listingThreshold = options.listingThreshold ?? LISTING_THRESHOLD
   const tierRank: Record<Tier, number> = { user: 0, command: 1, prose: 2, output: 3 }
   const byKey = new Map<string, TieredRef>()
   const put = (ref: Ref & { origin: Origin }, tier: Tier) => {
@@ -676,7 +665,7 @@ export const deliberateRefs = (
       }
       for (const ref of refs) {
         const group = ref.kind ?? "bare"
-        if ((perKind.get(group) ?? 0) < LISTING_THRESHOLD) put(ref, "output")
+        if ((perKind.get(group) ?? 0) < listingThreshold) put(ref, "output")
       }
     }
   return [...byKey.values()]
@@ -718,7 +707,7 @@ export const textToScan = (parts: readonly unknown[]): string =>
 /** `z.array(Ref).max(64)` — the hydrate RPC's input cap. */
 export const WIRE_REF_CAP = 64
 
-export interface WireRefs {
+interface WireRefs {
   /** Refs that satisfy the wire contract, at most `cap` of them. */
   refs: TieredRef[]
   /** Refs dropped as invalid (non-positive or unsafe numbers). */

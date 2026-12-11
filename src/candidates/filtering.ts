@@ -5,7 +5,7 @@
  * of an already-identified entity.
  */
 
-export type Kinded = "issue" | "pr" | "run"
+type Kinded = "issue" | "pr" | "run"
 
 /**
  * Whether a bare (kind-less) ref survives, determined over its ACTUAL

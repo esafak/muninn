@@ -1,0 +1,13 @@
+[tool_alias]
+dead-code = "aqua:fallow-rs/fallow"
+
+[tools]
+dead-code = "3.56.0"
+
+[tasks."dead-code.fix-dry-run"]
+description = "Preview safe fallow fixes without modifying files"
+run = "fallow fix --dry-run"
+
+[tasks."dead-code.audit"]
+description = "Audit changed files for dead code, complexity, duplication, and styling"
+run = "fallow audit"

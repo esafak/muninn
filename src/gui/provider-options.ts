@@ -7,12 +7,12 @@
 
 export const CUSTOM_PROVIDER = "__custom"
 
-export interface ProviderPickerOption {
+interface ProviderPickerOption {
   readonly value: string
   readonly label: string
 }
 
-export interface ProviderPickerState {
+interface ProviderPickerState {
   readonly options: readonly ProviderPickerOption[]
   /** Value for the Select: a known ID, the fallback, or CUSTOM_PROVIDER. */
   readonly selectValue: string

@@ -1,7 +1,7 @@
 import type { IconName, ComposerPillTone } from "@opencode/plugin/gui"
 import type { MergeDisplayState, MergeState, PullState } from "../model"
 
-export type MergeGlyphDisplay = {
+type MergeGlyphDisplay = {
   state: MergeDisplayState
   /** Render the cross glyph instead of the optimistic merge dot. */
   cross: boolean

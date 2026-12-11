@@ -10,7 +10,7 @@ import type { Entity, PullEntity, Ref, RepoRef, RunEntity } from "../model"
 export type MergeMethod = "merge" | "squash" | "rebase"
 
 /** A reference the provider recognized but could not hydrate (missing, private, or no access). */
-export type Unresolved = Ref & { repo: RepoRef }
+type Unresolved = Ref & { repo: RepoRef }
 
 /** A quota cooldown is a temporary unavailability, not a 404, empty list or
  * normal merge refusal: callers must retain arms and retry after the deadline. */
@@ -22,7 +22,7 @@ export interface UnavailableResult {
 }
 
 /** Fresh, non-cached evidence for one server-side armed merge attempt. */
-export interface MergeEvidence {
+interface MergeEvidence {
   pull?: PullEntity
   runs: RunEntity[]
   /** Required runs the forge did not return: a missing required run must block

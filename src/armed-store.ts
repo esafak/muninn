@@ -17,7 +17,7 @@ export interface ArmRecord {
   requiredRev: number
 }
 
-export interface ArmPolicy {
+interface ArmPolicy {
   waitForAllStatusChecks: boolean
   requireApproval: boolean
   requireResolvedThreads: boolean
@@ -25,13 +25,13 @@ export interface ArmPolicy {
   rev: number
 }
 
-export interface RequiredRuns {
+interface RequiredRuns {
   headSha: string
   runIds: number[]
   rev: number
 }
 
-export const DEFAULT_ARM_POLICY: ArmPolicy = {
+const DEFAULT_ARM_POLICY: ArmPolicy = {
   waitForAllStatusChecks: true,
   requireApproval: false,
   requireResolvedThreads: false,
@@ -231,7 +231,7 @@ export const mergeRunSet = (
   }
 }
 
-export type RequiredWriteMode = "grow-idempotent" | "authoritative"
+type RequiredWriteMode = "grow-idempotent" | "authoritative"
 
 /** Pure revision transition. The grow path skips an unchanged write; the
  * authoritative dispatch path always advances the revision and both records. */

@@ -3,12 +3,12 @@ import { chainTone, latestRun, pillLeadOf, type Chain, type PillReason } from ".
 import { pillStatusIcon, pillStatusTone } from "./pill-status"
 
 /** One displayed pick: a chain plus the reason it earned its slot. */
-export interface PillViewEntry {
+interface PillViewEntry {
   chain: Chain
   reason: PillReason
 }
 
-export interface PillViewOptions {
+interface PillViewOptions {
   waitForAllStatusChecks: boolean
   /** Require an explicit approval review before the chain reads green. */
   requireApproval?: boolean

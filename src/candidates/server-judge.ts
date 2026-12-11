@@ -17,14 +17,14 @@ import { refKey } from "../model"
 import { trackInstruction } from "./constants"
 import type { JudgeInput } from "./types"
 
-export interface ServerJudgeQuestion {
+interface ServerJudgeQuestion {
   readonly type: "predicate"
   readonly name: string
   readonly instructions: string
 }
 
 /** JSON-safe state block (a `type` alias, so it stays assignable to JsonValue). */
-export type ServerJudgeCandidate = {
+type ServerJudgeCandidate = {
   key: string
   kind: string
   number: number
@@ -35,12 +35,12 @@ export type ServerJudgeCandidate = {
   state: string | null
 }
 
-export type ServerJudgeState = {
+type ServerJudgeState = {
   task: string
   candidates: ServerJudgeCandidate[]
 }
 
-export interface ServerJudgeRequest {
+interface ServerJudgeRequest {
   readonly input: readonly [{ readonly type: "json"; readonly value: ServerJudgeState }]
   readonly questions: readonly ServerJudgeQuestion[]
   /** `names[i]` is the refKey for `questions[i]` (`q{i}`). */
@@ -85,12 +85,12 @@ export const buildServerJudgeRequest = (inputs: readonly JudgeInput[]): ServerJu
 }
 
 /** Raw shape accepted from the server boundary (structural, SDK-free). */
-export type RawDecisionAnswer =
+type RawDecisionAnswer =
   | { readonly type: "predicate"; readonly name: string; readonly probability: number }
   | { readonly type: "error"; readonly name: string; readonly reason?: string; readonly message?: string }
   | { readonly type: string; readonly name?: unknown; readonly probability?: unknown }
 
-export interface ServerJudgeAnswer {
+interface ServerJudgeAnswer {
   readonly key: string
   readonly probability: number
 }
@@ -118,9 +118,9 @@ export const mapServerJudgeAnswers = (
   return out
 }
 
-export type ResolveStatus = "default" | "live" | "known" | "unverified" | "invalid"
+type ResolveStatus = "default" | "live" | "known" | "unverified" | "invalid"
 
-export interface ResolveModelEvidence {
+interface ResolveModelEvidence {
   /** Trimmed model input ("" when blank). */
   readonly requested: string
   /** Blank-field default, when the provider has a verified one. */
@@ -166,7 +166,7 @@ export const resolveModelStatus = (
 /** Minimal registry shape for canonical identity. `id` is the selectable
  * catalog ID; `modelID` is the ID sent to the provider. They differ for
  * aliases and deployments. */
-export interface RegistryModel {
+interface RegistryModel {
   readonly id: string
   readonly modelID: string
   readonly providerID: string
@@ -202,7 +202,7 @@ export const toRegistryModels = (
     ...(m.limit.context > 0 ? { contextLength: m.limit.context } : {}),
   }))
 
-export interface ServerJudgeVerdict {
+interface ServerJudgeVerdict {
   readonly key: string
   readonly keep: boolean
   readonly reason: string

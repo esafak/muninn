@@ -11,7 +11,7 @@ import { auditTitle, time } from "./audit-title"
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
-export interface HistoryProps {
+interface HistoryProps {
   chains: Accessor<readonly Chain[]>
   repo: Accessor<RepoRef | null>
   branch: Accessor<string>

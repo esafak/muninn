@@ -11,6 +11,10 @@ import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { activeTelemetry, collectedQuota, credentialAlias, normalizeRoute, record, signalQuota, withQuotaCollector, type QuotaSignal, type TelemetryEvent, type TelemetryKind, type TelemetryOutcome } from "../telemetry"
+import { asyncMergeResponse, ASYNC_MERGE_MAX_POLLS, asyncMergePollDelayMs, downstackFromStacks } from "./github-merge-response"
+import type { AsyncMergeStatus } from "./github-merge-response"
+import { branchPullSnapshot, checkStatus, closingIssues, collectStatusPages, combineStatusCheckResults, decodeStatusPage, epoch, runStatus, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, statusSnapshotCacheKey, unavailableStatusChecks } from "./github-status"
+import type { CheckRunJson, CommitStatusJson, RunJson } from "./github-status"
 
 const exec = promisify(execFile)
 
@@ -230,48 +234,8 @@ interface ReviewThreadsJson {
 export const unresolvedThreadCount = (threads: readonly ReviewThreadJson[]): number =>
   threads.filter((thread) => !thread.isResolved && !thread.isOutdated).length
 
-interface RunJson {
-  id: number
-  workflow_id?: number | null
-  name: string
-  display_title: string
-  // GitHub also returns "pending" (and "waiting") for runs that have not
-  // started yet — keep this open so unknown non-completed states warn.
-  status: string
-  conclusion:
-    | "success"
-    | "failure"
-    | "cancelled"
-    | "skipped"
-    | "timed_out"
-    | "action_required"
-    | "startup_failure"
-    | null
-  head_branch: string
-  head_sha: string
-  html_url: string
-  updated_at: string
-  pull_requests?: readonly { number: number }[]
-}
-
 interface JobsJson {
   jobs: readonly { name: string; status: string; conclusion: string | null }[]
-}
-
-interface CommitStatusJson {
-  id: number
-  context: string
-  state: string
-  updated_at: string
-}
-
-interface CheckRunJson {
-  id: number
-  name: string
-  // Same forward-compat as runs: only "completed" is terminal for tone.
-  status: string
-  conclusion: string | null
-  app?: { id: number } | null
 }
 
 interface RepoJson {
@@ -281,61 +245,6 @@ interface RepoJson {
   allow_rebase_merge: boolean
   delete_branch_on_merge: boolean
 }
-
-/** Normalized async-merge result shared by the submit (`PUT .../merge-async`)
- * and poll (`GET .../merge-async/{uuid}`) endpoints. `pending` carries the
- * request UUID to poll, plus the head SHA the request was submitted for when
- * GitHub reports it. `enqueued` is terminal for the request but NOT a merge:
- * the merge queue owns the outcome from there. */
-export type AsyncMergeStatus =
-  | { status: "pending"; uuid: string; message?: string; expectedHeadSha?: string }
-  | { status: "merged"; message?: string }
-  | { status: "enqueued"; message: string }
-  | { status: "failed"; message: string }
-  | { status: "invalid"; message: string }
-
-const ASYNC_MERGE_INVALID = "GitHub returned an invalid async merge response"
-
-export const asyncMergeResponse = (body: unknown): AsyncMergeStatus => {
-  if (!body || typeof body !== "object") return { status: "invalid", message: ASYNC_MERGE_INVALID }
-  const result = body as { status?: unknown; details?: unknown }
-  const raw = result.details && typeof result.details === "object"
-    ? result.details as { message?: unknown; uuid?: unknown; expected_head_sha?: unknown }
-    : {}
-  const message = typeof raw.message === "string" && raw.message ? raw.message : undefined
-  switch (result.status) {
-    case "pending": {
-      const uuid = typeof raw.uuid === "string" && raw.uuid ? raw.uuid : undefined
-      if (!uuid) return { status: "invalid", message: ASYNC_MERGE_INVALID }
-      const expectedHeadSha = typeof raw.expected_head_sha === "string" && raw.expected_head_sha ? raw.expected_head_sha : undefined
-      return {
-        status: "pending",
-        uuid,
-        ...(message ? { message } : {}),
-        ...(expectedHeadSha ? { expectedHeadSha } : {}),
-      }
-    }
-    case "merged":
-      return { status: "merged", ...(message ? { message } : {}) }
-    case "enqueued":
-      return { status: "enqueued", message: message ?? "GitHub added the pull request to the merge queue" }
-    case "failed":
-      return { status: "failed", message: message ?? "GitHub async merge failed" }
-    default:
-      return { status: "invalid", message: ASYNC_MERGE_INVALID }
-  }
-}
-
-/** Bounded polling for an async merge: exponential backoff 1s→8s across
- * `ASYNC_MERGE_MAX_POLLS` waits (~110s total, at most 16 result reads). A
- * stack merge can take minutes; a still-pending request is then reported
- * in-flight instead of blocking forever, and the caller's next attempt
- * resumes the same request through the submit endpoint's 409. */
-export const ASYNC_MERGE_MAX_POLLS = 16
-const ASYNC_MERGE_POLL_BASE_MS = 1_000
-const ASYNC_MERGE_POLL_MAX_MS = 8_000
-export const asyncMergePollDelayMs = (attempt: number): number =>
-  Math.min(ASYNC_MERGE_POLL_MAX_MS, ASYNC_MERGE_POLL_BASE_MS * 2 ** attempt)
 
 const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -476,169 +385,6 @@ const loadUnresolvedThreads = async (nodeId: string, auth: Auth): Promise<number
   }
 }
 
-const epoch = (iso: string): number => Date.parse(iso)
-
-/** `Fixes #1, closes #2 and resolves #3` — the closing-keywords GitHub itself honors. */
-const CLOSING = /\b(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving)\s*:?\s+#(\d+)/gi
-
-const closingIssues = (body: string | null): number[] => {
-  if (!body) return []
-  return [...body.matchAll(CLOSING)].map((match) => Number(match[1]))
-}
-
-const runStatus = (run: RunJson): RunEntity["status"] => {
-  // Only "completed" is terminal: pending/waiting/queued/in_progress and any
-  // future non-completed state mean still in flight (warning, never danger).
-  if (run.status !== "completed") return run.status === "in_progress" ? "running" : "queued"
-  if (run.conclusion === "success") return "succeeded"
-  if (run.conclusion === "skipped") return "succeeded"
-  if (run.conclusion === "cancelled") return "cancelled"
-  return "failed"
-}
-
-export const checkStatus = (job: { status: string; conclusion: string | null }): RunEntity["status"] => {
-  if (job.status !== "completed") return job.status === "in_progress" ? "running" : "queued"
-  if (job.conclusion === "success") return "succeeded"
-  if (job.conclusion === "skipped") return "succeeded"
-  if (job.conclusion === "cancelled") return "cancelled"
-  return "failed"
-}
-
-const statusContextStatus = (state: string): RunEntity["status"] => {
-  if (state === "success") return "succeeded"
-  if (state === "pending") return "running"
-  return "failed"
-}
-
-const checkRunStatus = (check: CheckRunJson): RunEntity["status"] => {
-  if (check.status !== "completed") return check.status === "in_progress" ? "running" : "queued"
-  return ["success", "neutral", "skipped"].includes(check.conclusion ?? "") ? "succeeded" : "failed"
-}
-
-const statusPageHasMore = (count: number): boolean => count === 100
-
-export const decodeStatusPage = <T>(response: unknown, field?: string): readonly T[] | undefined => {
-  if (Array.isArray(response)) return response as T[]
-  if (!field || !response || typeof response !== "object") return undefined
-  const rows = (response as Record<string, unknown>)[field]
-  return Array.isArray(rows) ? rows as T[] : undefined
-}
-
-export const collectStatusPages = async <T>(fetchPage: (page: number) => Promise<readonly T[] | undefined>): Promise<T[] | undefined> => {
-  const all: T[] = []
-  for (let page = 1; ; page++) {
-    const rows = await fetchPage(page)
-    if (!rows) return undefined
-    all.push(...rows)
-    if (!statusPageHasMore(rows.length)) return all
-  }
-}
-
-/** Only a forge that reports the PR clean may supersede a queued duplicate.
- * `clean`/`has_hooks` means every required check passed, so a still-queued
- * duplicate cannot be a required check GitHub is waiting on. */
-export const shouldPreferCompletedOverQueued = (mergeState: MergeState | null): boolean => mergeState === "ready"
-
-/** Exported for tests: latest status per context/attempt, already scoped to one head SHA.
- * With `preferCompletedOverQueued` (only for a clean forge verdict), trailing
- * queued/pending attempts no longer erase the newest real verdict for the same
- * check on this exact commit. `in_progress` and failing results still win;
- * a bypassed success is named in `resolvedQueued`. Selection uses the full
- * per-key chronology so API response order cannot change the outcome. */
-export const statusCheckSnapshot = (
-  headSha: string,
-  statuses: readonly CommitStatusJson[],
-  checkRuns: readonly CheckRunJson[] = [],
-  preferCompletedOverQueued = false,
-): NonNullable<PullEntity["statusChecks"]> => {
-  const resolvedQueued: string[] = []
-  const latest = new Map<string, CommitStatusJson>()
-  const byContext = new Map<string, CommitStatusJson[]>()
-  for (const status of statuses) {
-    const group = byContext.get(status.context) ?? []
-    group.push(status)
-    byContext.set(status.context, group)
-  }
-  for (const [context, group] of byContext) {
-    const ordered = group.toSorted((a, b) =>
-      Date.parse(a.updated_at) - Date.parse(b.updated_at) || a.id - b.id)
-    const newest = ordered[ordered.length - 1]
-    if (!newest) continue
-    let selected = newest
-    let skippedQueued = false
-    if (preferCompletedOverQueued && selected.state === "pending") {
-      let i = ordered.length - 1
-      while (i >= 0) {
-        const candidate = ordered[i]
-        if (!candidate || candidate.state !== "pending") break
-        skippedQueued = true
-        i--
-      }
-      const predecessor = ordered[i]
-      if (predecessor) selected = predecessor
-    }
-    latest.set(context, selected)
-    if (skippedQueued && selected.state === "success") resolvedQueued.push(`status-context:${context}`)
-  }
-  const latestChecks = new Map<string, CheckRunJson>()
-  const byKey = new Map<string, CheckRunJson[]>()
-  for (const check of checkRuns) {
-    const key = `${check.app?.id ?? "unknown"}:${check.name}`
-    const group = byKey.get(key) ?? []
-    group.push(check)
-    byKey.set(key, group)
-  }
-  for (const [key, group] of byKey) {
-    const ordered = group.toSorted((a, b) => a.id - b.id)
-    const newest = ordered[ordered.length - 1]
-    if (!newest) continue
-    let selected = newest
-    let skippedQueued = false
-    if (preferCompletedOverQueued && selected.status === "queued") {
-      let i = ordered.length - 1
-      while (i >= 0) {
-        const candidate = ordered[i]
-        if (!candidate || candidate.status !== "queued") break
-        skippedQueued = true
-        i--
-      }
-      const predecessor = ordered[i]
-      if (predecessor) selected = predecessor
-    }
-    latestChecks.set(key, selected)
-    if (skippedQueued && selected.status === "completed" &&
-      ["success", "neutral", "skipped"].includes(selected.conclusion ?? ""))
-      resolvedQueued.push(`check-run:${key}`)
-  }
-  const snapshot: NonNullable<PullEntity["statusChecks"]> = {
-    headSha,
-    state: "available",
-    contexts: [
-      ...[...latest.values()].map((status) => ({ name: `status-context:${status.context}`, status: statusContextStatus(status.state) })),
-      ...[...latestChecks.entries()].map(([key, check]) => ({ name: `check-run:${key}`, status: checkRunStatus(check) })),
-    ],
-  }
-  if (resolvedQueued.length === 0) return snapshot
-  console.warn("[muninn] superseded queued checks with completed results", { headSha, contexts: resolvedQueued })
-  return { ...snapshot, resolvedQueued }
-}
-
-const unavailableStatusChecks = (headSha: string): NonNullable<PullEntity["statusChecks"]> => ({
-  headSha,
-  state: "unavailable",
-  contexts: [],
-})
-
-export const combineStatusCheckResults = (
-  headSha: string,
-  statuses: readonly CommitStatusJson[] | undefined,
-  checkRuns: readonly CheckRunJson[] | undefined,
-  preferCompletedOverQueued = false,
-): NonNullable<PullEntity["statusChecks"]> =>
-  statuses && checkRuns
-    ? statusCheckSnapshot(headSha, statuses, checkRuns, preferCompletedOverQueued)
-    : unavailableStatusChecks(headSha)
-
 const loadPages = async <T>(path: string, field: "statuses" | "check_runs", auth: Auth): Promise<T[] | undefined> => {
   try {
     return await collectStatusPages(async (page) => {
@@ -651,34 +397,6 @@ const loadPages = async <T>(path: string, field: "statuses" | "check_runs", auth
     return undefined
   }
 }
-
-/** Whether this PR state can be merged and therefore needs current checks. */
-export const shouldLoadStatusChecks = (pull: Pick<PullEntity, "state">): boolean => pull.state === "open"
-
-/** Keep detail-endpoint evidence when branch discovery also found this PR. */
-export const branchPullSnapshot = (
-  listed: PullEntity,
-  detailed: PullEntity | undefined,
-  fallbackChecks: PullEntity["statusChecks"],
-): PullEntity => detailed ?? (!fallbackChecks ? listed : {
-  ...listed,
-  // A branch-list row carries no review history. Without this marker a green
-  // checks snapshot alone could authorize an armed merge with changes
-  // requested by a reviewer we never loaded.
-  reviewsIncomplete: true,
-  statusChecks: fallbackChecks,
-})
-
-/** Opaque, auth-scoped status cache identity. Never stores or logs the raw token. */
-export const statusCheckCacheKey = (repo: RepoRef, headSha: string, token: string | undefined): string => {
-  const credential = token ? createHash("sha256").update(token).digest("hex") : "anonymous"
-  return JSON.stringify([repo.host, repo.owner, repo.repo, headSha, credential])
-}
-
-/** Status identity for one immutable head. The queued-supersession preference
- * changes only how the raw results are combined, never which results are
- * fetched, so it is deliberately absent from the key. */
-export const statusSnapshotCacheKey = statusCheckCacheKey
 
 /** The two status endpoints, cached before client-side combination. */
 interface StatusCheckRaw {
@@ -694,7 +412,7 @@ interface StatusCheckResult extends StatusCheckRaw {
 
 /** Auth-scoped identity for the branch-runs fan-out, so one window's poll
  * collapses into the shared in-flight result for every other window. */
-export const branchRunsCacheKey = (repo: RepoRef, branch: string, token: string | undefined): string => {
+const branchRunsCacheKey = (repo: RepoRef, branch: string, token: string | undefined): string => {
   const credential = token ? createHash("sha256").update(token).digest("hex") : "anonymous"
   return JSON.stringify([repo.host, repositoryCacheKey(repo), branch, credential])
 }
@@ -1326,33 +1044,6 @@ interface RetainedAsyncMerge {
 const retainedAsyncMerges = new Map<string, RetainedAsyncMerge>()
 const retainedMergeKey = (repo: RepoRef, number: number): string =>
   `${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}#${number}`
-
-/** Open PRs below `number` in its stack, bottom first, from a stacks-list
- * response. Entries are ordered bottom→top; anything at or above `number`,
- * closed, or merged is not included in an async merge of `number`.
- * `undefined` means the scope is unknown (undecodable or malformed
- * response) — callers must fail closed rather than treat it as empty. */
-export const downstackFromStacks = (body: unknown, number: number): number[] | undefined => {
-  if (!Array.isArray(body)) return undefined
-  let found: number[] | undefined
-  for (const stack of body) {
-    if (!stack || typeof stack !== "object") return undefined
-    const entries = (stack as { pull_requests?: unknown }).pull_requests
-    if (!Array.isArray(entries)) return undefined
-    const rows: { number: number; state: string; merged_at: string | null }[] = []
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object") return undefined
-      const row = entry as { number?: unknown; state?: unknown; merged_at?: unknown }
-      if (typeof row.number !== "number" || typeof row.state !== "string") return undefined
-      if (row.merged_at !== null && row.merged_at !== undefined && typeof row.merged_at !== "string") return undefined
-      rows.push({ number: row.number, state: row.state, merged_at: typeof row.merged_at === "string" ? row.merged_at : null })
-    }
-    const index = rows.findIndex((row) => row.number === number)
-    if (index >= 0 && !found)
-      found = rows.slice(0, index).filter((row) => row.state === "open" && !row.merged_at).map((row) => row.number)
-  }
-  return found ?? []
-}
 
 /** The authoritative stack scope for one PR, from the stacks API (which
  * needs the 2026 API version). A 404 means stacks are unavailable for this

@@ -22,7 +22,8 @@
   branch runs) and its lexicon (pure, bundled into windows).
 - The RPC contract (`src/rpc.ts`) is the only shared runtime token between the two runtimes. Zod schemas
   there define the shapes; keep `src/model.ts` types aligned with them (zod infers mutable arrays).
-- Effect `Schema` is not a dependency here; validation is zod via Standard Schema.
+- Validation is split by runtime: Effect `Schema` decodes GUI stores, zod validates the RPC contract
+  (Standard Schema). Keep store shapes in `src/gui/definition.ts` aligned with `src/rpc.ts`.
 
 ## Style
 

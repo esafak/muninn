@@ -29,8 +29,8 @@ export const signalQuota = (signal: QuotaSignal): void => {
 }
 export const collectedQuota = (): QuotaSignal[] => quotaStorage.getStore() ?? []
 
-export type TelemetryTrigger = "poll" | "message" | "visibility" | "explicit" | "recovery"
-export type TelemetryCadence = "normal" | "fast" | "single"
+type TelemetryTrigger = "poll" | "message" | "visibility" | "explicit" | "recovery"
+type TelemetryCadence = "normal" | "fast" | "single"
 export type TelemetryKind = "fetch" | "cache-hit" | "shared" | "cooldown-skip" | "quota"
 export type TelemetryOutcome = "ok" | "not-found" | "rate-limited" | "error" | "skipped"
 
@@ -63,7 +63,7 @@ export interface TelemetryEvent {
   sessionId?: string
 }
 
-export interface TelemetryCounter {
+interface TelemetryCounter {
   provider: string
   resource: string
   method: string
@@ -75,13 +75,13 @@ export interface TelemetryCounter {
   count: number
 }
 
-export interface TelemetryAttribution {
+interface TelemetryAttribution {
   windowId: string
   sessionId: string
   count: number
 }
 
-export interface TelemetryQuota {
+interface TelemetryQuota {
   provider: string
   resource: string
   credential?: string
@@ -92,7 +92,7 @@ export interface TelemetryQuota {
   at: number
 }
 
-export interface TelemetrySnapshot {
+interface TelemetrySnapshot {
   processId: number
   providerInstanceId: string
   startedAt: number
@@ -108,7 +108,7 @@ export interface TelemetrySnapshot {
   partial: boolean
 }
 
-export interface TelemetryState {
+interface TelemetryState {
   readonly processId: number
   readonly providerInstanceId: string
   readonly startedAt: number
@@ -178,7 +178,7 @@ const compact = <T extends object>(value: T): T =>
 
 export const withTelemetry = <T>(trace: OperationTrace, fn: () => T): T => storage.run(trace, fn)
 
-export const currentTrace = (): OperationTrace | undefined => storage.getStore()
+const currentTrace = (): OperationTrace | undefined => storage.getStore()
 
 /** The server installs one state at setup; providers read it through this seam.
  * Tests and standalone scripts leave it unset and record nothing. */

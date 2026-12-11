@@ -147,7 +147,7 @@ export const prCreateRefs = (
  *   texts is tolerated; noise in the *same* text as the URL rejects).
  */
 
-export interface CreateBranchLink {
+interface CreateBranchLink {
   repo: RepoRef
   number: number
   headBranch: string

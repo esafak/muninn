@@ -1,7 +1,7 @@
 import { repoKey } from "../model"
 import type { PullEntity, RepoRef } from "../model"
 
-export interface AuditEntry {
+interface AuditEntry {
   at: number
   repo: RepoRef
   number: number

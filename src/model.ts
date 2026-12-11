@@ -15,7 +15,7 @@ export type ProviderID = string
 
 export type Kind = "issue" | "pr" | "run"
 
-export type IssueState = "open" | "closed"
+type IssueState = "open" | "closed"
 
 export type PullState = "open" | "draft" | "merged" | "closed"
 
@@ -67,7 +67,7 @@ export interface IssueEntity extends Base {
   state: IssueState
 }
 
-export interface Check {
+interface Check {
   name: string
   status: RunStatus
 }
@@ -388,12 +388,12 @@ export const pendingReviewNotice = (pull: PullEntity, requireApproval = false): 
  * session-created memory, or a deliberate same-repo mention. `"none"` means
  * sidebar-only. Kept separate from `PillReason` (which ranks picks) so the
  * footer can explain every dot without recomputing eligibility per consumer. */
-export type EligibilityProvenance = "branch" | "sha" | "created" | "mention" | "none"
+type EligibilityProvenance = "branch" | "sha" | "created" | "mention" | "none"
 
 /** Context for `pillEligible` / `eligibilityProvenance`. `mentioned` carries
  * repo-scoped PR entity keys derived from deliberate `user`/`command`/`prose`
  * refs (see `mentionEvidence`); `output`-tier refs never enter it. */
-export interface EligibilityContext {
+interface EligibilityContext {
   sessionBranch?: string
   sessionRepo?: RepoRef
   sessionHeadSha?: string
@@ -403,7 +403,7 @@ export interface EligibilityContext {
 /** All eligibility rules a chain passes, in priority order. Diagnostics read
  * every applicable rule (`branch+mention`, `pinned+created`); the pill filter
  * stays boolean via `pillEligible`. */
-export type EligibilityProvenances = Exclude<EligibilityProvenance, "none">[]
+type EligibilityProvenances = Exclude<EligibilityProvenance, "none">[]
 
 export const pillEligible = (chain: Chain, ctx: EligibilityContext = {}): boolean =>
   eligibilityProvenances(chain, ctx).length > 0

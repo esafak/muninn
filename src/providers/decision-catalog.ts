@@ -22,7 +22,7 @@
  * still need runtime verification (plan Phase 0); unobserved rows stay out.
  */
 
-export interface DecisionProviderEntry {
+interface DecisionProviderEntry {
   /** Model used when the field is blank. Absent = no default: callers must
    * ask for an explicit model instead of inventing one. */
   readonly defaultModel?: string
