@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
 import type { CheckoutKind } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -2493,12 +2493,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!baseDecision.move) return { deleted: false, attempted: branchDeleteAttempted, message: baseDecision.message }
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
         return { deleted: false, attempted: branchDeleteAttempted, message: "active session changed during cleanup; worktree left intact" }
-      // The host trims its move target before resolving it, so the spelling
-      // it acts on may differ from canonicalHost (a trailing-space alias
-      // would land in a sibling clone). Verify the trimmed destination
-      // resolves to the approved physical checkout before moving, and
-      // confirm the move against that verified destination.
-      const destination = canonicalHost.trim()
+      // Move to the verified physical checkout, trim-checked first (the host
+      // trims its move target, so a trailing-space spelling in the physical
+      // path itself would land in a sibling clone). Confirmation resolves
+      // the authoritative session location back to a physical path and
+      // requires the approved base — a spelling comparison would pass even
+      // if an alias spelling was retargeted at the old tree after validation.
+      const destination = canonical.trim()
       const destinationPhysical = (await resolvePhysical([destination])).get(destination) ?? null
       if (destinationPhysical !== canonical)
         return { deleted: false, attempted: branchDeleteAttempted, message: "base checkout spelling does not resolve to the approved checkout; left it intact" }
@@ -2506,7 +2507,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const moved = await (async () => {
         for (const attempt of Array.from({ length: 20 }, (_, index) => index)) {
           const updated = await client.session.get({ sessionID: origin.sessionID }).catch(() => undefined)
-          if (sessionMoveConfirmed(updated?.location.directory, destination)) return true
+          const landed = updated?.location.directory
+          if (landed && ((await resolvePhysical([landed])).get(landed) ?? null) === canonical) return true
           if (attempt < 19) await new Promise((resolve) => setTimeout(resolve, 100))
         }
         return false
