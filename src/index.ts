@@ -95,7 +95,11 @@ const listedWorktrees = async (commonDir: string): Promise<string[]> =>
  * alias spelling; null only for symlink loops or when no ancestor resolves,
  * and callers fail closed on null. */
 const resolveOnePath = (directory: string): string | null => {
-  if (!directory) return null
+  // A `..` component is never collapsed lexically here: path resolution must
+  // follow the filesystem in order (an intermediate symlink changes what
+  // `..` points at), so any path that would require guessing across `..`
+  // is unclassifiable — null, which callers treat as a veto.
+  if (!directory || directory.split("/").includes("..")) return null
   const suffix: string[] = []
   let current = directory
   let follows = 0
@@ -113,6 +117,7 @@ const resolveOnePath = (directory: string): string | null => {
         target = undefined
       }
       if (target !== undefined) {
+        if (target.split("/").includes("..")) return null
         if (++follows > 40) return null
         current = resolveJoin(dirname(current), target)
         continue

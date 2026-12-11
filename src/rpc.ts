@@ -263,7 +263,7 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
-    /** Resolve directories to their physical paths (symlinks resolved server-side, dangling-symlink targets followed with a bounded hop count). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null only for symlink loops or where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
+    /** Resolve directories to their physical paths (symlinks resolved server-side, dangling-symlink targets followed with a bounded hop count). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null for symlink loops, paths requiring lexical `..` guessing (filesystem order matters), or where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
     resolvePaths: {
       input: z.object({ directories: z.array(z.string()).max(8192) }),
       output: z.object({ paths: z.array(z.string().nullable()) }),
