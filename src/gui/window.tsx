@@ -2275,20 +2275,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     return new Map(unique.map((path, index) => [path, resolved.paths[index] ?? null]))
   }
   /** Sessions at physical locations. A session whose location cannot be
-   * classified but whose raw spelling lies inside the gated root (or the
-   * origin directory) counts as an occupant of the root itself: unknown is
-   * never treated as absent. */
+   * classified (null) counts as an occupant of the gated root: an
+   * outside-looking raw spelling never proves an unresolved session is
+   * outside the tree, and unknown vetoes removal (finished-child handling
+   * in the occupancy helper still applies). */
   const physicalSessions = async (
     sessions: Awaited<ReturnType<typeof sessionsAtWorktree>>,
     rootPhysical: string,
-    originDirectory: string,
   ) => {
     const resolved = await resolvePhysical(sessions.map((item) => item.directory))
-    return sessions.map((item) => {
-      const directory = resolved.get(item.directory)
-      if (directory) return { ...item, directory }
-      return { ...item, directory: containsPath(rootPhysical, item.directory) || containsPath(originDirectory, item.directory) ? rootPhysical : item.directory }
-    })
+    return sessions.map((item) => ({ ...item, directory: resolved.get(item.directory) ?? rootPhysical }))
   }
   /** Listed projects with physically resolved canonicals and trees, for
    * locate comparisons against a physical root. A failed tree list — or a
@@ -2308,13 +2304,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     ])
     const physical = (path: string): string => resolved.get(path) ?? path
     // First registration wins per physical tree, matching locateCleanupProject's
-    // first-match owner selection: one project's ID never pairs with another's spelling.
+    // first-match owner selection — built only from owner-eligible projects
+    // (readable, fully classified tree lists), so one project's ID never
+    // pairs with another project's spelling.
     const registeredSpelling = new Map<string, string>()
-    for (const project of listed)
+    for (const project of listed) {
+      if (project.trees === undefined || project.trees.some((tree) => resolved.get(tree) === null)) continue
       for (const tree of project.trees ?? []) {
         const key = physical(tree)
         if (!registeredSpelling.has(key)) registeredSpelling.set(key, tree)
       }
+    }
     return {
       projects: listed.map((project) => ({
         id: project.id,
@@ -2457,7 +2457,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // removing the root would delete a nested base checkout with it.
       if (containsPath(rootPhysical, canonical))
         return { deleted: false, attempted: branchDeleteAttempted, message: "base checkout is inside the local tree; left it intact" }
-      const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical, directory)
+      const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
       if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, message: beforeOccupancy.message }
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha })
@@ -2496,7 +2496,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!moved)
         return { deleted: false, attempted: branchDeleteAttempted, message: "session move is pending or unconfirmed; old worktree left intact" }
       sessionMoved = true
-      const afterSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical, directory)
+      const afterSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
       if (!afterOccupancy.safe)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }

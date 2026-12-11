@@ -20,8 +20,8 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
-import { realpathSync } from "node:fs"
-import { basename, dirname, join } from "node:path"
+import { lstatSync, readlinkSync, realpathSync } from "node:fs"
+import { basename, dirname, join, resolve as resolveJoin } from "node:path"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
@@ -90,17 +90,33 @@ const listedWorktrees = async (commonDir: string): Promise<string[]> =>
 /** Physical paths for occupancy/registration identity: symlinks resolved
  * here so an aliased session location cannot hide inside or outside the
  * gated root. A missing leaf resolves through its nearest existing ancestor
- * (a session in a deleted subdirectory still classifies inside the root);
- * null only when no ancestor resolves, and callers fail closed on null. */
+ * (a session in a deleted subdirectory still classifies inside the root),
+ * following dangling-symlink targets (bounded) instead of reconstructing the
+ * alias spelling; null only for symlink loops or when no ancestor resolves,
+ * and callers fail closed on null. */
 const resolveOnePath = (directory: string): string | null => {
   if (!directory) return null
   const suffix: string[] = []
   let current = directory
+  let follows = 0
   for (;;) {
     try {
       const resolved = realpathSync(current)
       return suffix.length ? join(resolved, ...suffix) : resolved
     } catch {
+      // Dangling symlink: follow its target (bounded) rather than climbing
+      // past it and reconstructing the alias as an unrelated path.
+      let target: string | undefined
+      try {
+        if (lstatSync(current).isSymbolicLink()) target = readlinkSync(current)
+      } catch {
+        target = undefined
+      }
+      if (target !== undefined) {
+        if (++follows > 40) return null
+        current = resolveJoin(dirname(current), target)
+        continue
+      }
       const parent = dirname(current)
       if (parent === current) return null
       suffix.unshift(basename(current))
