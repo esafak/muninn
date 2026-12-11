@@ -287,7 +287,7 @@ interface RepoJson {
  * request UUID to poll, plus the head SHA the request was submitted for when
  * GitHub reports it. `enqueued` is terminal for the request but NOT a merge:
  * the merge queue owns the outcome from there. */
-export type AsyncMergeStatus =
+type AsyncMergeStatus =
   | { status: "pending"; uuid: string; message?: string; expectedHeadSha?: string }
   | { status: "merged"; message?: string }
   | { status: "enqueued"; message: string }
@@ -694,7 +694,7 @@ interface StatusCheckResult extends StatusCheckRaw {
 
 /** Auth-scoped identity for the branch-runs fan-out, so one window's poll
  * collapses into the shared in-flight result for every other window. */
-export const branchRunsCacheKey = (repo: RepoRef, branch: string, token: string | undefined): string => {
+const branchRunsCacheKey = (repo: RepoRef, branch: string, token: string | undefined): string => {
   const credential = token ? createHash("sha256").update(token).digest("hex") : "anonymous"
   return JSON.stringify([repo.host, repositoryCacheKey(repo), branch, credential])
 }

@@ -84,7 +84,7 @@ export const heuristicExtract = (
  * then agent prose, then tool output prose (with its invoking command), and
  * bare command invocations last — so `gh pr view 3670` never shadows the
  * output prose it produced. CLI-only refs still get their command as text. */
-export const snippetMap = (
+const snippetMap = (
   buckets: Buckets,
   refs: readonly TieredRef[],
   repo: RepoRef | undefined,

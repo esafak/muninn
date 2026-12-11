@@ -18,7 +18,7 @@ const pillIcons: Record<KnownProvider, IconName> = { github: "github" }
 
 const lexicons = [githubLexicon]
 
-export const providerByHost = (host: string | undefined | null): KnownProvider | undefined =>
+const providerByHost = (host: string | undefined | null): KnownProvider | undefined =>
   host ? (lexicons.find((lexicon) => lexicon.host === host)?.provider as KnownProvider | undefined) : undefined
 
 /** The product glyph for a provider id, or for a repository host. */

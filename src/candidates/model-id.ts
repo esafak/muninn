@@ -10,7 +10,7 @@
 import { defaultModelForProvider } from "../providers/decision-catalog"
 import type { DecisionBackend } from "./types"
 
-export const MODEL_ID_MAX_LENGTH = 128
+const MODEL_ID_MAX_LENGTH = 128
 
 const BASE_PATTERN = /^(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._/-]*[A-Za-z0-9])$/
 const VARIANT_PATTERN = /^[A-Za-z0-9._-]+$/
@@ -33,10 +33,6 @@ export const validateModelSyntax = (model: string): { ok: true } | { ok: false; 
     return { ok: false, reason: "use letters, numbers, dot, dash, underscore, slash (e.g. jev-1.13, typesafe/jev-1.13)" }
   return { ok: true }
 }
-
-/** Blank-field default for a provider ID. `undefined` = no verified default:
- * callers must require an explicit model instead of inventing one. */
-export { defaultModelForProvider } from "../providers/decision-catalog"
 
 /**
  * @deprecated Use `defaultModelForProvider(providerID)` from the

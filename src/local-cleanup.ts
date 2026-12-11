@@ -1,4 +1,4 @@
-export type CleanupChecks = {
+type CleanupChecks = {
   enabled: boolean
   merged: boolean
   sameRepo: boolean
@@ -140,7 +140,7 @@ export const selectCanonicalRemote = (
   return undefined
 }
 
-export type FastForwardResult = { fastForwarded: boolean; message?: string }
+type FastForwardResult = { fastForwarded: boolean; message?: string }
 export const safeFastForward = (operation: Promise<FastForwardResult>): Promise<FastForwardResult> =>
   operation.catch((error: unknown) => ({
     fastForwarded: false,

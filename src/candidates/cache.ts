@@ -55,4 +55,4 @@ export const createCandidateCache = (maxEntries = CACHE_MAX_ENTRIES) => {
   }
 }
 
-export type CandidateCache = ReturnType<typeof createCandidateCache>
+type CandidateCache = ReturnType<typeof createCandidateCache>

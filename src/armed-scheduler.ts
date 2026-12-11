@@ -33,7 +33,7 @@ const MIN_BACKOFF_MS = 5_000
  * evidence path every tick would just burn quota. */
 const STACK_CONSENT_DEFER_MS = 10 * 60_000
 
-export interface ArmedScheduler {
+interface ArmedScheduler {
   start(): void
   stop(): void
   tick(): Promise<void>

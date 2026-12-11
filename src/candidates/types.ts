@@ -28,12 +28,10 @@
 import type { TieredRef } from "../extract"
 
 /** Decision backends the judge can route to. Pinned model IDs live in settings. */
-export const DECISION_BACKENDS = ["zen", "openrouter", "openai"] as const
+const DECISION_BACKENDS = ["zen", "openrouter", "openai"] as const
 
 export type DecisionBackend = (typeof DECISION_BACKENDS)[number]
 
-export const isDecisionBackend = (value: string): value is DecisionBackend =>
-  (DECISION_BACKENDS as readonly string[]).includes(value)
 
 export interface CandidateSnippet {
   /** The exact bucket string that yielded the ref. */
@@ -51,7 +49,7 @@ export interface JudgeInput {
   state?: string
 }
 
-export interface Verdict {
+interface Verdict {
   /** `refKey(ref)` — stable across sessions and providers. */
   key: string
   keep: boolean
@@ -60,19 +58,19 @@ export interface Verdict {
   confidence?: number
 }
 
-export interface CandidateJudge {
+interface CandidateJudge {
   readonly id: string
   judge(inputs: readonly JudgeInput[]): Promise<readonly Verdict[]> | readonly Verdict[]
 }
 
-export interface SchemaBuild {
+interface SchemaBuild {
   payload: unknown
   /** Question IDs (Jev map keys) or names (OpenAI array) in request order. */
   questionKeys: string[]
 }
 
 /** One validated model answer. Missing questions are omitted, never defaulted. */
-export interface ScoredAnswer {
+interface ScoredAnswer {
   key: string
   /** Calibrated P(yes), always within [0, 1]. */
   probability: number

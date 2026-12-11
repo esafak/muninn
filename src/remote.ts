@@ -8,7 +8,7 @@ import { promisify } from "node:util"
 
 const exec = promisify(execFile)
 
-export interface RemoteUrl {
+interface RemoteUrl {
   host: string
   owner: string
   repo: string

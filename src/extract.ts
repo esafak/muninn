@@ -71,7 +71,7 @@ export const stripQuoted = (text: string): string => {
  * (redirections like `2>&1`, background `&`) never splits. Shared by CLI
  * addressing (extract) and creation attribution (created).
  */
-export interface CommandClause {
+interface CommandClause {
   text: string
   sep: "&&" | "||" | "|" | ";" | "\n" | null
 }
@@ -207,7 +207,7 @@ export const unquoteToken = (value: string): string | undefined => {
  * needs a dot), or a full URL. Anything else is ambiguous — undefined, and
  * the caller must reject without falling back to the session repository.
  */
-export const parseRepoFlag = (value: string, host: string): RepoRef | undefined => {
+const parseRepoFlag = (value: string, host: string): RepoRef | undefined => {
   const scoped = /^(?:https?:\/\/([^/]+)\/)?([\w.-]+)\/([\w.-]+)\/?$/.exec(value)
   if (scoped) return { host: scoped[1] ?? host, owner: scoped[2]!, repo: scoped[3]! }
   const bareHost = /^([\w.-]*\.[\w.-]+)\/([\w.-]+)\/([\w.-]+)\/?$/.exec(value)
@@ -243,7 +243,7 @@ const kindWordMap = {
  * human reconstructing provenance) can cite. `kindword` outranks the explicit
  * syntaxes: a kind word singles a number out of its surroundings, even when a
  * URL or shorthand also carries it, and that is the deliberateness signal. */
-export type Origin = "kindword" | "url" | "shorthand" | "bare"
+type Origin = "kindword" | "url" | "shorthand" | "bare"
 const originRank: Record<Origin, number> = { kindword: 0, url: 1, shorthand: 2, bare: 3 }
 
 /**
@@ -347,7 +347,7 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
  * ambiguous. Quoted numbers (`"$p"`, `"5"`) never count; zero or several
  * remaining numbers reject the clause.
  */
-export const scanCommandRefs = (
+const scanCommandRefs = (
   text: string,
   repo?: RepoRef,
   lexicons: readonly Lexicon[] = [],
@@ -566,7 +566,7 @@ export const messagesText = (messages: readonly unknown[]): string => {
  * outputs stay grouped per tool call so the listing rule can judge each
  * output on its own — and each output carries its own invoking command, so
  * provenance never depends on parallel-array position. */
-export interface ToolOutput {
+interface ToolOutput {
   /** The invoked command of this tool call, when it had one. */
   command?: string
   texts: string[]
@@ -718,7 +718,7 @@ export const textToScan = (parts: readonly unknown[]): string =>
 /** `z.array(Ref).max(64)` — the hydrate RPC's input cap. */
 export const WIRE_REF_CAP = 64
 
-export interface WireRefs {
+interface WireRefs {
   /** Refs that satisfy the wire contract, at most `cap` of them. */
   refs: TieredRef[]
   /** Refs dropped as invalid (non-positive or unsafe numbers). */

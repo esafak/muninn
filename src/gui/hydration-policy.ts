@@ -326,7 +326,7 @@ export const freshKeysFor = (entities: readonly Entity[]): Set<string> => {
   return keys
 }
 
-export interface SafetyInput {
+interface SafetyInput {
   chains: readonly Chain[]
   /** Chain keys pill-eligible this refresh (superset: eligible incl. cap overflow). */
   eligibleKeys: ReadonlySet<string>

@@ -7,7 +7,7 @@
 
 import type { Kind, ProviderID } from "../model"
 
-export interface UrlPattern {
+interface UrlPattern {
   kind: Kind
   /** Global regex capturing (owner, repo, number) — `numberGroup` overrides the number index. */
   re: RegExp
@@ -23,7 +23,7 @@ export interface UrlPattern {
  * as the reference and honors `--repo`/`-R` for repository attribution.
  * Must stay non-global (`.test()` is stateful on `/g` regexes).
  */
-export interface CliAddress {
+interface CliAddress {
   kind: Kind
   /** Tests a quote-stripped command segment; must be anchored (`^`). */
   invocation: RegExp
