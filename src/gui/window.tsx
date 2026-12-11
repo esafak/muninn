@@ -2384,10 +2384,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const sameRepo = !!origin.repo && repoKey(origin.repo) === repoKey(pull.repo)
       if (!sameRepo)
         return fail(cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message ?? "PR belongs to another repository; local checkout left intact")
-      const sessions = await sessionsAtWorktree(directory)
-      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, directory, false)
+      // Physical identity, as in the worktree flow: an aliased second
+      // session at this checkout must count as an occupant, and the switch
+      // and branch deletion act on the verified physical checkout.
+      const checkout = (await resolvePhysical([directory])).get(directory) ?? directory
+      const sessions = await physicalSessions(await sessionsAtWorktree(checkout), checkout)
+      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, checkout, false)
       if (!occupancy.safe) return fail(occupancy.message ?? "another session uses this checkout; local branch left intact")
-      const check = await client.rpc(Muninn).checkLocalWorktree({ directory, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
+      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
       const decision = cleanupDecision({
         enabled: true,
         merged: true,
@@ -2400,7 +2404,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!decision.remove) return fail(check.message ?? decision.message ?? "local checkout is not ready; left it intact")
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
         return fail("active session changed during cleanup; checkout left intact")
-      const switched = await client.rpc(Muninn).checkoutBase({ directory, baseBranch: pull.baseBranch })
+      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch })
       if (!switched.switched && switched.previous !== pull.baseBranch)
         return fail(switched.message ?? `could not switch to ${pull.baseBranch}; checkout left intact`)
       parts.push(switched.switched ? `switched to ${pull.baseBranch}` : `already on ${pull.baseBranch}`)
@@ -2410,7 +2414,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
       branchDeleteAttempted = true
-      const result = await client.rpc(Muninn).deleteLocalBranch({ directory, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
+      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       if (result.deleted)
         return { deleted: true, attempted: branchDeleteAttempted, fastForwardAttempted, message: [...parts, `local branch ${pull.headBranch} deleted`].join(" · ") }
       return fail(result.message ?? "local branch could not be safely deleted")
