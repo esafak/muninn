@@ -1,0 +1,16 @@
+.fallowrc.json
+  h_ea91e2db23540f 1-4
+mise.toml
+  h_ea91e2db23540f 1-13
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "e550f92a0b84a58665b323a70fd51edd6ecfa8bd",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
