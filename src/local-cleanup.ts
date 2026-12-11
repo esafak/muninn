@@ -163,6 +163,26 @@ export const locateCheckout = (
   return "unmanaged"
 }
 
+/** The project a post-merge cleanup directory belongs to: the listed project
+ * whose registered trees contain it, else the listed project whose canonical
+ * it is, else the session's own project (matched against the listed
+ * canonicals) for a manually created git worktree the host never registered.
+ * `registered` selects host removal; unregistered trees are removed through
+ * git itself, and callers re-verify linkage (branch/head/clean locally, shared
+ * git-common-dir server-side) before anything is removed. */
+export const locateCleanupProject = (
+  projects: readonly { id: string; canonical: string; trees: readonly string[] }[],
+  directory: string,
+  sessionCanonical: string | undefined,
+): { id: string; canonical: string; registered: boolean } | undefined => {
+  const registered = projects.find((project) => project.trees.includes(directory))
+  if (registered) return { id: registered.id, canonical: registered.canonical, registered: true }
+  const canonicalOwner = projects.find((project) => project.canonical === directory)
+  if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }
+  const own = sessionCanonical ? projects.find((project) => project.canonical === sessionCanonical) : undefined
+  return own ? { id: own.id, canonical: own.canonical, registered: false } : undefined
+}
+
 /** Pure safety gate shared with tests; no failed merge can reach destructive cleanup. */
 export const cleanupDecision = (checks: CleanupChecks): { remove: boolean; message?: string } => {
   if (!checks.enabled) return { remove: false, message: "local cleanup is disabled" }

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, fastForwardDecision, isCleanStatus, isSameRepo, locateCheckout, MAX_AUTO_RESUME_WAITS, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, fastForwardDecision, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -201,6 +201,38 @@ describe("locateCheckout", () => {
     expect(locateCheckout(projects, "/repo2")).toBe("unmanaged")
     expect(locateCheckout(projects, "/trees/a-child")).toBe("unmanaged")
     expect(locateCheckout(projects, "/trees")).toBe("unmanaged")
+  })
+})
+
+describe("locateCleanupProject", () => {
+  const projects = [
+    { id: "project-a", canonical: "/repo-a", trees: ["/trees/a"] },
+    { id: "project-b", canonical: "/repo-b", trees: ["/trees/b"] },
+  ]
+
+  test("selects the registered owner of a listed tree for host removal", () => {
+    expect(locateCleanupProject(projects, "/trees/a", "/repo-b")).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
+    expect(locateCleanupProject(projects, "/trees/b", undefined)).toEqual({ id: "project-b", canonical: "/repo-b", registered: true })
+  })
+
+  test("falls back to the session's own listed project for a manual worktree", () => {
+    expect(locateCleanupProject(projects, "/manual/tree", "/repo-a")).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+  })
+
+  test("resolves a canonical checkout to its own project before the session fallback", () => {
+    expect(locateCleanupProject(projects, "/repo-b", "/repo-a")).toEqual({ id: "project-b", canonical: "/repo-b", registered: false })
+    expect(locateCleanupProject(projects, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+  })
+
+  test("fails closed without a listed session project or any match", () => {
+    expect(locateCleanupProject(projects, "/manual/tree", undefined)).toBeUndefined()
+    expect(locateCleanupProject(projects, "/manual/tree", "/unlisted")).toBeUndefined()
+    expect(locateCleanupProject([], "/manual/tree", "/repo-a")).toBeUndefined()
+  })
+
+  test("matches exact directories, never prefixes", () => {
+    expect(locateCleanupProject(projects, "/trees/a-child", undefined)).toBeUndefined()
+    expect(locateCleanupProject(projects, "/trees", undefined)).toBeUndefined()
   })
 })
 

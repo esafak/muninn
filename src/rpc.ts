@@ -263,6 +263,11 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
+    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies the tree shares the canonical checkout's git-common-dir, is a listed linked worktree, and is strictly clean before `git worktree remove` (never forced). Trees the host registered are removed through the host API instead. */
+    removeLocalWorktree: {
+      input: z.object({ directory: z.string(), canonicalDirectory: z.string() }),
+      output: z.object({ removed: z.boolean(), message: z.string().optional() }),
+    },
     /** Switch a clean canonical checkout to its base branch after a merge. */
     checkoutBase: {
       input: z.object({ directory: z.string(), baseBranch: z.string() }),

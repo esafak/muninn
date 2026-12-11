@@ -79,6 +79,33 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
     }
   }
 }
+const commonDirOf = async (directory: string): Promise<string> =>
+  (await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000 })).stdout.trim()
+/** Remove a manually created linked worktree the host never registered. Only
+ * the git-verified shape qualifies: same git-common-dir as the canonical
+ * checkout, listed by `worktree list`, and strictly clean — then a plain
+ * (never forced) `worktree remove`. Runs via `--git-dir` so it works from any
+ * cwd once the session has moved out. */
+const removeLocalWorktree = async (directory: string, canonicalDirectory: string) => {
+  try {
+    if (directory === canonicalDirectory)
+      return { removed: false, message: "local tree is the canonical checkout; left it intact" }
+    const [commonDir, canonicalCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory)])
+    if (!commonDir || commonDir !== canonicalCommonDir)
+      return { removed: false, message: "local tree is not a linked worktree of the base checkout; left it intact" }
+    const toplevel = (await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 5_000 })).stdout.trim()
+    const trees = (await exec("git", ["--git-dir", commonDir, "worktree", "list", "--porcelain"], { timeout: 5_000 })).stdout
+    if (!trees.split("\n").some((line) => line === `worktree ${toplevel}`))
+      return { removed: false, message: "local tree is not a linked git worktree; left it intact" }
+    const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
+    if (!isCleanStatus(status))
+      return { removed: false, message: "local worktree has changes; left it intact" }
+    await exec("git", ["--git-dir", commonDir, "worktree", "remove", "--", toplevel], { timeout: 30_000 })
+    return { removed: true }
+  } catch (error) {
+    return { removed: false, message: error instanceof Error ? error.message : String(error) }
+  }
+}
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
  * environment boundary so no staged/tracked work is carried across branches.
@@ -403,6 +430,7 @@ export default Plugin.define({
       },
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
+      removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
