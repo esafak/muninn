@@ -9,9 +9,6 @@
  * - Extraction is a pure function (`heuristicExtract`, GUI-safe, no
  *   network). The result type below is the seam; no source interface until
  *   a second source exists.
- * - `CandidateJudge` owns relevance verdicts over enriched inputs. It
- *   returns a keep/drop signal per answered question; unanswered questions
- *   are omitted so callers fall back to keep-all without caching a drop.
  * - `DecisionCodec` is the wire adapter for a direct System One `noul`-map
  *   response (kept as a reference pin; the server path in `server-judge.ts`
  *   maps the normalized predicate array instead). It validates transport
@@ -47,20 +44,6 @@ export interface JudgeInput {
   /** Post-hydration enrichment: titles/states make listing-vs-work decidable. */
   title?: string
   state?: string
-}
-
-interface Verdict {
-  /** `refKey(ref)` — stable across sessions and providers. */
-  key: string
-  keep: boolean
-  reason?: string
-  /** Raw Noul probability (0–1) when the judge is a decision model. */
-  confidence?: number
-}
-
-interface CandidateJudge {
-  readonly id: string
-  judge(inputs: readonly JudgeInput[]): Promise<readonly Verdict[]> | readonly Verdict[]
 }
 
 interface SchemaBuild {
