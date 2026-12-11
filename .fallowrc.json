@@ -1,0 +1,4 @@
+{
+  "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/v3.56.0/schema.json",
+  "entry": ["src/gui.tsx"]
+}
