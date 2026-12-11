@@ -2315,6 +2315,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!registeredSpelling.has(key)) registeredSpelling.set(key, tree)
       }
     }
+    // Host-facing calls (vcs.get, session.move, move confirmation) need the
+    // host's own canonical spelling back: the physical path is for identity
+    // comparisons only, and a symlinked canonical must round-trip verbatim.
+    const canonicalSpelling = new Map<string, string>()
+    for (const project of listed) {
+      const key = physical(project.canonical)
+      if (!canonicalSpelling.has(key)) canonicalSpelling.set(key, project.canonical)
+    }
     return {
       projects: listed.map((project) => ({
         id: project.id,
@@ -2324,6 +2332,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       sessionCanonical: sessionCanonical && resolved.get(sessionCanonical) ? physical(sessionCanonical) : undefined,
       // Host removal needs the registered spelling, not the physical one.
       registeredSpelling,
+      canonicalSpelling,
     }
   }
 
@@ -2440,17 +2449,18 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // session moves to and whose tree git itself removes below. A failed
       // registration list stays unknown (undefined trees) and fails closed
       // in locateCleanupProject instead of proving non-registration.
-      const { projects, sessionCanonical, registeredSpelling } = await cleanupProjects()
+      const { projects, sessionCanonical, registeredSpelling, canonicalSpelling } = await cleanupProjects()
       const located = locateCleanupProject(projects, rootPhysical, sessionCanonical)
       if (!located)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
       if ("unknownRegistration" in located)
         return { deleted: false, attempted: branchDeleteAttempted, message: "worktree registration could not be confirmed; local tree left intact" }
       const canonical = located.canonical
+      const canonicalHost = canonicalSpelling.get(canonical) ?? canonical
       // Linkage to the canonical checkout is proven before any side effect
       // (the session move): two clones can share a forge remote but not a
       // git store, so remote equality alone never suffices.
-      const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonical })
+      const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonicalHost })
       if (!linked.linked || linked.root !== root)
         return { deleted: false, attempted: branchDeleteAttempted, message: "local tree is not a linked worktree of the base checkout; left it intact" }
       // The move destination must sit outside the tree being removed:
@@ -2460,7 +2470,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
       if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, message: beforeOccupancy.message }
-      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, includeIgnored: !located.registered })
       // Located above either as the registered owner or as the session's own
       // project; the manual-tree path re-verifies git linkage at removal.
       const decision = cleanupDecision({
@@ -2473,8 +2483,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         clean: check.eligible,
       })
       if (!decision.remove) return { deleted: false, attempted: branchDeleteAttempted, message: check.message ?? decision.message }
-      const base = await client.vcs.get({ location: { directory: canonical } }).catch(() => undefined)
-      const baseClean = await client.rpc(Muninn).checkClean({ directory: canonical }).catch(() => undefined)
+      const base = await client.vcs.get({ location: { directory: canonicalHost } }).catch(() => undefined)
+      const baseClean = await client.rpc(Muninn).checkClean({ directory: canonicalHost }).catch(() => undefined)
       const baseDecision = baseCheckoutDecision({
         differentTree: canonical !== rootPhysical,
         onBaseBranch: base?.data.branch?.current === pull.baseBranch,
@@ -2484,11 +2494,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!baseDecision.move) return { deleted: false, attempted: branchDeleteAttempted, message: baseDecision.message }
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
         return { deleted: false, attempted: branchDeleteAttempted, message: "active session changed during cleanup; worktree left intact" }
-      await client.session.move({ sessionID: origin.sessionID, directory: canonical })
+      await client.session.move({ sessionID: origin.sessionID, directory: canonicalHost })
       const moved = await (async () => {
         for (const attempt of Array.from({ length: 20 }, (_, index) => index)) {
           const updated = await client.session.get({ sessionID: origin.sessionID }).catch(() => undefined)
-          if (sessionMoveConfirmed(updated?.location.directory, canonical)) return true
+          if (sessionMoveConfirmed(updated?.location.directory, canonicalHost)) return true
           if (attempt < 19) await new Promise((resolve) => setTimeout(resolve, 100))
         }
         return false
@@ -2506,7 +2516,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // Manually created tree: the host has no record to remove, so git
         // removes it after re-verifying linkage, branch/head, and cleanliness
         // (including ignored files) server-side, immediately before removal.
-        const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+        const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonicalHost, branch: pull.headBranch, expectedHeadSha: pull.headSha })
         if (!removal.removed)
           return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, removal.message ?? "manual worktree could not be removed", sessionMoved) }
       }
@@ -2516,7 +2526,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // is not an ancestor of the local base, so plain `-d` always refuses it.
       // The lease still pins the exact merged head SHA and refuses a
       // checked-out branch.
-      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
+      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonicalHost, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       return result.deleted
         ? { deleted: true, attempted: branchDeleteAttempted, message: cleanupResultMessage(true, true, undefined, sessionMoved) }
         : { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
@@ -2542,11 +2552,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return { fastForwarded: false, message: "active session changed; local base left unchanged" }
       if (!origin.repo || repoKey(origin.repo) !== repoKey(pull.repo))
         return { fastForwarded: false, message: "PR belongs to another repository; local base left unchanged" }
-      const { projects, sessionCanonical } = await cleanupProjects()
+      const { projects, sessionCanonical, canonicalSpelling } = await cleanupProjects()
       const originPhysical = (await resolvePhysical([origin.directory])).get(origin.directory) ?? origin.directory
       const located = locateCleanupProject(projects, originPhysical, sessionCanonical)
       if (!located || "unknownRegistration" in located) return { fastForwarded: false, message: "could not identify the local base checkout" }
-      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory }))
+      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: canonicalSpelling.get(located.canonical) ?? located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory }))
     } catch (error) {
       return { fastForwarded: false, message: `local fast-forward failed: ${error instanceof Error ? error.message : String(error)}` }
     }

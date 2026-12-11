@@ -253,9 +253,9 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), number: z.number() }),
       output: z.object({ numbers: z.array(z.number()) }),
     },
-    /** Check the exact local tree and head before a worktree can be removed. trackedOnly gives the canonical caller tracked-only cleanliness (branch/head-SHA validation unchanged); the removal caller omits it and keeps the strict all-files check. */
+    /** Check the exact local tree and head before a worktree can be removed. trackedOnly gives the canonical caller tracked-only cleanliness (branch/head-SHA validation unchanged); the removal caller omits it and keeps the strict all-files check. includeIgnored additionally fails closed on ignored files, for the manual-tree removal caller whose plain `worktree remove` would silently delete them — gating before the session move, with the removal RPC re-checking. */
     checkLocalWorktree: {
-      input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), trackedOnly: z.boolean().optional() }),
+      input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), trackedOnly: z.boolean().optional(), includeIgnored: z.boolean().optional() }),
       output: z.object({ eligible: z.boolean(), message: z.string().optional() }),
     },
     /** Delete a local PR branch after a clean OpenCode worktree has been removed. force uses an atomic expected-SHA push-lease instead of -d, for a forge-confirmed merge whose squash/rebase tip is not a local ancestor; the lease rejects a concurrently advanced tip and refuses a checked-out branch, and head-SHA identity still applies first. */

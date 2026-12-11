@@ -31,7 +31,13 @@ import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPoli
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
-const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false) => {
+/** Ignored-file rows for the removal gates. `--untracked-files=normal`
+ * overrides a repo config of status.showUntrackedFiles=no (which would hide
+ * ignored files entirely) while keeping ignored directories collapsed to a
+ * single row — `=all` would enumerate every file inside ignore dirs. */
+const ignoredStatus = async (directory: string): Promise<string> =>
+  (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
+const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false, includeIgnored = false) => {
   if (!safeBranch(branch)) return { eligible: false, message: "local branch name is not safe to remove" }
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
@@ -40,6 +46,11 @@ const checkLocalWorktree = async (directory: string, branch: string, expectedHea
     if (head !== expectedHeadSha) return { eligible: false, message: "local branch differs from the merged PR head; left it intact" }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(trackedOnly)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status)) return { eligible: false, message: "local worktree has changes; left it intact" }
+    // Manual-tree removal (plain `worktree remove`) would silently delete
+    // ignored files, so the pre-move gate sees them too; the removal RPC
+    // re-checks immediately before deleting.
+    if (includeIgnored && !isCleanStatus(await ignoredStatus(directory)))
+      return { eligible: false, message: "local worktree has ignored files; left it intact" }
     return { eligible: true }
   } catch (error) {
     return { eligible: false, message: error instanceof Error ? error.message : String(error) }
@@ -83,6 +94,8 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
 }
 const commonDirOf = async (directory: string): Promise<string> =>
   gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000 })).stdout)
+const gitDirOf = async (directory: string): Promise<string> =>
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-dir"], { timeout: 5_000 })).stdout)
 const toplevelOf = async (directory: string): Promise<string> =>
   gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 5_000 })).stdout)
 const listedWorktrees = async (commonDir: string): Promise<string[]> =>
@@ -144,8 +157,11 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
   const root = await toplevelOf(directory).catch(() => "")
   if (!root || !canonicalDirectory) return { root: root || null, linked: false }
   try {
-    const [commonDir, canonicalCommonDir, canonicalRoot] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory)])
-    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`)) return { root, linked: false }
+    const [commonDir, canonicalCommonDir, canonicalRoot, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory), gitDirOf(directory)])
+    // Linked means this tree's own git dir is a per-worktree dir under the
+    // shared store — the main working tree (git-dir == common-dir) is listed
+    // by `worktree list` too, but is never a disposable linked tree.
+    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false }
     return { root, linked: (await listedWorktrees(commonDir)).includes(root) }
   } catch {
     return { root, linked: false }
@@ -166,8 +182,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       return { removed: false, message: "local branch name is not safe to remove" }
     if (directory === canonicalDirectory)
       return { removed: false, message: "local tree is the canonical checkout; left it intact" }
-    const [commonDir, canonicalCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory)])
-    if (!commonDir || commonDir !== canonicalCommonDir)
+    const [commonDir, canonicalCommonDir, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), gitDirOf(directory)])
+    if (!commonDir || commonDir !== canonicalCommonDir || gitDir === commonDir)
       return { removed: false, message: "local tree is not a linked worktree of the base checkout; left it intact" }
     const toplevel = await toplevelOf(directory)
     if (toplevel !== directory)
@@ -186,10 +202,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status))
       return { removed: false, message: "local worktree has changes; left it intact" }
-    // Explicit untracked mode: a repo config of status.showUntrackedFiles=no
-    // must not hide ignored files from this gate.
-    const ignored = (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=all"], { timeout: 5_000 })).stdout
-    if (!isCleanStatus(ignored))
+    if (!isCleanStatus(await ignoredStatus(directory)))
       return { removed: false, message: "local worktree has ignored files; left it intact" }
     await exec("git", ["--git-dir", commonDir, "worktree", "remove", "--", toplevel], { timeout: 30_000 })
     return { removed: true }
@@ -527,7 +540,7 @@ export default Plugin.define({
         // authoritative scope server-side and fails closed without consent.
         return { numbers: await source.downstackNumbers(repo, input.number, () => source.auth(ctx)).catch(() => []) }
       },
-      checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
+      checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false, input.includeIgnored ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
       resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
       localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
