@@ -1971,21 +1971,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         })
         if (!ok) return
         // Revalidate everything the consent was bound to: session, spelling,
-        // physical identity, kind, and head. Any drift fails closed.
-        // Repository identity comes from a fresh read, not the periodically
-        // reset meta snapshot; branch/head stay meta-backed (transient nulls
-        // fail closed) since the flows re-verify them against git.
+        // physical identity, and repository. Branch and head are left to the
+        // final git gate, which is the only thing that can verify them.
+        // Repository identity comes from a fresh read of the confirmed
+        // checkout, never the periodically reset meta snapshot.
         const live = session()
-        const liveRepo = await ctx.client.rpc(Muninn).repo({ directory: live?.directory ?? directory }).catch(() => undefined)
+        const liveRepo = await ctx.client.rpc(Muninn).repo({ directory: physical }).catch(() => undefined)
         const rechecked = cleanupActionFresh({
-          confirmed: { sessionID: current.id, directory, physical, repo, branch: pull.headBranch, headSha: pull.headSha },
+          confirmed: { sessionID: current.id, directory, physical, repo },
           current: {
             sessionID: live?.id,
             directory: live?.directory,
             physical: (await resolvePhysical([live?.directory ?? ""])).get(live?.directory ?? "") ?? null,
             repo: liveRepo?.repo,
-            branch: meta.branch,
-            headSha: meta.headSha,
           },
         })
         if (!rechecked.fresh) {
@@ -2008,15 +2006,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           record(pull, "branch-deleted", "manual", undefined, raw.message)
           ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: raw.message, variant: "success" })
         } else {
-          // Report the flow's actual outcome only: a failed delete does not
-          // prove the branch is gone, so no checkout instruction is implied.
-          record(pull, "branch-delete-failed", "manual", undefined, raw.message)
+          // Record only real branch-deletion failures: a skipped pre-mutation
+          // gate must not permanently mark the tooltip, or a later success
+          // would show both verdicts.
+          if (shouldRecordCleanupFailure(raw.attempted, raw.deleted))
+            record(pull, "branch-delete-failed", "manual", undefined, raw.message)
           ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: raw.message ?? "Local checkout left intact.", variant: "default" })
         }
-        // Refresh after any flow run: success changed the branch (canonical)
-        // or moved the session (worktree); pre-flow gate failures never reach
-        // the flow, so there is nothing stale to repaint for them.
-        if (raw.deleted || session()?.directory !== directory) void refresh({ full: true })
+        // Refresh after a confirmed mutation: a successful cleanup, or a
+        // switch/move the flow reports. Gate failures never reach the flow,
+        // so there is nothing stale to repaint for them.
+        if (raw.deleted || raw.moved) void refresh({ full: true })
       } finally {
         cleanupInFlight.delete(physical)
       }
@@ -2042,7 +2042,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // merge, clean up from the merged pill or history row instead
       // (Clean up local branch, with the same safety checks as a manual merge).
       const sentences = [`Muninn watches "${pull.title}" and merges into ${pull.baseBranch} with ${method} once checks pass and merge requirements are satisfied.`]
-      sentences.push("After the merge, clean up the local branch from the merged pill or history row.")
+      sentences.push("After the merge, clean up the local branch from the history panel.")
       if (reviewNotice) sentences.push(`${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — Muninn will wait for an approval before merging.`)
       sentences.push("You can cancel any time.")
       const ok = await ctx.dialogs.confirm({
@@ -2507,8 +2507,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const client = ctx.client
     let branchDeleteAttempted = false
     let fastForwardAttempted = false
+    // Tracks whether this run switched the checkout: reported back so the
+    // caller can refresh even when the branch delete itself fails.
+    let movedBase = false
     const parts: string[] = []
-    const fail = (message: string) => ({ deleted: false, attempted: branchDeleteAttempted, fastForwardAttempted, message: [...parts, message].join(" · ") })
+    const fail = (message: string) => ({ deleted: false, attempted: branchDeleteAttempted, moved: movedBase, fastForwardAttempted, message: [...parts, message].join(" · ") })
     try {
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
         return fail("active session changed during merge; local checkout left intact")
@@ -2564,6 +2567,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!switched.switched && switched.previous !== pull.baseBranch)
         return fail(switched.message ?? `could not switch to ${pull.baseBranch}; checkout left intact`)
       parts.push(switched.switched ? `switched to ${pull.baseBranch}` : `already on ${pull.baseBranch}`)
+      if (switched.switched) movedBase = true
       if (fastForward) {
         fastForwardAttempted = true
         const update = await fastForwardLocalBase(origin, pull, explicit !== undefined)
@@ -2572,13 +2576,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       branchDeleteAttempted = true
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       if (result.deleted)
-        return { deleted: true, attempted: branchDeleteAttempted, fastForwardAttempted, message: [...parts, `local branch ${pull.headBranch} deleted`].join(" · ") }
+        return { deleted: true, attempted: branchDeleteAttempted, moved: movedBase, fastForwardAttempted, message: [...parts, `local branch ${pull.headBranch} deleted`].join(" · ") }
       return fail(result.message ?? "local branch could not be safely deleted")
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {
         deleted: false,
-        attempted: branchDeleteAttempted,
+        attempted: branchDeleteAttempted, moved: movedBase,
         fastForwardAttempted,
         message: parts.length > 0
           ? [...parts, `local cleanup failed: ${detail}`].join(" · ")
@@ -2598,21 +2602,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     let branchDeleteAttempted = false
     try {
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
-        return { deleted: false, attempted: branchDeleteAttempted, message: "active session changed during merge; local tree left intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "active session changed during merge; local tree left intact" }
       const directory = origin.directory
       const sameRepo = !!origin.repo && repoKey(origin.repo) === repoKey(pull.repo)
       if (!sameRepo)
-        return { deleted: false, attempted: branchDeleteAttempted, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
       // Resolve the physical worktree root first: occupancy, registration,
       // and removal all gate on the exact tree git would remove — never a
       // subdirectory spelling narrower than the root.
       const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory })
       if (!rootInfo.root)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree root could not be resolved; left it intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "local tree root could not be resolved; left it intact" }
       const root = rootInfo.root
       const rootPhysical = (await resolvePhysical([root])).get(root) ?? null
       if (!rootPhysical)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree root could not be resolved; left it intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "local tree root could not be resolved; left it intact" }
       // The owning project: the host-registered tree owner when listed, else
       // the session's own project for a manually created git worktree (the
       // `git worktree add` + session-move workflow), whose canonical the
@@ -2622,9 +2626,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const { projects, sessionCanonical, registeredSpelling, canonicalSpelling } = await cleanupProjects()
       const located = locateCleanupProject(projects, rootPhysical, sessionCanonical)
       if (!located)
-        return { deleted: false, attempted: branchDeleteAttempted, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
       if ("unknownRegistration" in located)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "worktree registration could not be confirmed; local tree left intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "worktree registration could not be confirmed; local tree left intact" }
       const canonical = located.canonical
       const canonicalHost = canonicalSpelling.get(located.id) ?? canonical
       // Linkage to the canonical checkout is proven before any side effect
@@ -2632,14 +2636,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // git store, so remote equality alone never suffices.
       const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonical })
       if (!linked.linked || linked.root !== root)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree is not a linked worktree of the base checkout; left it intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "local tree is not a linked worktree of the base checkout; left it intact" }
       // The move destination must sit outside the tree being removed:
       // removing the root would delete a nested base checkout with it.
       if (containsPath(rootPhysical, canonical))
-        return { deleted: false, attempted: branchDeleteAttempted, message: "base checkout is inside the local tree; left it intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "base checkout is inside the local tree; left it intact" }
       const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
-      if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, message: beforeOccupancy.message }
+      if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: beforeOccupancy.message }
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, includeIgnored: !located.registered })
       // Located above either as the registered owner or as the session's own
       // project; the manual-tree path re-verifies git linkage at removal.
@@ -2652,7 +2656,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         headMatches: check.eligible,
         clean: check.eligible,
       })
-      if (!decision.remove) return { deleted: false, attempted: branchDeleteAttempted, message: check.message ?? decision.message }
+      if (!decision.remove) return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: check.message ?? decision.message }
       const base = await client.vcs.get({ location: { directory: canonicalHost } }).catch(() => undefined)
       const baseClean = await client.rpc(Muninn).checkClean({ directory: canonical }).catch(() => undefined)
       const baseDecision = baseCheckoutDecision({
@@ -2661,9 +2665,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         clean: cleanFromCheck(baseClean),
         cleanMessage: baseClean?.message,
       })
-      if (!baseDecision.move) return { deleted: false, attempted: branchDeleteAttempted, message: baseDecision.message }
+      if (!baseDecision.move) return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: baseDecision.message }
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
-        return { deleted: false, attempted: branchDeleteAttempted, message: "active session changed during cleanup; worktree left intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "active session changed during cleanup; worktree left intact" }
       // Move to the verified physical checkout, trim-checked first (the host
       // trims its move target, so a trailing-space spelling in the physical
       // path itself would land in a sibling clone). Confirmation resolves
@@ -2673,7 +2677,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const destination = canonical.trim()
       const destinationPhysical = (await resolvePhysical([destination])).get(destination) ?? null
       if (destinationPhysical !== canonical)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "base checkout spelling does not resolve to the approved checkout; left it intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "base checkout spelling does not resolve to the approved checkout; left it intact" }
       if (explicit) {
         // Explicit-action final gate, after destination validation: live
         // identity plus strict cleanliness immediately before the first
@@ -2682,14 +2686,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const liveDir = session()?.directory
         const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
         if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
-          return { deleted: false, attempted: branchDeleteAttempted, message: "session moved during cleanup; left it intact" }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
         const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
         if (!strictFinal.eligible)
-          return { deleted: false, attempted: branchDeleteAttempted, message: strictFinal.message ?? "local checkout has changes; left it intact" }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: strictFinal.message ?? "local checkout has changes; left it intact" }
         // Synchronous re-read after the awaited check: a same-session move
         // while the RPC was pending must not reach the session move below.
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
-          return { deleted: false, attempted: branchDeleteAttempted, message: "session moved during cleanup; left it intact" }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
       }
       await client.session.move({ sessionID: origin.sessionID, directory: destination })
       const moved = await (async () => {
@@ -2702,23 +2706,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return false
       })()
       if (!moved)
-        return { deleted: false, attempted: branchDeleteAttempted, message: "session move is pending or unconfirmed; old worktree left intact" }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session move is pending or unconfirmed; old worktree left intact" }
       sessionMoved = true
       const afterSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
       if (!afterOccupancy.safe)
-        return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
       if (explicit && located.registered) {
         // Recheck strict cleanliness after the session move, before removal:
         // time passed since the gate above. Manual trees skip this — the
         // removal RPC re-verifies linkage, head, and dirt server-side.
         const postMove = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
         if (!postMove.eligible)
-          return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, postMove.message ?? "local checkout has changes; left it intact", sessionMoved) }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, postMove.message ?? "local checkout has changes; left it intact", sessionMoved) }
         // The removal below is the last pre-mutation await: re-read the
         // session synchronously so a switch mid-check cannot slip through.
         if (session()?.id !== explicit.sessionID)
-          return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, "active session changed during cleanup", sessionMoved) }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session changed during cleanup", sessionMoved) }
       }
       if (located.registered) {
         await client.worktree.remove({ projectID: located.id, directory: registeredSpelling.get(rootPhysical) ?? root, force: false })
@@ -2728,7 +2732,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // (including ignored files) server-side, immediately before removal.
         const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
         if (!removal.removed)
-          return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, removal.message ?? "manual worktree could not be removed", sessionMoved) }
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, removal.message ?? "manual worktree could not be removed", sessionMoved) }
       }
       treeRemoved = true
       branchDeleteAttempted = true
@@ -2740,13 +2744,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // alias spelling: a retargeted symlink must not redirect deletion.
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       return result.deleted
-        ? { deleted: true, attempted: branchDeleteAttempted, message: cleanupResultMessage(true, true, undefined, sessionMoved) }
-        : { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
+        ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, true, undefined, sessionMoved) }
+        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {
         deleted: false,
-        attempted: branchDeleteAttempted,
+        attempted: branchDeleteAttempted, moved: sessionMoved,
         message: treeRemoved
           ? cleanupResultMessage(true, false, `branch deletion failed or could not be confirmed: ${detail}`, sessionMoved)
           : cleanupResultMessage(false, false, sessionMoved ? `worktree removal failed: ${detail}` : `local cleanup failed; tree and branch left intact: ${detail}`, sessionMoved),

@@ -263,15 +263,14 @@ interface CleanupActionConfirmation {
   /** Physical checkout the consent was bound to — an alias can resolve elsewhere. */
   physical: string
   repo: { host: string; owner: string; repo: string }
-  branch: string
-  headSha: string
 }
 
 /**
  * Freshness of a confirmed cleanup: the session, directory, physical
- * checkout, repository, branch, and head must all still match. Any drift —
- * or an unknown current head or identity — fails closed instead of acting
- * on a stale checkout.
+ * checkout, and repository must still match. Branch and head are
+ * deliberately excluded: only the final git gate can verify them, and the
+ * refresh-owned values it would compare against can be transiently cleared.
+ * Any drift in identity — or an unverifiable current state — fails closed.
  */
 export const cleanupActionFresh = (args: {
   confirmed: CleanupActionConfirmation
@@ -280,8 +279,6 @@ export const cleanupActionFresh = (args: {
     directory?: string
     physical?: string | null
     repo?: { host: string; owner: string; repo: string } | null
-    branch?: string
-    headSha?: string | null
   }
 }): { fresh: boolean; message?: string } => {
   if (args.current.sessionID !== args.confirmed.sessionID)
@@ -292,10 +289,6 @@ export const cleanupActionFresh = (args: {
     return { fresh: false, message: "local checkout identity changed; left it intact" }
   if (!args.current.repo || !isSameRepo(args.current.repo, args.confirmed.repo))
     return { fresh: false, message: "session repository changed; local checkout left intact" }
-  if (args.current.branch !== args.confirmed.branch)
-    return { fresh: false, message: "checkout is no longer on the pull request branch; left it intact" }
-  if (args.current.headSha !== args.confirmed.headSha)
-    return { fresh: false, message: "local head changed; left it intact" }
   return { fresh: true }
 }
 

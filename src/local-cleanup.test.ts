@@ -453,12 +453,12 @@ describe("cleanupActionAvailable", () => {
 })
 
 describe("cleanupActionFresh", () => {
-  const confirmed = { sessionID: "s1", directory: "/work/app", physical: "/real/app", repo: { host: "github.com", owner: "acme", repo: "app" }, branch: "feature", headSha: "abc123" }
+  const confirmed = { sessionID: "s1", directory: "/work/app", physical: "/real/app", repo: { host: "github.com", owner: "acme", repo: "app" } }
   const current = { ...confirmed }
   test("a fully matching confirmation is fresh", () => {
     expect(cleanupActionFresh({ confirmed, current })).toEqual({ fresh: true })
   })
-  test("any drift fails closed with a specific message", () => {
+  test("any drift in identity fails closed with a specific message", () => {
     expect(cleanupActionFresh({ confirmed, current: { ...current, sessionID: "s2" } })).toEqual({
       fresh: false,
       message: "active session changed; local checkout left intact",
@@ -479,17 +479,16 @@ describe("cleanupActionFresh", () => {
       fresh: false,
       message: "session repository changed; local checkout left intact",
     })
-    expect(cleanupActionFresh({ confirmed, current: { ...current, branch: "main" } })).toEqual({
+    expect(cleanupActionFresh({ confirmed, current: { ...current, repo: undefined } })).toEqual({
       fresh: false,
-      message: "checkout is no longer on the pull request branch; left it intact",
-    })
-    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: "def456" } })).toEqual({
-      fresh: false,
-      message: "local head changed; left it intact",
+      message: "session repository changed; local checkout left intact",
     })
   })
-  test("an unknown current head fails closed instead of assuming identity", () => {
-    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: null } }).fresh).toBe(false)
-    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: undefined } }).fresh).toBe(false)
+  test("branch and head are not the confirm check's business", () => {
+    // Only the final git gate can verify them; a background poll clearing
+    // transient values must not veto an unchanged checkout, and drift there
+    // fails closed at the gate instead of here.
+    const drifted = { ...current, branch: "main", headSha: "def456" }
+    expect(cleanupActionFresh({ confirmed, current: drifted })).toEqual({ fresh: true })
   })
 })
