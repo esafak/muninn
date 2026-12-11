@@ -2315,12 +2315,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!registeredSpelling.has(key)) registeredSpelling.set(key, tree)
       }
     }
-    // Host-facing calls (vcs.get, session.move, move confirmation) need the
-    // host's own canonical spelling back, keyed by the owning project so a
+    // The host's own canonical spelling, keyed by the owning project so a
     // shared physical canonical never pairs one project's ID with another's
-    // spelling. Git RPCs keep the physical path: a host spelling that
-    // traverses a symlink is mutable and could be retargeted between the
-    // checks and the operation.
+    // spelling. Only the host-defined read (vcs.get) uses it: the move
+    // targets the verified physical checkout, Git RPCs keep the physical
+    // path (a symlink spelling is mutable and could be retargeted between
+    // checks and operation), and checkoutKind compares physical paths.
     const canonicalSpelling = new Map(listed.map((project) => [project.id, project.canonical] as const))
     return {
       projects: listed.map((project) => ({
@@ -2342,12 +2342,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     try {
       const client = ctx.client
       if (!client) return "unmanaged"
-      const located = []
+      const listed = []
       for (const project of await client.project.list()) {
         const trees = await client.worktree.list({ projectID: project.id }).catch(() => [])
-        located.push({ canonical: project.canonical, trees: trees.map((tree) => tree.directory) })
+        listed.push({ canonical: project.canonical, trees: trees.map((tree) => tree.directory) })
       }
-      return locateCheckout(located, directory)
+      // Compare physical paths: a session directory may carry the physical
+      // spelling of a symlinked canonical (e.g. stored verbatim after a move
+      // to the verified physical checkout) and must still classify canonical.
+      const resolved = await resolvePhysical([directory, ...listed.flatMap((project) => [project.canonical, ...project.trees])])
+      const physical = (path: string): string => resolved.get(path) ?? path
+      return locateCheckout(
+        listed.map((project) => ({ canonical: physical(project.canonical), trees: project.trees.map(physical) })),
+        physical(directory),
+      )
     } catch {
       return "unmanaged"
     }
