@@ -21,7 +21,7 @@ import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
 import { lstatSync, readlinkSync, realpathSync } from "node:fs"
-import { basename, dirname, join, resolve as resolveJoin } from "node:path"
+import { basename, dirname, join, resolve as resolveJoin, sep } from "node:path"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
@@ -99,9 +99,13 @@ const resolveOnePath = (directory: string): string | null => {
   // follow the filesystem in order (an intermediate symlink changes what
   // `..` points at), so any path that would require guessing across `..`
   // is unclassifiable — null, which callers treat as a veto.
-  if (!directory || directory.split("/").includes("..")) return null
+  if (!directory || directory.split(/[\\/]/).includes("..")) return null
   const suffix: string[] = []
-  let current = directory
+  // A trailing separator makes lstatSync follow a dangling symlink to its
+  // missing target (and throw) instead of reporting the link itself, which
+  // would skip the follow below and reconstruct the alias spelling.
+  let current = sep === "\\" ? directory.replace(/[/\\]+$/, "") : directory.replace(/\/+$/, "")
+  if (!current) current = sep
   let follows = 0
   for (;;) {
     try {
@@ -117,7 +121,7 @@ const resolveOnePath = (directory: string): string | null => {
         target = undefined
       }
       if (target !== undefined) {
-        if (target.split("/").includes("..")) return null
+        if (target.split(/[\\/]/).includes("..")) return null
         if (++follows > 40) return null
         current = resolveJoin(dirname(current), target)
         continue
