@@ -11,7 +11,7 @@ export type CleanupChecks = {
 export const cleanupSessionMatches = (origin: string, current: string | undefined): boolean => origin === current
 export const sessionMoveConfirmed = (actualDirectory: string | undefined, targetDirectory: string): boolean => actualDirectory === targetDirectory
 
-const containsPath = (parent: string, child: string): boolean => {
+export const containsPath = (parent: string, child: string): boolean => {
   const normalized = parent.replace(/[\\/]+$/, "")
   const prefix = normalized ? `${normalized}/` : "/"
   return child === normalized || child.startsWith(prefix) || (normalized !== "" && child.startsWith(`${normalized}\\`))
@@ -152,15 +152,53 @@ export const safeFastForward = (operation: Promise<FastForwardResult>): Promise<
  * post-merge cleanup: worktrees are removed, canonicals switch branches. */
 export type CheckoutKind = "worktree" | "canonical" | "unmanaged"
 
+/** Strip exactly one trailing line terminator from git command output.
+ * Paths are compared byte-exact afterwards: a worktree directory may itself
+ * end in whitespace — including a literal carriage return — which a blanket
+ * trim (or CRLF stripping: git emits LF only) would silently retarget checks
+ * and removal to a sibling tree. */
+export const gitOutputLine = (output: string): string =>
+  output.endsWith("\n") ? output.slice(0, -1) : output
+
+/** Worktree roots from `git worktree list --porcelain -z`: NUL-terminated
+ * records, no quoting or escaping, so paths keep their exact bytes. */
+export const parseWorktreeList = (output: string): string[] =>
+  output.split("\0").filter((part) => part.startsWith("worktree ")).map((part) => part.slice("worktree ".length))
+
 export const locateCheckout = (
   projects: readonly { canonical: string; trees: readonly string[] }[],
   directory: string,
 ): CheckoutKind => {
-  for (const project of projects) {
-    if (project.trees.includes(directory)) return "worktree"
-    if (project.canonical === directory) return "canonical"
-  }
+  // Registered-tree claims beat canonical claims everywhere (the same
+  // precedence as locateCleanupProject): a directory both claimed decides the
+  // same way in routing and in cleanup ownership.
+  if (projects.some((project) => project.trees.includes(directory))) return "worktree"
+  if (projects.some((project) => project.canonical === directory)) return "canonical"
   return "unmanaged"
+}
+
+/** The project a post-merge cleanup directory belongs to: the listed project
+ * whose registered trees contain it, else the listed project whose canonical
+ * it is, else the session's own project (matched against the listed
+ * canonicals) for a manually created git worktree the host never registered.
+ * `trees: undefined` means that project's registration list could not be
+ * read: unknown is never treated as empty, so the session-project fallback
+ * (raw git removal) is refused with `unknownRegistration` until a successful
+ * list proves the tree unregistered. Callers re-verify git linkage
+ * (branch/head/clean locally, shared git-common-dir server-side) before
+ * anything is removed. */
+export const locateCleanupProject = (
+  projects: readonly { id: string; canonical: string; trees: readonly string[] | undefined }[],
+  directory: string,
+  sessionCanonical: string | undefined,
+): { id: string; canonical: string; registered: boolean } | { unknownRegistration: true } | undefined => {
+  const registered = projects.find((project) => project.trees?.includes(directory))
+  if (registered) return { id: registered.id, canonical: registered.canonical, registered: true }
+  const canonicalOwner = projects.find((project) => project.canonical === directory)
+  if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }
+  if (projects.some((project) => project.trees === undefined)) return { unknownRegistration: true }
+  const own = sessionCanonical ? projects.find((project) => project.canonical === sessionCanonical) : undefined
+  return own ? { id: own.id, canonical: own.canonical, registered: false } : undefined
 }
 
 /** Pure safety gate shared with tests; no failed merge can reach destructive cleanup. */

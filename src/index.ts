@@ -12,7 +12,7 @@ import { jsonReady, refKey } from "./model"
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { fastForwardDecision, isCleanStatus, selectCanonicalRemote, selectDirectRemote, untrackedFilesArg } from "./local-cleanup"
+import { fastForwardDecision, gitOutputLine, isCleanStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -20,6 +20,8 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
+import { lstatSync, readlinkSync, realpathSync } from "node:fs"
+import { basename, dirname, join, resolve as resolveJoin, sep } from "node:path"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
@@ -29,7 +31,16 @@ import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPoli
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
-const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false) => {
+/** Ignored-file rows (`!!`) for the removal gates. `--untracked-files=normal`
+ * overrides a repo config of status.showUntrackedFiles=no (which would hide
+ * ignored files entirely) while keeping ignored directories collapsed to a
+ * single row — `=all` would enumerate every file inside ignore dirs. Only
+ * `!!` rows count: an untracked-files mode may also surface `??` rows, which
+ * are the strict status check's concern, not this gate's. */
+const ignoredStatus = async (directory: string): Promise<string> =>
+  (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
+    .split("\n").filter((line) => line.startsWith("!!")).join("\n")
+const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false, includeIgnored = false) => {
   if (!safeBranch(branch)) return { eligible: false, message: "local branch name is not safe to remove" }
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
@@ -38,6 +49,11 @@ const checkLocalWorktree = async (directory: string, branch: string, expectedHea
     if (head !== expectedHeadSha) return { eligible: false, message: "local branch differs from the merged PR head; left it intact" }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(trackedOnly)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status)) return { eligible: false, message: "local worktree has changes; left it intact" }
+    // Manual-tree removal (plain `worktree remove`) would silently delete
+    // ignored files, so the pre-move gate sees them too; the removal RPC
+    // re-checks immediately before deleting.
+    if (includeIgnored && !isCleanStatus(await ignoredStatus(directory)))
+      return { eligible: false, message: "local worktree has ignored files; left it intact" }
     return { eligible: true }
   } catch (error) {
     return { eligible: false, message: error instanceof Error ? error.message : String(error) }
@@ -79,6 +95,124 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
     }
   }
 }
+const commonDirOf = async (directory: string): Promise<string> =>
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000 })).stdout)
+const gitDirOf = async (directory: string): Promise<string> =>
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-dir"], { timeout: 5_000 })).stdout)
+const toplevelOf = async (directory: string): Promise<string> =>
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 5_000 })).stdout)
+const listedWorktrees = async (commonDir: string): Promise<string[]> =>
+  parseWorktreeList((await exec("git", ["--git-dir", commonDir, "worktree", "list", "--porcelain", "-z"], { timeout: 5_000 })).stdout)
+/** Physical paths for occupancy/registration identity: symlinks resolved
+ * here so an aliased session location cannot hide inside or outside the
+ * gated root. A missing leaf resolves through its nearest existing ancestor
+ * (a session in a deleted subdirectory still classifies inside the root),
+ * following dangling-symlink targets (bounded) instead of reconstructing the
+ * alias spelling; null only for symlink loops or when no ancestor resolves,
+ * and callers fail closed on null. */
+const resolveOnePath = (directory: string): string | null => {
+  // A `..` component is never collapsed lexically here: path resolution must
+  // follow the filesystem in order (an intermediate symlink changes what
+  // `..` points at), so any path that would require guessing across `..`
+  // is unclassifiable — null, which callers treat as a veto.
+  if (!directory || directory.split(/[\\/]/).includes("..")) return null
+  const suffix: string[] = []
+  // A trailing separator makes lstatSync follow a dangling symlink to its
+  // missing target (and throw) instead of reporting the link itself, which
+  // would skip the follow below and reconstruct the alias spelling.
+  let current = sep === "\\" ? directory.replace(/[/\\]+$/, "") : directory.replace(/\/+$/, "")
+  if (!current) current = sep
+  else if (sep === "\\" && /^[a-zA-Z]:$/.test(current)) current += sep
+  let follows = 0
+  for (;;) {
+    try {
+      const resolved = realpathSync(current)
+      return suffix.length ? join(resolved, ...suffix) : resolved
+    } catch {
+      // Dangling symlink: follow its target (bounded) rather than climbing
+      // past it and reconstructing the alias as an unrelated path.
+      let target: string | undefined
+      try {
+        if (lstatSync(current).isSymbolicLink()) target = readlinkSync(current)
+      } catch {
+        target = undefined
+      }
+      if (target !== undefined) {
+        if (target.split(/[\\/]/).includes("..")) return null
+        if (++follows > 40) return null
+        current = resolveJoin(dirname(current), target)
+        continue
+      }
+      const parent = dirname(current)
+      if (parent === current) return null
+      suffix.unshift(basename(current))
+      current = parent
+    }
+  }
+}
+const resolvePaths = (directories: readonly string[]): (string | null)[] => directories.map(resolveOnePath)
+/** Exact worktree root of a directory, plus whether it is linked to the given
+ * canonical checkout (shared git-common-dir, listed, and not the canonical
+ * checkout's own root under any spelling). Root resolution is independent of
+ * the canonical so callers can gate occupancy and registration on the
+ * physical root before any linkage claim is consulted. */
+const localWorktreeInfo = async (directory: string, canonicalDirectory?: string) => {
+  const root = await toplevelOf(directory).catch(() => "")
+  if (!root || !canonicalDirectory) return { root: root || null, linked: false }
+  try {
+    const [commonDir, canonicalCommonDir, canonicalRoot, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory), gitDirOf(directory)])
+    // Linked means this tree's own git dir is a per-worktree dir under the
+    // shared store — the main working tree (git-dir == common-dir) is listed
+    // by `worktree list` too, but is never a disposable linked tree.
+    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false }
+    return { root, linked: (await listedWorktrees(commonDir)).includes(root) }
+  } catch {
+    return { root, linked: false }
+  }
+}
+/** Remove a manually created linked worktree the host never registered. Only
+ * the git-verified shape qualifies, re-checked immediately before removal:
+ * the directory is the exact worktree root (never widened to a root the
+ * caller did not gate), same git-common-dir as the canonical checkout,
+ * listed by `worktree list`, on the expected branch at the expected head
+ * SHA, and clean including ignored files (a plain `worktree remove` would
+ * silently delete ignored files such as a local `.env`). Then a plain
+ * (never forced) removal via `--git-dir`, from any cwd once the session has
+ * moved out. */
+const removeLocalWorktree = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string) => {
+  try {
+    if (!safeBranch(branch))
+      return { removed: false, message: "local branch name is not safe to remove" }
+    if (directory === canonicalDirectory)
+      return { removed: false, message: "local tree is the canonical checkout; left it intact" }
+    const [commonDir, canonicalCommonDir, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), gitDirOf(directory)])
+    if (!commonDir || commonDir !== canonicalCommonDir || gitDir === commonDir)
+      return { removed: false, message: "local tree is not a linked worktree of the base checkout; left it intact" }
+    const toplevel = await toplevelOf(directory)
+    if (toplevel !== directory)
+      return { removed: false, message: "local tree is not the worktree root; left it intact" }
+    const canonicalRoot = await toplevelOf(canonicalDirectory)
+    if (canonicalRoot === toplevel || canonicalRoot.startsWith(toplevel.endsWith("/") ? toplevel : `${toplevel}/`))
+      return { removed: false, message: "base checkout is the local tree or inside it; left it intact" }
+    if (!(await listedWorktrees(commonDir)).includes(toplevel))
+      return { removed: false, message: "local tree is not a linked git worktree; left it intact" }
+    const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
+    if (current !== branch)
+      return { removed: false, message: "local worktree is not on the PR branch; left it intact" }
+    const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
+    if (head !== expectedHeadSha)
+      return { removed: false, message: "local branch differs from the merged PR head; left it intact" }
+    const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
+    if (!isCleanStatus(status))
+      return { removed: false, message: "local worktree has changes; left it intact" }
+    if (!isCleanStatus(await ignoredStatus(directory)))
+      return { removed: false, message: "local worktree has ignored files; left it intact" }
+    await exec("git", ["--git-dir", commonDir, "worktree", "remove", "--", toplevel], { timeout: 30_000 })
+    return { removed: true }
+  } catch (error) {
+    return { removed: false, message: error instanceof Error ? error.message : String(error) }
+  }
+}
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
  * environment boundary so no staged/tracked work is carried across branches.
@@ -118,10 +252,18 @@ const fastForwardBase = async (
   expectedRepo: RepoRef,
   branch: string,
   canonicalize?: (repo: RepoRef) => Promise<RepoRef | undefined>,
+  worktreeDirectory?: string,
 ) => {
   if (!safeBranch(branch)) return { fastForwarded: false, message: "base branch name is invalid" }
   const fetchedRef = `refs/muninn/fast-forward/${process.pid}-${randomUUID()}`
   try {
+    // A same-remote clone shares the forge remote but not the git store:
+    // never fast-forward one clone's canonical for another clone's tree.
+    if (worktreeDirectory) {
+      const [commonDir, worktreeCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(worktreeDirectory)])
+      if (!commonDir || commonDir !== worktreeCommonDir)
+        return { fastForwarded: false, message: "local tree is not linked to the base checkout; left it unchanged" }
+    }
     const remotes = (await exec("git", ["-C", directory, "remote"], { timeout: 5_000 })).stdout.trim().split(/\s+/).filter(Boolean)
     const candidates = await Promise.all(
       remotes.map(async (name) => {
@@ -401,15 +543,18 @@ export default Plugin.define({
         // authoritative scope server-side and fails closed without consent.
         return { numbers: await source.downstackNumbers(repo, input.number, () => source.auth(ctx)).catch(() => []) }
       },
-      checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
+      checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false, input.includeIgnored ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
+      resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
+      localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
+      removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
         const source = sourceFor(input.repo.host)
         const auth = () => source!.auth(ctx)
         return fastForwardBase(input.directory, input.repo, input.baseBranch, async (repo) =>
-          source?.canonicalRepo?.(repo, auth).catch(() => undefined),
+          source?.canonicalRepo?.(repo, auth).catch(() => undefined), input.worktreeDirectory,
         )
       },
       autoMerge: async (input) => {
