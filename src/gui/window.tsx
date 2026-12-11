@@ -2386,8 +2386,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return fail(cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message ?? "PR belongs to another repository; local checkout left intact")
       // Physical identity, as in the worktree flow: an aliased second
       // session at this checkout must count as an occupant, and the switch
-      // and branch deletion act on the verified physical checkout.
-      const checkout = (await resolvePhysical([directory])).get(directory) ?? directory
+      // and branch deletion act on the verified physical checkout. An
+      // unresolvable checkout spelling fails closed like an RPC error —
+      // falling back to the raw spelling would let occupancy compare two
+      // different identities for the same checkout.
+      const checkout = (await resolvePhysical([directory])).get(directory) ?? null
+      if (!checkout) return fail("local checkout could not be resolved; left it intact")
       const sessions = await physicalSessions(await sessionsAtWorktree(checkout), checkout)
       const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, checkout, false)
       if (!occupancy.safe) return fail(occupancy.message ?? "another session uses this checkout; local branch left intact")
@@ -2453,7 +2457,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!rootInfo.root)
         return { deleted: false, attempted: branchDeleteAttempted, message: "local tree root could not be resolved; left it intact" }
       const root = rootInfo.root
-      const rootPhysical = (await resolvePhysical([root])).get(root) ?? root
+      const rootPhysical = (await resolvePhysical([root])).get(root) ?? null
+      if (!rootPhysical)
+        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree root could not be resolved; left it intact" }
       // The owning project: the host-registered tree owner when listed, else
       // the session's own project for a manually created git worktree (the
       // `git worktree add` + session-move workflow), whose canonical the
@@ -2577,7 +2583,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!origin.repo || repoKey(origin.repo) !== repoKey(pull.repo))
         return { fastForwarded: false, message: "PR belongs to another repository; local base left unchanged" }
       const { projects, sessionCanonical } = await cleanupProjects()
-      const originPhysical = (await resolvePhysical([origin.directory])).get(origin.directory) ?? origin.directory
+      const originPhysical = (await resolvePhysical([origin.directory])).get(origin.directory) ?? null
+      if (!originPhysical) return { fastForwarded: false, message: "could not identify the local base checkout" }
       const located = locateCleanupProject(projects, originPhysical, sessionCanonical)
       if (!located || "unknownRegistration" in located) return { fastForwarded: false, message: "could not identify the local base checkout" }
       return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory }))
