@@ -31,12 +31,15 @@ import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPoli
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
-/** Ignored-file rows for the removal gates. `--untracked-files=normal`
+/** Ignored-file rows (`!!`) for the removal gates. `--untracked-files=normal`
  * overrides a repo config of status.showUntrackedFiles=no (which would hide
  * ignored files entirely) while keeping ignored directories collapsed to a
- * single row — `=all` would enumerate every file inside ignore dirs. */
+ * single row — `=all` would enumerate every file inside ignore dirs. Only
+ * `!!` rows count: an untracked-files mode may also surface `??` rows, which
+ * are the strict status check's concern, not this gate's. */
 const ignoredStatus = async (directory: string): Promise<string> =>
   (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
+    .split("\n").filter((line) => line.startsWith("!!")).join("\n")
 const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false, includeIgnored = false) => {
   if (!safeBranch(branch)) return { eligible: false, message: "local branch name is not safe to remove" }
   try {
