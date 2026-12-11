@@ -202,7 +202,8 @@ export const locateCleanupProject = (
 }
 
 /** Pure safety gate shared with tests; no failed merge can reach destructive cleanup. */
-export const cleanupDecision = (checks: CleanupChecks): { remove: boolean; message?: string } => {  if (!checks.enabled) return { remove: false, message: "local cleanup is disabled" }
+export const cleanupDecision = (checks: CleanupChecks): { remove: boolean; message?: string } => {
+  if (!checks.enabled) return { remove: false, message: "local cleanup is disabled" }
   if (!checks.merged) return { remove: false, message: "PR was not merged; local worktree left intact" }
   if (!checks.sameRepo) return { remove: false, message: "PR belongs to another repository; local worktree left intact" }
   if (!checks.managedWorktree) return { remove: false, message: "session is not in a registered OpenCode worktree; left it intact" }

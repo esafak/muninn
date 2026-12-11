@@ -278,9 +278,9 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string() }),
       output: z.object({ removed: z.boolean(), message: z.string().optional() }),
     },
-    /** Switch a clean canonical checkout to its base branch after a merge. */
+    /** Switch a clean canonical checkout to its base branch after a merge. `noOverwriteIgnored` aborts instead of clobbering colliding ignored files; manual callers omit it. */
     checkoutBase: {
-      input: z.object({ directory: z.string(), baseBranch: z.string() }),
+      input: z.object({ directory: z.string(), baseBranch: z.string(), noOverwriteIgnored: z.boolean().optional() }),
       output: z.object({ switched: z.boolean(), previous: z.string().optional(), message: z.string().optional() }),
     },
     /** Tracked-only cleanliness of a canonical checkout for the worktree-flow gate. Untracked files never count; failure is fail-closed (clean false). */
@@ -288,9 +288,9 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string() }),
       output: z.object({ clean: z.boolean(), message: z.string().optional() }),
     },
-    /** Fast-forward a clean local base checkout to its forge's base branch. When `worktreeDirectory` is given, the server first verifies it shares the base checkout's git-common-dir, so a same-remote clone's canonical is never updated for another clone's tree. */
+    /** Fast-forward a clean local base checkout to its forge's base branch. When `worktreeDirectory` is given, the server first verifies it shares the base checkout's git-common-dir, so a same-remote clone's canonical is never updated for another clone's tree. `noOverwriteIgnored` aborts the merge instead of clobbering colliding ignored files; manual callers omit it. */
     fastForwardBase: {
-      input: z.object({ directory: z.string(), repo: RepoRef, baseBranch: z.string(), worktreeDirectory: z.string().optional() }),
+      input: z.object({ directory: z.string(), repo: RepoRef, baseBranch: z.string(), worktreeDirectory: z.string().optional(), noOverwriteIgnored: z.boolean().optional() }),
       output: z.object({ fastForwarded: z.boolean(), message: z.string().optional() }),
     },
     /** One-shot decision-model judge over enriched candidates. Heuristic survivors

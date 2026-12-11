@@ -218,7 +218,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
  * environment boundary so no staged/tracked work is carried across branches.
  * Untracked files intentionally ride along (same as fast-forward): `switch`
  * either preserves them or fails safely on overwrite, which we report intact. */
-const switchToBase = async (directory: string, branch: string) => {
+const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false) => {
   if (!safeBranch(branch)) return { switched: false, message: "base branch name is invalid" }
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
@@ -227,7 +227,7 @@ const switchToBase = async (directory: string, branch: string) => {
     if (!isCleanStatus(status)) return { switched: false, previous: current, message: "local checkout has changes; left it intact" }
     // Branch-only semantics: unlike `checkout`, `switch` never detaches HEAD
     // onto a same-named tag. Verify the landing spot regardless.
-    await exec("git", ["-C", directory, "switch", branch], { timeout: 5_000 })
+    await exec("git", ["-C", directory, "switch", ...(noOverwriteIgnored ? ["--no-overwrite-ignore"] : []), branch], { timeout: 5_000 })
     const landed = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
     if (landed !== branch) return { switched: false, previous: current, message: `local checkout did not land on ${branch}; left it intact` }
     return { switched: true, previous: current }
@@ -253,6 +253,7 @@ const fastForwardBase = async (
   branch: string,
   canonicalize?: (repo: RepoRef) => Promise<RepoRef | undefined>,
   worktreeDirectory?: string,
+  noOverwriteIgnored = false,
 ) => {
   if (!safeBranch(branch)) return { fastForwarded: false, message: "base branch name is invalid" }
   const fetchedRef = `refs/muninn/fast-forward/${process.pid}-${randomUUID()}`
@@ -321,7 +322,7 @@ const fastForwardBase = async (
     const recheckHead = (await exec("git", ["-C", directory, "rev-parse", "HEAD"], { timeout: 5_000 })).stdout.trim()
     if (recheckBranch !== branch || recheckStatus.trim() || recheckHead !== before)
       return { fastForwarded: false, message: "local base changed during fetch; left it unchanged" }
-    await exec("git", ["-C", directory, "merge", "--ff-only", target], { timeout: 10_000 })
+    await exec("git", ["-C", directory, "merge", "--ff-only", ...(noOverwriteIgnored ? ["--no-overwrite-ignore"] : []), target], { timeout: 10_000 })
     return { fastForwarded: true }
   } catch (error) {
     return { fastForwarded: false, message: error instanceof Error ? error.message : String(error) }
@@ -548,13 +549,13 @@ export default Plugin.define({
       resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
       localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
       removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
-      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),
+      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
         const source = sourceFor(input.repo.host)
         const auth = () => source!.auth(ctx)
         return fastForwardBase(input.directory, input.repo, input.baseBranch, async (repo) =>
-          source?.canonicalRepo?.(repo, auth).catch(() => undefined), input.worktreeDirectory,
+          source?.canonicalRepo?.(repo, auth).catch(() => undefined), input.worktreeDirectory, input.noOverwriteIgnored ?? false,
         )
       },
       autoMerge: async (input) => {

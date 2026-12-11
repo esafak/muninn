@@ -1972,14 +1972,18 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!ok) return
         // Revalidate everything the consent was bound to: session, spelling,
         // physical identity, kind, and head. Any drift fails closed.
+        // Repository identity comes from a fresh read, not the periodically
+        // reset meta snapshot; branch/head stay meta-backed (transient nulls
+        // fail closed) since the flows re-verify them against git.
         const live = session()
+        const liveRepo = await ctx.client.rpc(Muninn).repo({ directory: live?.directory ?? directory }).catch(() => undefined)
         const rechecked = cleanupActionFresh({
           confirmed: { sessionID: current.id, directory, physical, repo, branch: pull.headBranch, headSha: pull.headSha },
           current: {
             sessionID: live?.id,
             directory: live?.directory,
             physical: (await resolvePhysical([live?.directory ?? ""])).get(live?.directory ?? "") ?? null,
-            repo: meta.repo,
+            repo: liveRepo?.repo,
             branch: meta.branch,
             headSha: meta.headSha,
           },
@@ -2009,6 +2013,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           record(pull, "branch-delete-failed", "manual", undefined, raw.message)
           ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: raw.message ?? "Local checkout left intact.", variant: "default" })
         }
+        // Refresh after any flow run: success changed the branch (canonical)
+        // or moved the session (worktree); pre-flow gate failures never reach
+        // the flow, so there is nothing stale to repaint for them.
+        if (raw.deleted || session()?.directory !== directory) void refresh({ full: true })
       } finally {
         cleanupInFlight.delete(physical)
       }
@@ -2535,13 +2543,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (explicit) {
         // Explicit-action final gate: re-read live identity after every
         // awaited read above and require strict cleanliness immediately
-        // before the first mutation. The manual flow keeps its tracked-only gate.
+        // before the first mutation. Untracked files veto (a switch carries
+        // them); ignored files do not (the switch and fast-forward below
+        // refuse to overwrite them instead). The manual flow keeps its
+        // tracked-only gate.
         const liveID = session()?.id
         const liveDir = session()?.directory
         const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
         if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
           return fail("session moved during cleanup; left it intact")
-        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
+        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: false })
         if (!strictFinal.eligible)
           return fail(strictFinal.message ?? "local checkout has changes; left it intact")
         // Synchronous re-read after the awaited check: a same-session move
@@ -2549,13 +2560,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
           return fail("session moved during cleanup; left it intact")
       }
-      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch })
+      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true } : {}) })
       if (!switched.switched && switched.previous !== pull.baseBranch)
         return fail(switched.message ?? `could not switch to ${pull.baseBranch}; checkout left intact`)
       parts.push(switched.switched ? `switched to ${pull.baseBranch}` : `already on ${pull.baseBranch}`)
       if (fastForward) {
         fastForwardAttempted = true
-        const update = await fastForwardLocalBase(origin, pull)
+        const update = await fastForwardLocalBase(origin, pull, explicit !== undefined)
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
       branchDeleteAttempted = true
@@ -2746,6 +2757,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const fastForwardLocalBase = async (
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
+    protectIgnored = false,
   ) => {
     const client = ctx.client
     try {
@@ -2758,7 +2770,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!originPhysical) return { fastForwarded: false, message: "could not identify the local base checkout" }
       const located = locateCleanupProject(projects, originPhysical, sessionCanonical)
       if (!located || "unknownRegistration" in located) return { fastForwarded: false, message: "could not identify the local base checkout" }
-      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory }))
+      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory, ...(protectIgnored ? { noOverwriteIgnored: true } : {}) }))
     } catch (error) {
       return { fastForwarded: false, message: `local fast-forward failed: ${error instanceof Error ? error.message : String(error)}` }
     }
