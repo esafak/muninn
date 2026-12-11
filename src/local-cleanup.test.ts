@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -416,5 +416,80 @@ describe("remote selection (renames)", () => {
     expect(selectCanonicalRemote(otherHost, { ...expected, host: "ghe.example" }, new Map([["origin", expected]]))).toBeUndefined()
     expect(isSameRepo({ ...expected, repo: "KOTLIN-TSGEN" }, expected)).toBe(true)
     expect(isSameRepo(stale, expected)).toBe(false)
+  })
+})
+
+describe("cleanupActionAvailable", () => {
+  const repo = { host: "github.com", owner: "acme", repo: "app" }
+  const pull = { state: "merged", headBranch: "feature", headSha: "abc123", repo }
+  const session = { repo, branch: "feature", headSha: "abc123" }
+  test("offers cleanup for a session-owned merged pull request", () => {
+    expect(cleanupActionAvailable({ pull, session, inFlight: false })).toEqual({ available: true })
+  })
+  test("a head-SHA match on another branch is not enough for this action", () => {
+    expect(cleanupActionAvailable({ pull, session: { ...session, branch: "other" }, inFlight: false })).toEqual({
+      available: false,
+      reason: "checkout is not on the pull request branch at the merged head",
+    })
+  })
+  test("withholds the action when the pull request is not merged", () => {
+    for (const state of ["open", "draft", "closed"])
+      expect(cleanupActionAvailable({ pull: { ...pull, state }, session, inFlight: false }).available).toBe(false)
+  })
+  test("withholds the action while one is already in flight", () => {
+    expect(cleanupActionAvailable({ pull, session, inFlight: true })).toEqual({ available: false, reason: "cleanup already in progress" })
+  })
+  test("withholds the action for another repository", () => {
+    expect(cleanupActionAvailable({ pull, session: { ...session, repo: { ...repo, repo: "other" } }, inFlight: false }).available).toBe(false)
+    expect(cleanupActionAvailable({ pull, session: { branch: "feature", headSha: "abc123" }, inFlight: false }).available).toBe(false)
+  })
+  test("withholds the action when the checkout left the pull request branch", () => {
+    expect(cleanupActionAvailable({ pull, session: { ...session, branch: "main", headSha: "def456" }, inFlight: false })).toEqual({
+      available: false,
+      reason: "checkout is not on the pull request branch at the merged head",
+    })
+    expect(cleanupActionAvailable({ pull, session: { ...session, branch: "main", headSha: null }, inFlight: false }).available).toBe(false)
+  })
+})
+
+describe("cleanupActionFresh", () => {
+  const confirmed = { sessionID: "s1", directory: "/work/app", physical: "/real/app", repo: { host: "github.com", owner: "acme", repo: "app" }, branch: "feature", headSha: "abc123" }
+  const current = { ...confirmed }
+  test("a fully matching confirmation is fresh", () => {
+    expect(cleanupActionFresh({ confirmed, current })).toEqual({ fresh: true })
+  })
+  test("any drift fails closed with a specific message", () => {
+    expect(cleanupActionFresh({ confirmed, current: { ...current, sessionID: "s2" } })).toEqual({
+      fresh: false,
+      message: "active session changed; local checkout left intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, directory: "/work/other" } })).toEqual({
+      fresh: false,
+      message: "session moved directories; local checkout left intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, physical: "/real/elsewhere" } })).toEqual({
+      fresh: false,
+      message: "local checkout identity changed; left it intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, physical: null } })).toEqual({
+      fresh: false,
+      message: "local checkout identity changed; left it intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, repo: { ...current.repo, repo: "other" } } })).toEqual({
+      fresh: false,
+      message: "session repository changed; local checkout left intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, branch: "main" } })).toEqual({
+      fresh: false,
+      message: "checkout is no longer on the pull request branch; left it intact",
+    })
+    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: "def456" } })).toEqual({
+      fresh: false,
+      message: "local head changed; left it intact",
+    })
+  })
+  test("an unknown current head fails closed instead of assuming identity", () => {
+    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: null } }).fresh).toBe(false)
+    expect(cleanupActionFresh({ confirmed, current: { ...current, headSha: undefined } }).fresh).toBe(false)
   })
 })
