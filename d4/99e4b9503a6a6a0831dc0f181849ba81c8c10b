@@ -1,0 +1,21 @@
+src/providers/github-merge-response.ts
+  s_cdd5b9e24a5c97::t_ab6e43c08b7393 1-83
+src/providers/github-status.ts
+  s_cdd5b9e24a5c97::t_836008e6b35fe2 1-237
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "d499e4b9503a6a6a0831dc0f181849ba81c8c10b",
+  "prompts": {},
+  "sessions": {
+    "s_cdd5b9e24a5c97": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d997af442ffeN9BtU0Pt4KVqNu",
+        "model": "muse-spark-1.3-contributor"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
