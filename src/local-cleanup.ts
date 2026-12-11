@@ -213,6 +213,85 @@ export const cleanupDecision = (checks: CleanupChecks): { remove: boolean; messa
   return { remove: true }
 }
 
+/** A merged PR considered for the post-merge cleanup action. */
+interface CleanupActionPull {
+  state: string
+  headBranch: string
+  headSha: string
+  repo: { host: string; owner: string; repo: string }
+}
+
+/** The session/candidate state a cleanup offer is evaluated against. */
+interface CleanupActionSession {
+  repo?: { host: string; owner: string; repo: string } | null
+  branch?: string
+  headSha?: string | null
+}
+
+/**
+ * Whether the post-merge cleanup action may be offered for a pull request:
+ * merged, owned by this session (same repo and live branch or head), and no
+ * cleanup already in flight for it. Cheap preconditions only — the cleanup
+ * flows themselves re-verify the checkout, occupancy, and head identity
+ * after confirmation and fail closed.
+ */
+export const cleanupActionAvailable = (args: {
+  pull: CleanupActionPull
+  session?: CleanupActionSession
+  inFlight: boolean
+}): { available: boolean; reason?: string } => {
+  if (args.pull.state !== "merged") return { available: false, reason: "only merged pull requests can be cleaned up" }
+  if (args.inFlight) return { available: false, reason: "cleanup already in progress" }
+  const sessionRepo = args.session?.repo
+  if (!sessionRepo || !isSameRepo(sessionRepo, args.pull.repo))
+    return { available: false, reason: "pull request belongs to another repository" }
+  const branchMatches =
+    args.session?.branch !== undefined && args.session.branch !== "" && args.session.branch === args.pull.headBranch
+  const headMatches =
+    args.session?.headSha !== undefined && args.session.headSha !== null && args.session.headSha === args.pull.headSha
+  // Both must hold: a SHA match on another branch (or an unknown head) is not
+  // enough to offer a destructive action — the flows would reject it anyway.
+  if (!branchMatches || !headMatches)
+    return { available: false, reason: "checkout is not on the pull request branch at the merged head" }
+  return { available: true }
+}
+
+/** Identity captured when the user confirms cleanup, rechecked before acting. */
+interface CleanupActionConfirmation {
+  sessionID: string
+  directory: string
+  /** Physical checkout the consent was bound to — an alias can resolve elsewhere. */
+  physical: string
+  repo: { host: string; owner: string; repo: string }
+}
+
+/**
+ * Freshness of a confirmed cleanup: the session, directory, physical
+ * checkout, and repository must still match. Branch and head are
+ * deliberately excluded: only the final git gate can verify them, and the
+ * refresh-owned values it would compare against can be transiently cleared.
+ * Any drift in identity — or an unverifiable current state — fails closed.
+ */
+export const cleanupActionFresh = (args: {
+  confirmed: CleanupActionConfirmation
+  current: {
+    sessionID?: string
+    directory?: string
+    physical?: string | null
+    repo?: { host: string; owner: string; repo: string } | null
+  }
+}): { fresh: boolean; message?: string } => {
+  if (args.current.sessionID !== args.confirmed.sessionID)
+    return { fresh: false, message: "active session changed; local checkout left intact" }
+  if (args.current.directory !== args.confirmed.directory)
+    return { fresh: false, message: "session moved directories; local checkout left intact" }
+  if (args.current.physical !== args.confirmed.physical)
+    return { fresh: false, message: "local checkout identity changed; left it intact" }
+  if (!args.current.repo || !isSameRepo(args.current.repo, args.confirmed.repo))
+    return { fresh: false, message: "session repository changed; local checkout left intact" }
+  return { fresh: true }
+}
+
 export const cleanupResultMessage = (treeRemoved: boolean, branchDeleted: boolean, detail?: string, sessionMoved = false): string => {
   const moved = sessionMoved ? "session switched to the base checkout; " : ""
   if (treeRemoved && branchDeleted) return `${moved}local tree and branch deleted`

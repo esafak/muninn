@@ -32,6 +32,10 @@ interface HistoryProps {
   canResume: (pull: PullEntity) => boolean
   /** Arms or disarms merge-when-ready (Muninn drives the merge when green). */
   onArm: (pull: PullEntity, enable: boolean) => Promise<void>
+  /** Cleans up the local checkout/branch of a merged PR, after confirmation. */
+  onCleanup: (pull: PullEntity) => Promise<void>
+  /** Whether the post-merge cleanup action is offered for the pull request. */
+  canCleanup: (pull: PullEntity) => boolean
   /** Whether the PR is armed — locally by Muninn, or already on the forge. */
   isArmed: (pull: PullEntity) => boolean
   /** Whether this chain is the pinned pill. */
@@ -53,7 +57,8 @@ interface HistoryProps {
  * click stops it). Every state is icon-only; the full description lives in the
  * label. Nothing renders for merged/closed PRs — except Resume checking,
  * which stays available while this window owns a pending confirmed attempt
- * for the PR, whatever state hydration now reports.
+ * for the PR, whatever state hydration now reports, and Clean up local
+ * branch, offered for session-owned merged PRs.
  */
 export const MergeButton = (props: {
   chain: Chain
@@ -66,6 +71,10 @@ export const MergeButton = (props: {
   onOpen: (url: string) => void
   onMerge: (pull: PullEntity) => Promise<void>
   onArm: (pull: PullEntity, enable: boolean) => Promise<void>
+  /** Cleans up the local checkout/branch of a merged PR, after confirmation. */
+  onCleanup: (pull: PullEntity) => Promise<void>
+  /** Whether the post-merge cleanup action is offered for the pull request. */
+  canCleanup: (pull: PullEntity) => boolean
   /** A confirmed merge attempt from this window is still pending checking:
    * show Resume checking regardless of PR state or merge readiness. */
   resumable?: boolean
@@ -99,6 +108,8 @@ export const MergeButton = (props: {
   const pendingLabel = () => `${mergeWhy(props.chain, props.pull, wait(), approval(), threads())} — click to merge when ready (auto-merge)`
   const readyLabel = "Merge now — method and delete-branch follow the pill menu's choices"
   const resumeLabel = "Resume checking — a merge you confirmed is still being checked on GitHub"
+  const cleanupLabel = () => `Clean up local branch ${props.pull.headBranch}`
+  const cleanupTitle = () => `Clean up the local checkout and branch for merged PR #${props.pull.number}`
   return (
   <Switch>
     <Match when={props.resumable}>
@@ -175,6 +186,19 @@ export const MergeButton = (props: {
         </button>
       </Match>
     </Switch>
+    </Match>
+    <Match when={props.pull.state === "merged" && props.canCleanup(props.pull)}>
+      <button
+        class="mn-merge icon"
+        aria-label={cleanupLabel()}
+        title={cleanupTitle()}
+        onClick={(event) => {
+          event.stopPropagation()
+          void props.onCleanup(props.pull)
+        }}
+      >
+        <CrossGlyph />
+      </button>
     </Match>
   </Switch>
   )
@@ -348,7 +372,7 @@ export const History = (props: HistoryProps) => {
                         {copied() === `p${chain.key}${pull.number}` ? "✓" : `#${pull.number}`}
                       </span>
                       <span class="mn-title" title={pull.title || `#${pull.number}`}>{pull.title || `#${pull.number}`}</span>
-                      <MergeButton chain={chain} pull={pull} isArmed={props.isArmed} onOpen={props.onOpen} waitForAllStatusChecks={props.waitForAllStatusChecks} requireApproval={props.requireApproval} requireResolvedThreads={props.requireResolvedThreads} onMerge={props.onMerge} onArm={props.onArm} resumable={props.canResume(pull)} />
+                      <MergeButton chain={chain} pull={pull} isArmed={props.isArmed} onOpen={props.onOpen} waitForAllStatusChecks={props.waitForAllStatusChecks} requireApproval={props.requireApproval} requireResolvedThreads={props.requireResolvedThreads} onMerge={props.onMerge} onArm={props.onArm} onCleanup={props.onCleanup} canCleanup={props.canCleanup} resumable={props.canResume(pull)} />
                       <Show when={prIndex() === 0}>
                         <PinButton
                           pinned={props.isPinned(chain)}
