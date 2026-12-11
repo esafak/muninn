@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
 import type { CheckoutKind } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -2266,21 +2266,34 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   /** Physical-path resolution for identity comparisons: symlinked session
    * locations and registration spellings resolve server-side so occupancy and
    * locate gates compare the same physical directories git and the host act
-   * on. Unresolved paths keep their raw spelling; the occupancy helper then
-   * fails closed when the origin cannot be located inside the root. */
-  const resolvePhysical = async (paths: readonly string[]): Promise<Map<string, string>> => {
+   * on. Null means unclassifiable and stays distinct from every real path —
+   * callers fail closed on it instead of silently treating it as absent. */
+  const resolvePhysical = async (paths: readonly string[]): Promise<Map<string, string | null>> => {
     const unique = [...new Set(paths)]
     if (unique.length === 0) return new Map()
     const resolved = await ctx.client.rpc(Muninn).resolvePaths({ directories: unique })
-    return new Map(unique.map((path, index) => [path, resolved.paths[index] ?? path]))
+    return new Map(unique.map((path, index) => [path, resolved.paths[index] ?? null]))
   }
-  const physicalSessions = async (sessions: Awaited<ReturnType<typeof sessionsAtWorktree>>) => {
+  /** Sessions at physical locations. A session whose location cannot be
+   * classified but whose raw spelling lies inside the gated root (or the
+   * origin directory) counts as an occupant of the root itself: unknown is
+   * never treated as absent. */
+  const physicalSessions = async (
+    sessions: Awaited<ReturnType<typeof sessionsAtWorktree>>,
+    rootPhysical: string,
+    originDirectory: string,
+  ) => {
     const resolved = await resolvePhysical(sessions.map((item) => item.directory))
-    return sessions.map((item) => ({ ...item, directory: resolved.get(item.directory) ?? item.directory }))
+    return sessions.map((item) => {
+      const directory = resolved.get(item.directory)
+      if (directory) return { ...item, directory }
+      return { ...item, directory: containsPath(rootPhysical, item.directory) || containsPath(originDirectory, item.directory) ? rootPhysical : item.directory }
+    })
   }
   /** Listed projects with physically resolved canonicals and trees, for
-   * locate comparisons against a physical root. A failed tree list stays
-   * undefined (unknown registration), never empty. */
+   * locate comparisons against a physical root. A failed tree list — or a
+   * tree path that cannot be classified — stays undefined (unknown
+   * registration), never empty: unresolved never proves unregistered. */
   const cleanupProjects = async () => {
     const client = ctx.client
     const listed = await Promise.all((await client.project.list()).map(async (project) => ({
@@ -2294,15 +2307,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       ...(sessionCanonical ? [sessionCanonical] : []),
     ])
     const physical = (path: string): string => resolved.get(path) ?? path
+    // First registration wins per physical tree, matching locateCleanupProject's
+    // first-match owner selection: one project's ID never pairs with another's spelling.
+    const registeredSpelling = new Map<string, string>()
+    for (const project of listed)
+      for (const tree of project.trees ?? []) {
+        const key = physical(tree)
+        if (!registeredSpelling.has(key)) registeredSpelling.set(key, tree)
+      }
     return {
       projects: listed.map((project) => ({
         id: project.id,
         canonical: physical(project.canonical),
-        trees: project.trees?.map(physical),
+        trees: project.trees === undefined || project.trees.some((tree) => resolved.get(tree) === null) ? undefined : project.trees.map(physical),
       })),
-      sessionCanonical: sessionCanonical ? physical(sessionCanonical) : undefined,
+      sessionCanonical: sessionCanonical && resolved.get(sessionCanonical) ? physical(sessionCanonical) : undefined,
       // Host removal needs the registered spelling, not the physical one.
-      registeredSpelling: new Map(listed.flatMap((project) => (project.trees ?? []).map((tree) => [physical(tree), tree] as const))),
+      registeredSpelling,
     }
   }
 
@@ -2432,7 +2453,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonical })
       if (!linked.linked || linked.root !== root)
         return { deleted: false, attempted: branchDeleteAttempted, message: "local tree is not a linked worktree of the base checkout; left it intact" }
-      const beforeSessions = await physicalSessions(await sessionsAtWorktree(root))
+      // The move destination must sit outside the tree being removed:
+      // removing the root would delete a nested base checkout with it.
+      if (containsPath(rootPhysical, canonical))
+        return { deleted: false, attempted: branchDeleteAttempted, message: "base checkout is inside the local tree; left it intact" }
+      const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical, directory)
       const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
       if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, message: beforeOccupancy.message }
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha })
@@ -2471,7 +2496,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!moved)
         return { deleted: false, attempted: branchDeleteAttempted, message: "session move is pending or unconfirmed; old worktree left intact" }
       sessionMoved = true
-      const afterSessions = await physicalSessions(await sessionsAtWorktree(root))
+      const afterSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical, directory)
       const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
       if (!afterOccupancy.safe)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }

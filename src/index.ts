@@ -21,6 +21,7 @@ import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
 import { realpathSync } from "node:fs"
+import { basename, dirname, join } from "node:path"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
@@ -88,15 +89,26 @@ const listedWorktrees = async (commonDir: string): Promise<string[]> =>
   parseWorktreeList((await exec("git", ["--git-dir", commonDir, "worktree", "list", "--porcelain", "-z"], { timeout: 5_000 })).stdout)
 /** Physical paths for occupancy/registration identity: symlinks resolved
  * here so an aliased session location cannot hide inside or outside the
- * gated root. Unresolvable paths come back null and fail closed caller-side. */
-const resolvePaths = (directories: readonly string[]): (string | null)[] =>
-  directories.map((directory) => {
+ * gated root. A missing leaf resolves through its nearest existing ancestor
+ * (a session in a deleted subdirectory still classifies inside the root);
+ * null only when no ancestor resolves, and callers fail closed on null. */
+const resolveOnePath = (directory: string): string | null => {
+  if (!directory) return null
+  const suffix: string[] = []
+  let current = directory
+  for (;;) {
     try {
-      return realpathSync(directory)
+      const resolved = realpathSync(current)
+      return suffix.length ? join(resolved, ...suffix) : resolved
     } catch {
-      return null
+      const parent = dirname(current)
+      if (parent === current) return null
+      suffix.unshift(basename(current))
+      current = parent
     }
-  })
+  }
+}
+const resolvePaths = (directories: readonly string[]): (string | null)[] => directories.map(resolveOnePath)
 /** Exact worktree root of a directory, plus whether it is linked to the given
  * canonical checkout (shared git-common-dir, listed, and not the canonical
  * checkout's own root under any spelling). Root resolution is independent of
@@ -107,7 +119,7 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
   if (!root || !canonicalDirectory) return { root: root || null, linked: false }
   try {
     const [commonDir, canonicalCommonDir, canonicalRoot] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory)])
-    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root) return { root, linked: false }
+    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`)) return { root, linked: false }
     return { root, linked: (await listedWorktrees(commonDir)).includes(root) }
   } catch {
     return { root, linked: false }
@@ -134,8 +146,9 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const toplevel = await toplevelOf(directory)
     if (toplevel !== directory)
       return { removed: false, message: "local tree is not the worktree root; left it intact" }
-    if ((await toplevelOf(canonicalDirectory)) === toplevel)
-      return { removed: false, message: "local tree is the canonical checkout; left it intact" }
+    const canonicalRoot = await toplevelOf(canonicalDirectory)
+    if (canonicalRoot === toplevel || canonicalRoot.startsWith(toplevel.endsWith("/") ? toplevel : `${toplevel}/`))
+      return { removed: false, message: "base checkout is the local tree or inside it; left it intact" }
     if (!(await listedWorktrees(commonDir)).includes(toplevel))
       return { removed: false, message: "local tree is not a linked git worktree; left it intact" }
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()

@@ -11,7 +11,7 @@ export type CleanupChecks = {
 export const cleanupSessionMatches = (origin: string, current: string | undefined): boolean => origin === current
 export const sessionMoveConfirmed = (actualDirectory: string | undefined, targetDirectory: string): boolean => actualDirectory === targetDirectory
 
-const containsPath = (parent: string, child: string): boolean => {
+export const containsPath = (parent: string, child: string): boolean => {
   const normalized = parent.replace(/[\\/]+$/, "")
   const prefix = normalized ? `${normalized}/` : "/"
   return child === normalized || child.startsWith(prefix) || (normalized !== "" && child.startsWith(`${normalized}\\`))

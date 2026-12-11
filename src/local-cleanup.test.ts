@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { baseCheckoutDecision, cleanFromCheck, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -209,6 +209,19 @@ describe("locateCheckout", () => {
       { canonical: "/other", trees: ["/shared"] },
     ]
     expect(locateCheckout(conflicting, "/shared")).toBe("worktree")
+  })
+})
+
+describe("containsPath", () => {
+  test("contains the root and nested paths, never siblings or parents", () => {
+    expect(containsPath("/tree", "/tree")).toBe(true)
+    expect(containsPath("/tree", "/tree/sub")).toBe(true)
+    expect(containsPath("/tree", "/tree2")).toBe(false)
+    expect(containsPath("/tree", "/tree2/sub")).toBe(false)
+    expect(containsPath("/tree/sub", "/tree")).toBe(false)
+    // The nested-base-checkout shape: a destination inside the removal root.
+    expect(containsPath("/outer", "/outer/base")).toBe(true)
+    expect(containsPath("/outer/base", "/outer")).toBe(false)
   })
 })
 

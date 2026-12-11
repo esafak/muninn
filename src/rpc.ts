@@ -263,7 +263,7 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
-    /** Resolve directories to their physical paths (symlinks resolved server-side), null where a path cannot be resolved. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal. */
+    /** Resolve directories to their physical paths (symlinks resolved server-side). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null only where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
     resolvePaths: {
       input: z.object({ directories: z.array(z.string()).max(8192) }),
       output: z.object({ paths: z.array(z.string().nullable()) }),
@@ -273,7 +273,7 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), canonicalDirectory: z.string().optional() }),
       output: z.object({ root: z.string().nullable(), linked: z.boolean() }),
     },
-    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies, immediately before removal: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout, listed worktree membership, the expected branch at the expected head SHA, strict cleanliness including ignored files — then a plain (never forced) `git worktree remove`. Trees the host registered are removed through the host API instead. */
+    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies, immediately before removal: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout whose own root is neither this tree nor nested inside it, listed worktree membership, the expected branch at the expected head SHA, strict cleanliness including ignored files — then a plain (never forced) `git worktree remove`. Trees the host registered are removed through the host API instead. */
     removeLocalWorktree: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string() }),
       output: z.object({ removed: z.boolean(), message: z.string().optional() }),
