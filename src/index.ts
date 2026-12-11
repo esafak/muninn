@@ -106,6 +106,7 @@ const resolveOnePath = (directory: string): string | null => {
   // would skip the follow below and reconstruct the alias spelling.
   let current = sep === "\\" ? directory.replace(/[/\\]+$/, "") : directory.replace(/\/+$/, "")
   if (!current) current = sep
+  else if (sep === "\\" && /^[a-zA-Z]:$/.test(current)) current += sep
   let follows = 0
   for (;;) {
     try {
