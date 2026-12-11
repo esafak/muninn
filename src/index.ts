@@ -12,7 +12,7 @@ import { jsonReady, refKey } from "./model"
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { fastForwardDecision, isCleanStatus, selectCanonicalRemote, selectDirectRemote, untrackedFilesArg } from "./local-cleanup"
+import { fastForwardDecision, gitOutputLine, isCleanStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -20,6 +20,7 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
+import { realpathSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
@@ -80,26 +81,77 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
   }
 }
 const commonDirOf = async (directory: string): Promise<string> =>
-  (await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000 })).stdout.trim()
-/** Remove a manually created linked worktree the host never registered. Only
- * the git-verified shape qualifies: same git-common-dir as the canonical
- * checkout, listed by `worktree list`, and strictly clean — then a plain
- * (never forced) `worktree remove`. Runs via `--git-dir` so it works from any
- * cwd once the session has moved out. */
-const removeLocalWorktree = async (directory: string, canonicalDirectory: string) => {
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--path-format=absolute", "--git-common-dir"], { timeout: 5_000 })).stdout)
+const toplevelOf = async (directory: string): Promise<string> =>
+  gitOutputLine((await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 5_000 })).stdout)
+const listedWorktrees = async (commonDir: string): Promise<string[]> =>
+  parseWorktreeList((await exec("git", ["--git-dir", commonDir, "worktree", "list", "--porcelain", "-z"], { timeout: 5_000 })).stdout)
+/** Physical paths for occupancy/registration identity: symlinks resolved
+ * here so an aliased session location cannot hide inside or outside the
+ * gated root. Unresolvable paths come back null and fail closed caller-side. */
+const resolvePaths = (directories: readonly string[]): (string | null)[] =>
+  directories.map((directory) => {
+    try {
+      return realpathSync(directory)
+    } catch {
+      return null
+    }
+  })
+/** Exact worktree root of a directory, plus whether it is linked to the given
+ * canonical checkout (shared git-common-dir, listed, and not the canonical
+ * checkout's own root under any spelling). Root resolution is independent of
+ * the canonical so callers can gate occupancy and registration on the
+ * physical root before any linkage claim is consulted. */
+const localWorktreeInfo = async (directory: string, canonicalDirectory?: string) => {
+  const root = await toplevelOf(directory).catch(() => "")
+  if (!root || !canonicalDirectory) return { root: root || null, linked: false }
   try {
+    const [commonDir, canonicalCommonDir, canonicalRoot] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory)])
+    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root) return { root, linked: false }
+    return { root, linked: (await listedWorktrees(commonDir)).includes(root) }
+  } catch {
+    return { root, linked: false }
+  }
+}
+/** Remove a manually created linked worktree the host never registered. Only
+ * the git-verified shape qualifies, re-checked immediately before removal:
+ * the directory is the exact worktree root (never widened to a root the
+ * caller did not gate), same git-common-dir as the canonical checkout,
+ * listed by `worktree list`, on the expected branch at the expected head
+ * SHA, and clean including ignored files (a plain `worktree remove` would
+ * silently delete ignored files such as a local `.env`). Then a plain
+ * (never forced) removal via `--git-dir`, from any cwd once the session has
+ * moved out. */
+const removeLocalWorktree = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string) => {
+  try {
+    if (!safeBranch(branch))
+      return { removed: false, message: "local branch name is not safe to remove" }
     if (directory === canonicalDirectory)
       return { removed: false, message: "local tree is the canonical checkout; left it intact" }
     const [commonDir, canonicalCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory)])
     if (!commonDir || commonDir !== canonicalCommonDir)
       return { removed: false, message: "local tree is not a linked worktree of the base checkout; left it intact" }
-    const toplevel = (await exec("git", ["-C", directory, "rev-parse", "--show-toplevel"], { timeout: 5_000 })).stdout.trim()
-    const trees = (await exec("git", ["--git-dir", commonDir, "worktree", "list", "--porcelain"], { timeout: 5_000 })).stdout
-    if (!trees.split("\n").some((line) => line === `worktree ${toplevel}`))
+    const toplevel = await toplevelOf(directory)
+    if (toplevel !== directory)
+      return { removed: false, message: "local tree is not the worktree root; left it intact" }
+    if ((await toplevelOf(canonicalDirectory)) === toplevel)
+      return { removed: false, message: "local tree is the canonical checkout; left it intact" }
+    if (!(await listedWorktrees(commonDir)).includes(toplevel))
       return { removed: false, message: "local tree is not a linked git worktree; left it intact" }
+    const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
+    if (current !== branch)
+      return { removed: false, message: "local worktree is not on the PR branch; left it intact" }
+    const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
+    if (head !== expectedHeadSha)
+      return { removed: false, message: "local branch differs from the merged PR head; left it intact" }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status))
       return { removed: false, message: "local worktree has changes; left it intact" }
+    // Explicit untracked mode: a repo config of status.showUntrackedFiles=no
+    // must not hide ignored files from this gate.
+    const ignored = (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=all"], { timeout: 5_000 })).stdout
+    if (!isCleanStatus(ignored))
+      return { removed: false, message: "local worktree has ignored files; left it intact" }
     await exec("git", ["--git-dir", commonDir, "worktree", "remove", "--", toplevel], { timeout: 30_000 })
     return { removed: true }
   } catch (error) {
@@ -145,10 +197,18 @@ const fastForwardBase = async (
   expectedRepo: RepoRef,
   branch: string,
   canonicalize?: (repo: RepoRef) => Promise<RepoRef | undefined>,
+  worktreeDirectory?: string,
 ) => {
   if (!safeBranch(branch)) return { fastForwarded: false, message: "base branch name is invalid" }
   const fetchedRef = `refs/muninn/fast-forward/${process.pid}-${randomUUID()}`
   try {
+    // A same-remote clone shares the forge remote but not the git store:
+    // never fast-forward one clone's canonical for another clone's tree.
+    if (worktreeDirectory) {
+      const [commonDir, worktreeCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(worktreeDirectory)])
+      if (!commonDir || commonDir !== worktreeCommonDir)
+        return { fastForwarded: false, message: "local tree is not linked to the base checkout; left it unchanged" }
+    }
     const remotes = (await exec("git", ["-C", directory, "remote"], { timeout: 5_000 })).stdout.trim().split(/\s+/).filter(Boolean)
     const candidates = await Promise.all(
       remotes.map(async (name) => {
@@ -430,14 +490,16 @@ export default Plugin.define({
       },
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false),
       deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
-      removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory),
+      resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
+      localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
+      removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
         const source = sourceFor(input.repo.host)
         const auth = () => source!.auth(ctx)
         return fastForwardBase(input.directory, input.repo, input.baseBranch, async (repo) =>
-          source?.canonicalRepo?.(repo, auth).catch(() => undefined),
+          source?.canonicalRepo?.(repo, auth).catch(() => undefined), input.worktreeDirectory,
         )
       },
       autoMerge: async (input) => {

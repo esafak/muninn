@@ -263,9 +263,19 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
-    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies the tree shares the canonical checkout's git-common-dir, is a listed linked worktree, and is strictly clean before `git worktree remove` (never forced). Trees the host registered are removed through the host API instead. */
+    /** Resolve directories to their physical paths (symlinks resolved server-side), null where a path cannot be resolved. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal. */
+    resolvePaths: {
+      input: z.object({ directories: z.array(z.string()).max(8192) }),
+      output: z.object({ paths: z.array(z.string().nullable()) }),
+    },
+    /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. */
+    localWorktreeInfo: {
+      input: z.object({ directory: z.string(), canonicalDirectory: z.string().optional() }),
+      output: z.object({ root: z.string().nullable(), linked: z.boolean() }),
+    },
+    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies, immediately before removal: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout, listed worktree membership, the expected branch at the expected head SHA, strict cleanliness including ignored files — then a plain (never forced) `git worktree remove`. Trees the host registered are removed through the host API instead. */
     removeLocalWorktree: {
-      input: z.object({ directory: z.string(), canonicalDirectory: z.string() }),
+      input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string() }),
       output: z.object({ removed: z.boolean(), message: z.string().optional() }),
     },
     /** Switch a clean canonical checkout to its base branch after a merge. */
@@ -278,9 +288,9 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string() }),
       output: z.object({ clean: z.boolean(), message: z.string().optional() }),
     },
-    /** Fast-forward a clean local base checkout to its forge's base branch. */
+    /** Fast-forward a clean local base checkout to its forge's base branch. When `worktreeDirectory` is given, the server first verifies it shares the base checkout's git-common-dir, so a same-remote clone's canonical is never updated for another clone's tree. */
     fastForwardBase: {
-      input: z.object({ directory: z.string(), repo: RepoRef, baseBranch: z.string() }),
+      input: z.object({ directory: z.string(), repo: RepoRef, baseBranch: z.string(), worktreeDirectory: z.string().optional() }),
       output: z.object({ fastForwarded: z.boolean(), message: z.string().optional() }),
     },
     /** One-shot decision-model judge over enriched candidates. Heuristic survivors

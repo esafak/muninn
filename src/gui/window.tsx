@@ -2263,6 +2263,49 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     return lists.flat()
   }
 
+  /** Physical-path resolution for identity comparisons: symlinked session
+   * locations and registration spellings resolve server-side so occupancy and
+   * locate gates compare the same physical directories git and the host act
+   * on. Unresolved paths keep their raw spelling; the occupancy helper then
+   * fails closed when the origin cannot be located inside the root. */
+  const resolvePhysical = async (paths: readonly string[]): Promise<Map<string, string>> => {
+    const unique = [...new Set(paths)]
+    if (unique.length === 0) return new Map()
+    const resolved = await ctx.client.rpc(Muninn).resolvePaths({ directories: unique })
+    return new Map(unique.map((path, index) => [path, resolved.paths[index] ?? path]))
+  }
+  const physicalSessions = async (sessions: Awaited<ReturnType<typeof sessionsAtWorktree>>) => {
+    const resolved = await resolvePhysical(sessions.map((item) => item.directory))
+    return sessions.map((item) => ({ ...item, directory: resolved.get(item.directory) ?? item.directory }))
+  }
+  /** Listed projects with physically resolved canonicals and trees, for
+   * locate comparisons against a physical root. A failed tree list stays
+   * undefined (unknown registration), never empty. */
+  const cleanupProjects = async () => {
+    const client = ctx.client
+    const listed = await Promise.all((await client.project.list()).map(async (project) => ({
+      id: project.id,
+      canonical: project.canonical,
+      trees: await client.worktree.list({ projectID: project.id }).then((trees) => trees.map((tree) => tree.directory)).catch(() => undefined),
+    })))
+    const sessionCanonical = session()?.project?.worktree
+    const resolved = await resolvePhysical([
+      ...listed.flatMap((project) => [project.canonical, ...(project.trees ?? [])]),
+      ...(sessionCanonical ? [sessionCanonical] : []),
+    ])
+    const physical = (path: string): string => resolved.get(path) ?? path
+    return {
+      projects: listed.map((project) => ({
+        id: project.id,
+        canonical: physical(project.canonical),
+        trees: project.trees?.map(physical),
+      })),
+      sessionCanonical: sessionCanonical ? physical(sessionCanonical) : undefined,
+      // Host removal needs the registered spelling, not the physical one.
+      registeredSpelling: new Map(listed.flatMap((project) => (project.trees ?? []).map((tree) => [physical(tree), tree] as const))),
+    }
+  }
+
   /** Whether the session directory is a linked worktree, a project canonical
    * checkout, or outside managed checkouts. Never throws: unknowns route to
    * the worktree cleanup path, which reports its own errors. */
@@ -2362,23 +2405,37 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const sameRepo = !!origin.repo && repoKey(origin.repo) === repoKey(pull.repo)
       if (!sameRepo)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
+      // Resolve the physical worktree root first: occupancy, registration,
+      // and removal all gate on the exact tree git would remove — never a
+      // subdirectory spelling narrower than the root.
+      const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory })
+      if (!rootInfo.root)
+        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree root could not be resolved; left it intact" }
+      const root = rootInfo.root
+      const rootPhysical = (await resolvePhysical([root])).get(root) ?? root
       // The owning project: the host-registered tree owner when listed, else
       // the session's own project for a manually created git worktree (the
       // `git worktree add` + session-move workflow), whose canonical the
-      // session moves to and whose tree git itself removes below.
-      const projects = await Promise.all((await client.project.list()).map(async (project) => ({
-        id: project.id,
-        canonical: project.canonical,
-        trees: (await client.worktree.list({ projectID: project.id }).catch(() => [])).map((tree) => tree.directory),
-      })))
-      const located = locateCleanupProject(projects, directory, session()?.project?.worktree)
+      // session moves to and whose tree git itself removes below. A failed
+      // registration list stays unknown (undefined trees) and fails closed
+      // in locateCleanupProject instead of proving non-registration.
+      const { projects, sessionCanonical, registeredSpelling } = await cleanupProjects()
+      const located = locateCleanupProject(projects, rootPhysical, sessionCanonical)
       if (!located)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
+      if ("unknownRegistration" in located)
+        return { deleted: false, attempted: branchDeleteAttempted, message: "worktree registration could not be confirmed; local tree left intact" }
       const canonical = located.canonical
-      const beforeSessions = await sessionsAtWorktree(directory)
-      const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, directory, false)
+      // Linkage to the canonical checkout is proven before any side effect
+      // (the session move): two clones can share a forge remote but not a
+      // git store, so remote equality alone never suffices.
+      const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonical })
+      if (!linked.linked || linked.root !== root)
+        return { deleted: false, attempted: branchDeleteAttempted, message: "local tree is not a linked worktree of the base checkout; left it intact" }
+      const beforeSessions = await physicalSessions(await sessionsAtWorktree(root))
+      const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
       if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, message: beforeOccupancy.message }
-      const check = await client.rpc(Muninn).checkLocalWorktree({ directory, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha })
       // Located above either as the registered owner or as the session's own
       // project; the manual-tree path re-verifies git linkage at removal.
       const decision = cleanupDecision({
@@ -2394,7 +2451,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const base = await client.vcs.get({ location: { directory: canonical } }).catch(() => undefined)
       const baseClean = await client.rpc(Muninn).checkClean({ directory: canonical }).catch(() => undefined)
       const baseDecision = baseCheckoutDecision({
-        differentTree: canonical !== directory,
+        differentTree: canonical !== rootPhysical,
         onBaseBranch: base?.data.branch?.current === pull.baseBranch,
         clean: cleanFromCheck(baseClean),
         cleanMessage: baseClean?.message,
@@ -2414,16 +2471,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!moved)
         return { deleted: false, attempted: branchDeleteAttempted, message: "session move is pending or unconfirmed; old worktree left intact" }
       sessionMoved = true
-      const afterSessions = await sessionsAtWorktree(directory)
-      const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, directory, true)
+      const afterSessions = await physicalSessions(await sessionsAtWorktree(root))
+      const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
       if (!afterOccupancy.safe)
         return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
       if (located.registered) {
-        await client.worktree.remove({ projectID: located.id, directory, force: false })
+        await client.worktree.remove({ projectID: located.id, directory: registeredSpelling.get(rootPhysical) ?? root, force: false })
       } else {
         // Manually created tree: the host has no record to remove, so git
-        // removes it after re-verifying common-dir linkage and cleanliness.
-        const removal = await client.rpc(Muninn).removeLocalWorktree({ directory, canonicalDirectory: canonical })
+        // removes it after re-verifying linkage, branch/head, and cleanliness
+        // (including ignored files) server-side, immediately before removal.
+        const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
         if (!removal.removed)
           return { deleted: false, attempted: branchDeleteAttempted, message: cleanupResultMessage(false, false, removal.message ?? "manual worktree could not be removed", sessionMoved) }
       }
@@ -2459,14 +2517,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return { fastForwarded: false, message: "active session changed; local base left unchanged" }
       if (!origin.repo || repoKey(origin.repo) !== repoKey(pull.repo))
         return { fastForwarded: false, message: "PR belongs to another repository; local base left unchanged" }
-      const projects = await Promise.all((await client.project.list()).map(async (project) => ({
-        id: project.id,
-        canonical: project.canonical,
-        trees: (await client.worktree.list({ projectID: project.id }).catch(() => [])).map((tree) => tree.directory),
-      })))
-      const located = locateCleanupProject(projects, origin.directory, session()?.project?.worktree)
-      if (!located) return { fastForwarded: false, message: "could not identify the local base checkout" }
-      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch }))
+      const { projects, sessionCanonical } = await cleanupProjects()
+      const originPhysical = (await resolvePhysical([origin.directory])).get(origin.directory) ?? origin.directory
+      const located = locateCleanupProject(projects, originPhysical, sessionCanonical)
+      if (!located || "unknownRegistration" in located) return { fastForwarded: false, message: "could not identify the local base checkout" }
+      return safeFastForward(client.rpc(Muninn).fastForwardBase({ directory: located.canonical, repo: pull.repo, baseBranch: pull.baseBranch, worktreeDirectory: origin.directory }))
     } catch (error) {
       return { fastForwarded: false, message: `local fast-forward failed: ${error instanceof Error ? error.message : String(error)}` }
     }
