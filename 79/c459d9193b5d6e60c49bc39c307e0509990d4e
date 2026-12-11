@@ -1,0 +1,63 @@
+src/armed-scheduler.ts
+  s_cdd5b9e24a5c97::t_4ec44f7d69d50e 36
+src/armed-store.ts
+  s_cdd5b9e24a5c97::t_e4760faf49b69e 20,28,34,234
+src/candidates/cache.ts
+  s_cdd5b9e24a5c97::t_9eac4c124a124f 58
+src/candidates/created.ts
+  s_cdd5b9e24a5c97::t_80847112544a34 150
+src/candidates/filtering.ts
+  s_cdd5b9e24a5c97::t_7d770efcb16726 8
+src/candidates/heuristic.ts
+  s_cdd5b9e24a5c97::t_0c633ae4dde076 87
+src/candidates/model-id.ts
+  s_cdd5b9e24a5c97::t_341846ee80955b 13
+src/candidates/server-judge.ts
+  s_cdd5b9e24a5c97::t_20ba0ea0bd27de 20,27,38,43,88,93,121,123,169,205
+src/candidates/types.ts
+  s_cdd5b9e24a5c97::t_141a88d96cab87 31,52,61,66,73
+src/extract.ts
+  s_cdd5b9e24a5c97::t_123b9a5fcacff9 74,210,246,350,569,721
+src/gui/audit-title.ts
+  s_cdd5b9e24a5c97::t_03fb106255c67d 4
+src/gui/history.tsx
+  s_cdd5b9e24a5c97::t_55a000f3710064 14
+src/gui/hydration-policy.ts
+  s_cdd5b9e24a5c97::t_cf944177160a43 329
+src/gui/marks.tsx
+  s_cdd5b9e24a5c97::t_23108826a4a89a 21
+src/gui/pill-status.ts
+  s_cdd5b9e24a5c97::t_fa716ea8d4a1eb 4
+src/gui/pill-view.ts
+  s_cdd5b9e24a5c97::t_e5bc24cb280364 6,11
+src/gui/provider-options.ts
+  s_cdd5b9e24a5c97::t_dd6a5efe6a2e87 10,15
+src/local-cleanup.ts
+  s_cdd5b9e24a5c97::t_34631f390264b9 1,143
+src/providers/decision-catalog.ts
+  s_cdd5b9e24a5c97::t_a7bb3d5e8f9629 25
+src/providers/github.ts
+  s_cdd5b9e24a5c97::t_8a997b75ac005d 290
+src/providers/lexicon.ts
+  s_cdd5b9e24a5c97::t_2008beb4f1fa4b 10,26
+src/remote.ts
+  s_cdd5b9e24a5c97::t_3f19bbde5e699f 11
+src/telemetry.ts
+  s_cdd5b9e24a5c97::t_4da397a8a6f435 32-33,66,78,84,95,111,181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "79c459d9193b5d6e60c49bc39c307e0509990d4e",
+  "prompts": {},
+  "sessions": {
+    "s_cdd5b9e24a5c97": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d997af442ffeN9BtU0Pt4KVqNu",
+        "model": "muse-spark-1.3-contributor"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
