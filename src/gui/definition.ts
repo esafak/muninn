@@ -104,7 +104,10 @@ export const definition = Plugin.define({
         retentionDays: Schema.Number,
         debugMode: Schema.Boolean,
         mergeMethod: Schema.Literals(["squash", "merge", "rebase"]),
-        /** Clean up the local OpenCode worktree and branch after a successful merge. */
+        /** Clean up the local OpenCode worktree and branch after a successful
+         * merge, including merges that landed outside Muninn's dialog (the
+         * forge deletes the remote head branch itself; this governs the
+         * local tree and branch). */
         deleteBranch: Schema.Boolean,
         /** Fast-forward the clean local base checkout after a successful merge. */
         fastForwardBase: Schema.optional(Schema.Boolean),
@@ -178,6 +181,24 @@ export const definition = Plugin.define({
       }),
       {},
     ),
+    /** Pull requests whose local cleanup the user declined at a confirmation
+     * (merge dialog with delete-branch off, or a cancelled Clean up dialog),
+     * keyed by PR and merged head. Durable and separate from the refresh
+     * loop's bounded attempt ledger so a decline survives queued merges,
+     * resumed attempts, and window reloads: automatic cleanup must never
+     * override a decline, however the merge eventually lands. */
+    declinedCleanups: Store.global(
+      Schema.Struct({
+        entries: Schema.Array(
+          Schema.Struct({
+            repo: Repo,
+            number: Schema.Number,
+            headSha: Schema.String,
+          }),
+        ),
+      }),
+      { entries: [] },
+    ),
   },
   i18n: {
     en: {
@@ -212,7 +233,7 @@ export const definition = Plugin.define({
       "settings.mergeMethod": "Merge method",
       "settings.mergeMethod.description": "How Muninn merges: squash, merge commit, or rebase.",
       "settings.deleteBranch": "Delete branch after merge",
-      "settings.deleteBranch.description": "Delete the clean local tree and branch after a successful merge.",
+      "settings.deleteBranch.description": "Delete the clean local tree and branch after a successful merge, including merges that landed outside Muninn's dialog.",
       "settings.fastForwardBase": "Fast-forward clean base",
       "settings.fastForwardBase.description": "Fast-forward the clean local base checkout after a successful merge, when safe.",
       "settings.section.decisionModels": "Decision models",

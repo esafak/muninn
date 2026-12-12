@@ -5,7 +5,7 @@
  */
 
 import type { Credential, Plugin } from "@opencode/plugin"
-import type { AutoMergeMethod, Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
+import type { Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
 import type { Auth, Hydration, MergeMethod, MergeOptions, MergeResult, MergeSettings, SourceProvider } from "./types"
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
@@ -1591,6 +1591,10 @@ export const github: SourceProvider = {
     if (!submitted.pending) return submitted
     const mine = submitted.external !== true && submitted.attemptId === attemptId
     return pollAsyncMerge(repo, number, submitted.uuid, expectedHeadSha, auth, mine)
+  },
+  retainedAttempt: (repo, number, attemptId, expectedHeadSha) => {
+    const retained = retainedAsyncMerges.get(retainedMergeKey(repo, number))
+    return retained?.attemptId === attemptId && retained.expectedHeadSha === expectedHeadSha
   },
 
   /** Arms or disarms auto-merge — merge when CI is green and required reviews pass.

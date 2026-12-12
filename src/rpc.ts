@@ -225,6 +225,14 @@ export const Muninn = Rpc.define({
         confirmedStack: z.array(z.number()).optional(),
         attemptId: z.string().optional(),
         resumeOnly: z.boolean().optional(),
+        /** Acknowledged gate-policy revision and content the caller confirmed
+         * under. A fresh submission is refused unless the committed policy
+         * still matches exactly — a pending or failed settings write must
+         * never let a merge through under weaker gates than the user saw. */
+        policyRev: z.number().optional(),
+        waitForAllStatusChecks: z.boolean().optional(),
+        requireApproval: z.boolean().optional(),
+        requireResolvedThreads: z.boolean().optional(),
         trace: Trace.optional(),
       }),
       output: z.object({
@@ -244,6 +252,10 @@ export const Muninn = Rpc.define({
         stackConsentRequired: z.boolean().optional(),
         outcomeUnknown: z.boolean().optional(),
         attemptGone: z.boolean().optional(),
+        /** The server refused a fresh submit because the committed gate
+         * policy no longer matches the confirmed revision/content. Local
+         * to the policy publisher — never a forge merge failure. */
+        policyChanged: z.boolean().optional(),
         unavailable: Unavailable.optional(),
       }),
     },

@@ -8,7 +8,7 @@
 import { Credential, Plugin } from "@opencode/plugin"
 import { github, RateLimitError, unavailable } from "./providers/github"
 import type { PullEntity, Ref, RepoRef, RunEntity } from "./model"
-import { jsonReady, refKey } from "./model"
+import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKey } from "./model"
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
@@ -526,12 +526,77 @@ export default Plugin.define({
         const source = sourceFor(repo.host)
         if (!source) return { merged: false, message: `no provider for ${repo.host}` }
         const key = `${repo.host.toLowerCase()}/${repo.owner.toLowerCase()}/${repo.repo.toLowerCase()}#${input.number}`
+        const auth = () => source.auth(ctx)
+        // A fresh submission re-reads its evidence here, under the committed
+        // gate policy, and binds the submit to that read's generation —
+        // the same fresh-evidence discipline armed writes already had. The
+        // GUI's display entities may carry same-head evidence forward
+        // across a throttled read for the pill's sake; that carry must
+        // never authorize the write itself. The submission must also name
+        // the acknowledged policy revision it was confirmed under: a
+        // settings write that is still pending (or failed) leaves the
+        // committed policy weaker than the one on screen, and reading that
+        // weaker policy here would silently downgrade the gates. Two
+        // cases skip the gate because they submit nothing new: a
+        // resume-only call, and a transport-recovered retry whose attempt
+        // the provider still retains (its PUT already landed under the
+        // original confirmation; the provider enforces ownership).
+        const retained = !input.resumeOnly && input.attemptId !== undefined &&
+          source.retainedAttempt?.(repo, input.number, input.attemptId, input.expectedHeadSha) === true
+        if (!input.resumeOnly && !retained) {
+          // Serialize the final policy check, evidence read, and submission
+          // against policy writes (the armed dispatch discipline): a
+          // stricter policy committing mid-flight must not be outrun by a
+          // submit that checked a weaker one moments earlier. Submit-only
+          // under the lock; a pending result is returned for the caller's
+          // resume loop to poll after the lock releases.
+          return withPolicyLock(async () => {
+            const state = await readPolicyState(ctx).catch(() => undefined)
+            if (!state) return { merged: false, message: "gate policy unavailable; merge not submitted" }
+            if (!state.stored) return { merged: false, message: "gate policy not yet confirmed; merge not submitted" }
+            const policy = state.policy
+            const policyMatches =
+              input.policyRev === policy.rev &&
+              (input.waitForAllStatusChecks === undefined || input.waitForAllStatusChecks === policy.waitForAllStatusChecks) &&
+              (input.requireApproval === undefined || input.requireApproval === policy.requireApproval) &&
+              (input.requireResolvedThreads === undefined || input.requireResolvedThreads === policy.requireResolvedThreads)
+            if (!policyMatches) return { merged: false, policyChanged: true, message: "gate policy changed since this merge was confirmed; retry merging" }
+            const discovered = await source.discoverRunIds(repo, input.expectedHeadSha, auth).catch(() => undefined)
+            if (!discovered?.complete)
+              return discovered?.unavailable
+                ? { merged: false, unavailable: discovered.unavailable }
+                : { merged: false, message: "could not confirm the checks on this head; merge not submitted" }
+            const evidence = await source.mergeEvidence(repo, input.number, discovered.runIds, auth, policy.requireResolvedThreads).catch(() => undefined)
+            if (!evidence) return { merged: false, message: "could not confirm the merge requirements; merge not submitted" }
+            if (evidence.unavailable) return { merged: false, unavailable: evidence.unavailable }
+            if (!evidence.pull || evidence.pull.headSha !== input.expectedHeadSha)
+              return { merged: false, headChanged: true, message: "the pull request head changed; refresh before merging" }
+            const pull = evidence.pull
+            const ready = mergeReadyEvidence(pull, evidence.runs, policy.waitForAllStatusChecks, policy.requireApproval, policy.requireResolvedThreads)
+            if (!mergeEvidenceSufficient(evidence.missingRunIds, ready)) {
+              const chain = { key: "manual-gate", prs: [pull], issues: [], runs: evidence.runs, updatedAt: pull.updatedAt }
+              return { merged: false, message: `merge requirements are not met: ${mergeWhy(chain, pull, policy.waitForAllStatusChecks, policy.requireApproval, policy.requireResolvedThreads)}` }
+            }
+            const generation = evidence.generation
+            const beforePut = (current: number): boolean => current === generation
+            return coordinateMerge(key, input.expectedHeadSha, () =>
+              source.submitMerge(repo, input.number, input.method, input.expectedHeadSha, auth, beforePut, {
+                confirmedStackNumbers: input.confirmedStack,
+                origin: "manual",
+                attemptId: input.attemptId,
+              }),
+            )
+          })
+        }
+        // Resume-only and retained-recovery calls submit nothing new: force
+        // resumeOnly so a retained entry that vanished mid-flight resolves
+        // attempt-gone instead of falling through to an ungated PUT.
         return coordinateMerge(key, input.expectedHeadSha, () =>
-          source.merge(repo, input.number, input.method, input.expectedHeadSha, () => source.auth(ctx), undefined, {
+          source.merge(repo, input.number, input.method, input.expectedHeadSha, auth, undefined, {
             confirmedStackNumbers: input.confirmedStack,
             origin: "manual",
             attemptId: input.attemptId,
-            resumeOnly: input.resumeOnly,
+            resumeOnly: true,
           }),
         )
       }),
