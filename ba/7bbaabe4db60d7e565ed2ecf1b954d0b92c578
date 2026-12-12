@@ -1,0 +1,14 @@
+src/gui/window.tsx
+  h_ea91e2db23540f 2471-2477,2483-2485,2534-2538
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "ba7bbaabe4db60d7e565ed2ecf1b954d0b92c578",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
