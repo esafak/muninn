@@ -252,6 +252,10 @@ export const Muninn = Rpc.define({
         stackConsentRequired: z.boolean().optional(),
         outcomeUnknown: z.boolean().optional(),
         attemptGone: z.boolean().optional(),
+        /** The server refused a fresh submit because the committed gate
+         * policy no longer matches the confirmed revision/content. Local
+         * to the policy publisher — never a forge merge failure. */
+        policyChanged: z.boolean().optional(),
         unavailable: Unavailable.optional(),
       }),
     },

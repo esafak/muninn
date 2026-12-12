@@ -1586,7 +1586,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const client = ctx.client
     if (!origin.sessionID || !client) return "transport"
     const deleteBranch = choices.deleteBranch
-    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
+    let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; policyChanged?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
       result = await client.rpc(Muninn).merge({
         directory: origin.directory,
@@ -1652,12 +1652,27 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           })
         return "quota"
       }
+      if (result.policyChanged) {
+        // Local policy drift, not a forge failure: acknowledge the server's
+        // committed revision (read-only reconcile) so the next attempt
+        // binds to it, and never record a merge-failed entry for it.
+        if (via === "manual")
+          ctx.toast.show({ title: `PR #${pull.number} not merged`, description: result.message ?? "Gate settings changed; retry merging.", variant: "error" })
+        await reconcilePolicy()
+        return "failed"
+      }
       if (result.inFlight || result.pending) {
         // Bare pending (accepted, not yet polled — the submit-only manual
         // path returns this) is the same non-terminal state as in-flight:
-        // owned only when this response carries our attemptId.
+        // owned only when this response carries our attemptId. On the very
+        // first dispatch that reply means *just submitted by this click*,
+        // so acknowledge it as such instead of claiming it was already
+        // in progress.
+        const justSubmitted = result.pending === true && result.inFlight !== true && result.attemptId === attemptId && !resumeOnly
         if (via === "manual" && !suppressInFlightToast)
-          ctx.toast.show({ title: `PR #${pull.number} merge already in progress`, description: result.message ?? "GitHub is merging this pull request in the background; Muninn will keep checking.", variant: "default" })
+          ctx.toast.show(justSubmitted
+            ? { title: `PR #${pull.number} merge submitted`, description: result.message ?? "GitHub is processing this pull request; Muninn will keep checking.", variant: "default" as const }
+            : { title: `PR #${pull.number} merge already in progress`, description: result.message ?? "GitHub is merging this pull request in the background; Muninn will keep checking.", variant: "default" as const })
         // Owned only when THIS response confirms it (attemptId carried):
         // a metadata-free coordinator-busy reply is not ours to resume,
         // even if an earlier response stored a claim for this attempt.
@@ -2429,6 +2444,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   let publishedRev = 0
   let desiredPolicy: ArmPolicyInput | undefined
   let policyWrite: Promise<void> | undefined
+  /** Incremented whenever a publisher write starts; reconcile reads that
+   * straddle a write are discarded so a delayed read can never overwrite a
+   * newer acknowledgement. */
+  let policyWriteSeq = 0
   let policyRetry: ReturnType<typeof setTimeout> | undefined
   let policyAttempts = 0
   let policyDisposed = false
@@ -2449,10 +2468,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * the read, never replays a stale local snapshot. */
   const reconcilePolicy = async (): Promise<void> => {
     if (policyDisposed) return
+    // Never read around an active publisher write: defer, and discard any
+    // read a write started during (its result may predate the write).
+    if (policyWrite) {
+      scheduleReconcile()
+      return
+    }
     const client = ctx.client
     if (!client) return
+    const writeSeqAtStart = policyWriteSeq
     const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
     if (policyDisposed) return
+    if (policyWriteSeq !== writeSeqAtStart) {
+      scheduleReconcile()
+      return
+    }
     if (!server) {
       scheduleReconcile()
       return
@@ -2500,6 +2530,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (!force && JSON.stringify(policy) === publishedPolicy && !policyWrite) return
     desiredPolicy = policy
     if (policyWrite) return
+    policyWriteSeq++
     policyWrite = (async () => {
       for (;;) {
         const next = desiredPolicy

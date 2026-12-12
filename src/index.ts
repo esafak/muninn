@@ -560,7 +560,7 @@ export default Plugin.define({
               (input.waitForAllStatusChecks === undefined || input.waitForAllStatusChecks === policy.waitForAllStatusChecks) &&
               (input.requireApproval === undefined || input.requireApproval === policy.requireApproval) &&
               (input.requireResolvedThreads === undefined || input.requireResolvedThreads === policy.requireResolvedThreads)
-            if (!policyMatches) return { merged: false, message: "gate policy changed since this merge was confirmed; retry merging" }
+            if (!policyMatches) return { merged: false, policyChanged: true, message: "gate policy changed since this merge was confirmed; retry merging" }
             const discovered = await source.discoverRunIds(repo, input.expectedHeadSha, auth).catch(() => undefined)
             if (!discovered?.complete)
               return discovered?.unavailable
