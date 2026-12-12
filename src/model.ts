@@ -25,7 +25,7 @@ export type MergeState = "ready" | "pending" | "blocked" | "conflict"
 /** Review outcome, latest review per reviewer. null = no reviews or not fetched. */
 export type ReviewState = "approved" | "changes_requested" | "pending"
 
-export type AutoMergeMethod = "merge" | "squash" | "rebase"
+type AutoMergeMethod = "merge" | "squash" | "rebase"
 
 /** CI run states, the only thing a run row shows. */
 export type RunStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled"
@@ -771,15 +771,76 @@ export const chainTone = (chain: Chain, waitForAllStatusChecks = true, requireAp
   if (relevantRuns.some((run) => run.status === "failed")) return "danger"
   if (lead?.mergeState === "conflict" || lead?.reviewState === "changes_requested") return "danger"
   if (lead?.state === "open" && lead.mergeState === "blocked") return "danger"
+  // Readiness outranks the in-flight warnings below: `mergeReady` already
+  // weighs a queued/running run and a pending forge merge state against a
+  // fully green snapshot for this exact head, so when it passes the snapshot
+  // has superseded the stale run/pending state. Checking those warnings
+  // first kept passing PRs amber (and the pill on its exclamation glyph)
+  // while the sidebar glyph and the merge button already read ready.
+  if (lead?.state === "open" && mergeReady(chain, lead, waitForAllStatusChecks, requireApproval, requireResolvedThreads)) return "success"
   if (relevantRuns.some((run) => run.status === "running" || run.status === "queued")) return "warning"
   if (lead?.state === "open" && lead.mergeState === "pending") return "warning"
-  if (lead?.state === "open" && mergeReady(chain, lead, waitForAllStatusChecks, requireApproval, requireResolvedThreads)) return "success"
   if (lead?.state === "merged") return "success"
   if (chain.prs.length === 0 && relevantRuns.some((run) => run.status === "succeeded")) return "success"
   // Open/draft work with no evidence yet (unknown merge state, no current
   // runs, unavailable snapshots) is still waiting — amber, never undefined.
   if (lead?.state === "open" || lead?.state === "draft") return "warning"
   return undefined
+}
+
+/**
+ * Carry same-head PR evidence forward when a fresh hydrate omits it.
+ *
+ * A provider only sets `unresolvedThreads` after a successful thread read,
+ * only marks a review history complete after a successful load, and only
+ * reports an available status snapshot after a successful check read — so
+ * an omission (threads absent, incomplete reviews with no review read at
+ * all, an unavailable snapshot) means "this round could not tell", not
+ * "the evidence regressed". Without this, one throttled round erases a
+ * known thread count / review verdict / green snapshot collected seconds
+ * earlier and every fail-closed gate flips the pill back to amber until
+ * the next successful read. Authorization never rides on the preserved
+ * values: armed merges re-read fresh evidence server-side and manual
+ * merges recheck before submitting.
+ *
+ * Same head only, and only forward: a fresh successful read (including a
+ * new thread count, a partial review history that found a verdict, or an
+ * available snapshot) always wins over the carried one.
+ */
+const samePrHead = (previous: PullEntity, next: PullEntity): boolean =>
+  repoKey(previous.repo) === repoKey(next.repo) && previous.number === next.number &&
+  previous.headSha === next.headSha && next.state === "open"
+
+/** Which evidence fields the fresh read omitted but the previous read knew. */
+const carriedEvidenceFields = (previous: PullEntity, next: PullEntity) => ({
+  threads: next.unresolvedThreads === undefined && previous.unresolvedThreads !== undefined,
+  reviews:
+    next.reviewsIncomplete === true && previous.reviewsIncomplete !== true &&
+    (next.reviewState === null || next.reviewState === undefined),
+  checks: next.statusChecks?.state === "unavailable" && previous.statusChecks?.state === "available",
+})
+
+/** Whether preserving would carry any field forward — the durable cache must
+ * not renew a carried entry’s age on every failed read, or evidence that was
+ * known once would outlive its retention window indefinitely. */
+export const evidenceWasCarried = (previous: PullEntity | undefined, next: PullEntity): boolean => {
+  if (!previous || !samePrHead(previous, next)) return false
+  const carried = carriedEvidenceFields(previous, next)
+  return carried.threads || carried.reviews || carried.checks
+}
+
+export const preservePrEvidence = (previous: PullEntity | undefined, next: PullEntity): PullEntity => {
+  if (!previous || !samePrHead(previous, next)) return next
+  const carried = carriedEvidenceFields(previous, next)
+  if (!carried.threads && !carried.reviews && !carried.checks) return next
+  const preserved: PullEntity = {
+    ...next,
+    ...(carried.threads ? { unresolvedThreads: previous.unresolvedThreads } : {}),
+    ...(carried.checks ? { statusChecks: previous.statusChecks } : {}),
+  }
+  if (!carried.reviews) return preserved
+  delete preserved.reviewsIncomplete
+  return { ...preserved, reviewState: previous.reviewState ?? null }
 }
 
 /** The RPC transport encodes responses as strict JSON: a property whose value

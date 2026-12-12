@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -449,6 +449,27 @@ describe("cleanupActionAvailable", () => {
       reason: "checkout is not on the pull request branch at the merged head",
     })
     expect(cleanupActionAvailable({ pull, session: { ...session, branch: "main", headSha: null }, inFlight: false }).available).toBe(false)
+  })
+})
+
+describe("autoCleanupCandidate", () => {
+  const repo = { host: "github.com", owner: "acme", repo: "app" }
+  const pull = { state: "merged", headBranch: "feature", headSha: "abc123", repo }
+  const session = { repo, branch: "feature", headSha: "abc123" }
+  const base = { enabled: true, pull, session, attempted: false, inFlight: false }
+  test("candidates a session-owned merged pull request when delete-branch is on", () => {
+    expect(autoCleanupCandidate(base)).toBe(true)
+  })
+  test("never candidates with the setting off, an attempt spent, or a merge in flight", () => {
+    expect(autoCleanupCandidate({ ...base, enabled: false })).toBe(false)
+    expect(autoCleanupCandidate({ ...base, attempted: true })).toBe(false)
+    expect(autoCleanupCandidate({ ...base, inFlight: true })).toBe(false)
+  })
+  test("inherits the session-ownership gates", () => {
+    expect(autoCleanupCandidate({ ...base, pull: { ...pull, state: "open" } })).toBe(false)
+    expect(autoCleanupCandidate({ ...base, session: { ...session, branch: "main" } })).toBe(false)
+    expect(autoCleanupCandidate({ ...base, session: { ...session, headSha: "def456" } })).toBe(false)
+    expect(autoCleanupCandidate({ ...base, session: undefined })).toBe(false)
   })
 })
 

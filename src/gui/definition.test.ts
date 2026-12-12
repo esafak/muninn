@@ -86,6 +86,7 @@ describe("settings schema", () => {
   test("fresh installs start at the opencode provider default", () => {
     expect(definition.stores!.settings.initial.candidateProviderID).toBe("opencode")
   })
+
 })
 
 describe("i18n catalog", () => {

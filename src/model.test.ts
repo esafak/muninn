@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { Chain, IssueEntity, PullEntity, RepoRef, RunEntity } from "./model"
-import { chainTone, mergeDisplayState, mergeFailed, mergeHardBlockWhy, mergeReady, mergeWhy, pendingReviewNotice, armedTargets, staleHeadRetryEligible, staleHeadEvidenceUsable, sessionAttemptCurrent, targetRefreshConfirmed, pillPick, pillPicks, pillDisplay, type ArmedEntry, pillEligible, eligibilityProvenance, eligibilityProvenances, pillLeadOf, rememberCreated, pullForRun, pullsForRun, jsonReady, prConflicted, isFreshBaseSession, entityKey } from "./model"
+import { chainTone, mergeDisplayState, mergeFailed, mergeHardBlockWhy, mergeReady, mergeWhy, pendingReviewNotice, armedTargets, staleHeadRetryEligible, staleHeadEvidenceUsable, sessionAttemptCurrent, targetRefreshConfirmed, pillPick, pillPicks, pillDisplay, type ArmedEntry, pillEligible, eligibilityProvenance, eligibilityProvenances, pillLeadOf, rememberCreated, pullForRun, pullsForRun, jsonReady, prConflicted, isFreshBaseSession, entityKey, preservePrEvidence, evidenceWasCarried } from "./model"
 import { associate } from "./associate"
 
 const repo = { host: "github.com", owner: "sst", repo: "opencode" }
@@ -546,6 +546,31 @@ describe("chainTone", () => {
     expect(chainTone(chain({ prs: [pull({ mergeState: "pending" })] }))).toBe("warning")
   })
 
+  test("a green snapshot supersedes a queued duplicate run and a pending forge state", () => {
+    // The #60 incident shape: mergeReady already reads ready through the
+    // green-snapshot bypass, so the tone (pill glyph) must agree instead of
+    // warning on the stale queued run.
+    const incident = chain({
+      prs: [pull({
+        mergeState: "ready",
+        statusChecks: { headSha: "abc123", state: "available", contexts: [{ name: "gate", status: "succeeded" }], resolvedQueued: ["gate"] },
+      })],
+      runs: [run("succeeded"), run("queued")],
+    })
+    expect(mergeReady(incident)).toBe(true)
+    expect(chainTone(incident)).toBe("success")
+
+    const pendingGreen = chain({
+      prs: [pull({ mergeState: "pending", statusChecks: greenSnapshot("abc123") })],
+      runs: [run("succeeded")],
+    })
+    expect(mergeReady(pendingGreen)).toBe(true)
+    expect(chainTone(pendingGreen)).toBe("success")
+
+    // Without the green snapshot the in-flight run still waits.
+    expect(chainTone(chain({ runs: [run("queued")] }))).toBe("warning")
+  })
+
   test("blocked is danger even while checks run, but only for open PRs", () => {
     expect(chainTone(chain({ prs: [pull({ mergeState: "blocked" })], runs: [] }))).toBe("danger")
     expect(chainTone(chain({ prs: [pull({ mergeState: "blocked" })], runs: [run("running")] }))).toBe("danger")
@@ -590,6 +615,61 @@ describe("chainTone", () => {
   test("issues alone carry no tone until open", () => {
     expect(chainTone(chain({ prs: [], issues: [issue("closed")], runs: [] }))).toBeUndefined()
     expect(chainTone(chain({ prs: [], issues: [issue("open")], runs: [] }))).toBeUndefined()
+  })
+})
+
+describe("preservePrEvidence", () => {
+  test("carries a known thread count when the fresh read omits it", () => {
+    const previous = pull({ unresolvedThreads: 0 })
+    const next = pull()
+    const carried = preservePrEvidence(previous, next)
+    expect(carried.unresolvedThreads).toBe(0)
+    // The carried count satisfies the resolved-threads gate again.
+    expect(mergeReady(chain({ prs: [carried] }), undefined, true, false, true)).toBe(true)
+  })
+
+  test("a fresh thread count always wins over the carried one", () => {
+    expect(preservePrEvidence(pull({ unresolvedThreads: 0 }), pull({ unresolvedThreads: 2 })).unresolvedThreads).toBe(2)
+    expect(preservePrEvidence(pull({ unresolvedThreads: 2 }), pull({ unresolvedThreads: 0 })).unresolvedThreads).toBe(0)
+  })
+
+  test("evidence never carries across heads, identities, or past a merge", () => {
+    const previous = pull({ unresolvedThreads: 0 })
+    expect(preservePrEvidence(previous, pull({ headSha: "other-head" })).unresolvedThreads).toBeUndefined()
+    expect(preservePrEvidence(previous, pull({ number: 7 })).unresolvedThreads).toBeUndefined()
+    expect(preservePrEvidence(previous, pull({ state: "merged" })).unresolvedThreads).toBeUndefined()
+    expect(preservePrEvidence(undefined, pull({ unresolvedThreads: 1 })).unresolvedThreads).toBe(1)
+  })
+
+  test("a failed review read with no verdict keeps the known complete verdict", () => {
+    const previous = pull({ reviewState: "approved" })
+    const carried = preservePrEvidence(previous, pull({ reviewsIncomplete: true, reviewState: null }))
+    expect(carried.reviewState).toBe("approved")
+    expect(carried.reviewsIncomplete).toBeUndefined()
+    // A partial history that did find a verdict is fresher evidence: untouched.
+    const partial = preservePrEvidence(previous, pull({ reviewsIncomplete: true, reviewState: "changes_requested" }))
+    expect(partial.reviewState).toBe("changes_requested")
+    expect(partial.reviewsIncomplete).toBe(true)
+  })
+
+  test("evidenceWasCarried reports exactly the carried cases, so cache ageing can skip renewal", () => {
+    expect(evidenceWasCarried(pull({ unresolvedThreads: 0 }), pull())).toBe(true)
+    expect(evidenceWasCarried(pull({ reviewState: "approved" }), pull({ reviewsIncomplete: true, reviewState: null }))).toBe(true)
+    expect(evidenceWasCarried(pull({ statusChecks: greenSnapshot("abc123") }), pull({ statusChecks: { headSha: "abc123", state: "unavailable", contexts: [] } }))).toBe(true)
+    // Fresh reads, other heads and merged pulls carry nothing.
+    expect(evidenceWasCarried(pull({ unresolvedThreads: 0 }), pull({ unresolvedThreads: 1 }))).toBe(false)
+    expect(evidenceWasCarried(pull({ unresolvedThreads: 0 }), pull({ headSha: "other-head" }))).toBe(false)
+    expect(evidenceWasCarried(pull({ unresolvedThreads: 0 }), pull({ state: "merged" }))).toBe(false)
+    expect(evidenceWasCarried(undefined, pull())).toBe(false)
+  })
+
+  test("an unavailable snapshot does not erase a known green one for the same head", () => {
+    const previous = pull({ statusChecks: greenSnapshot("abc123") })
+    const carried = preservePrEvidence(previous, pull({ statusChecks: { headSha: "abc123", state: "unavailable", contexts: [] } }))
+    expect(carried.statusChecks).toEqual(greenSnapshot("abc123"))
+    // A fresh available snapshot (even a failing one) always wins.
+    const running = { headSha: "abc123", state: "available" as const, contexts: [{ name: "gate", status: "running" as const }] }
+    expect(preservePrEvidence(previous, pull({ statusChecks: running })).statusChecks).toEqual(running)
   })
 })
 

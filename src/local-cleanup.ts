@@ -256,6 +256,30 @@ export const cleanupActionAvailable = (args: {
   return { available: true }
 }
 
+/**
+ * Whether the refresh loop should clean up a merged pull request without a
+ * fresh per-merge confirmation. The standing "delete branch after merge"
+ * setting is the consent: manual Muninn merges already confirm it in their
+ * dialog, but a merge that landed on the forge (or through the armed
+ * executor, which is repo-scoped and cannot touch the checkout) has no
+ * dialog — without this, its local tree and branch survived until the user
+ * noticed and cleaned up by hand. Still gated by `cleanupActionAvailable`
+ * (merged, this session's repo, live branch and head) plus the caller's
+ * once-per-PR-and-head attempt ledger and in-flight merge claim, and the
+ * cleanup flows re-verify checkout, occupancy, linkage, and cleanliness
+ * before anything is removed.
+ */
+export const autoCleanupCandidate = (args: {
+  enabled: boolean
+  pull: CleanupActionPull
+  session?: CleanupActionSession
+  attempted: boolean
+  inFlight: boolean
+}): boolean =>
+  args.enabled &&
+  !args.attempted &&
+  cleanupActionAvailable({ pull: args.pull, session: args.session, inFlight: args.inFlight }).available
+
 /** Identity captured when the user confirms cleanup, rechecked before acting. */
 interface CleanupActionConfirmation {
   sessionID: string

@@ -225,6 +225,14 @@ export const Muninn = Rpc.define({
         confirmedStack: z.array(z.number()).optional(),
         attemptId: z.string().optional(),
         resumeOnly: z.boolean().optional(),
+        /** Acknowledged gate-policy revision and content the caller confirmed
+         * under. A fresh submission is refused unless the committed policy
+         * still matches exactly — a pending or failed settings write must
+         * never let a merge through under weaker gates than the user saw. */
+        policyRev: z.number().optional(),
+        waitForAllStatusChecks: z.boolean().optional(),
+        requireApproval: z.boolean().optional(),
+        requireResolvedThreads: z.boolean().optional(),
         trace: Trace.optional(),
       }),
       output: z.object({

@@ -135,6 +135,11 @@ export interface SourceProvider {
     beforePut?: (generation: number) => boolean,
     options?: MergeOptions,
   ) => Promise<MergeResult>
+  /** Whether a previously submitted async merge request owned by this exact
+   * attempt and head is still retained. A transport-recovered retry of that
+   * attempt resumes it instead of submitting anew, so callers must not gate
+   * it as a fresh submission. Absent on providers without retained requests. */
+  retainedAttempt?: (repo: RepoRef, number: number, attemptId: string, expectedHeadSha: string) => boolean
   /** Submit a merge request without waiting for its outcome. Resolves
    * `pending` with the request UUID when the provider accepted it for
    * background execution; terminal outcomes resolve as a normal result. A
