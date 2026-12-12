@@ -2468,21 +2468,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * the read, never replays a stale local snapshot. */
   const reconcilePolicy = async (): Promise<void> => {
     if (policyDisposed) return
-    // Never read around an active publisher write: defer, and discard any
-    // read a write started during (its result may predate the write).
-    if (policyWrite) {
-      scheduleReconcile()
-      return
-    }
+    // Never read around an active publisher attempt (write or its retry
+    // backoff): the publisher owns resolution on every exit path (success
+    // acknowledges, conflict schedules its own reconcile, transient
+    // failure schedules its retry), so bail without scheduling — a read
+    // landing in the retry gap would mistake the pre-edit policy for a
+    // remote change and block the pending retry.
+    if (policyWrite || policyRetry) return
     const client = ctx.client
     if (!client) return
     const writeSeqAtStart = policyWriteSeq
     const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
     if (policyDisposed) return
-    if (policyWriteSeq !== writeSeqAtStart) {
-      scheduleReconcile()
-      return
-    }
+    // A write that started during the read owns the outcome; discard this
+    // read instead of acknowledging a possibly pre-write snapshot.
+    if (policyWriteSeq !== writeSeqAtStart) return
     if (!server) {
       scheduleReconcile()
       return
@@ -2531,6 +2531,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     desiredPolicy = policy
     if (policyWrite) return
     policyWriteSeq++
+    // A deferred reconcile from before this write must not fire mid-attempt.
+    if (reconcileTimer) {
+      clearTimeout(reconcileTimer)
+      reconcileTimer = undefined
+    }
     policyWrite = (async () => {
       for (;;) {
         const next = desiredPolicy
