@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -62,7 +62,7 @@ const checkLocalWorktree = async (directory: string, branch: string, expectedHea
     return { eligible: false, message: error instanceof Error ? error.message : String(error) }
   }
 }
-const deleteLocalBranch = async (directory: string, branch: string, expectedHeadSha: string, force = false) => {
+const deleteLocalBranch = async (directory: string, branch: string, expectedHeadSha: string, force = false, skipHooks = true) => {
   if (!safeBranch(branch))
     return { deleted: false, message: "local branch name is not safe to delete" }
   try {
@@ -101,13 +101,14 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
       // CAS at mutation time); the checked-out-branch refusal is a
       // separate receive-side check before commit, not an atomicity
       // guarantee (and it is configurable). --no-verify skips pre-push
-      // hooks for this internal deletion push only: no code is being
-      // published, and hooks here are pure failure surface (full test
-      // suites, and tooling like hk that may be unresolvable in the
-      // desktop server's PATH).
+      // hooks for this internal deletion push only when the user hasn't
+      // turned it off (skipHooksOnBranchDelete, default on): no code is
+      // being published, and hooks here are otherwise pure failure
+      // surface (full test suites, and tooling like hk that may be
+      // unresolvable in the desktop server's PATH).
       await exec(
         "git",
-        ["-C", directory, "push", "--no-verify", `--force-with-lease=refs/heads/${branch}:${expectedHeadSha}`, directory, `:refs/heads/${branch}`],
+        branchDeletePushArgs({ directory, branch, expectedHeadSha, skipHooks }),
         { timeout: 5_000 },
       )
     } else {
@@ -1396,7 +1397,7 @@ export default Plugin.define({
         return { numbers: await source.downstackNumbers(repo, input.number, () => source.auth(ctx)).catch(() => []) }
       },
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false, input.includeIgnored ?? false),
-      deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
+      deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false, input.skipHooks ?? true),
       resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
       localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
       removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),

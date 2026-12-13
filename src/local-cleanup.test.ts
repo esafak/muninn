@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -123,6 +123,18 @@ describe("symbolicProbeExitCode", () => {
     expect(symbolicProbeExitCode({ code: "1" })).toBeUndefined()
     expect(symbolicProbeExitCode(undefined)).toBeUndefined()
     expect(symbolicProbeExitCode("boom")).toBeUndefined()
+  })
+})
+
+describe("branchDeletePushArgs", () => {
+  const base = { directory: "/repo", branch: "feat/x", expectedHeadSha: "abc123" }
+  const lease = ["-C", "/repo", "push", "--force-with-lease=refs/heads/feat/x:abc123", "/repo", ":refs/heads/feat/x"]
+  test("hooks are skipped by default (omitted or explicit true)", () => {
+    expect(branchDeletePushArgs(base)).toEqual(["-C", "/repo", "push", "--no-verify", ...lease.slice(3)])
+    expect(branchDeletePushArgs({ ...base, skipHooks: true })).toEqual(["-C", "/repo", "push", "--no-verify", ...lease.slice(3)])
+  })
+  test("an explicit false runs the hooks (no --no-verify)", () => {
+    expect(branchDeletePushArgs({ ...base, skipHooks: false })).toEqual(lease)
   })
 })
 

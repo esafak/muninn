@@ -272,7 +272,7 @@ export const Muninn = Rpc.define({
     },
     /** Delete a local PR branch after a clean OpenCode worktree has been removed. force uses an atomic expected-SHA push-lease instead of -d, for a forge-confirmed merge whose squash/rebase tip is not a local ancestor; the lease rejects a concurrently advanced tip and refuses a checked-out branch, and head-SHA identity still applies first. */
     deleteLocalBranch: {
-      input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
+      input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional(), skipHooks: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
     /** List the topmost untracked and ignored paths still present in a local worktree, with expanded file counts for directory entries. These are the paths a cleanup confirmation names before anything is deleted; tracked changes are never listed here. */

@@ -3561,7 +3561,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (explicit?.guard && !(await explicit.guard("post")))
         return fail("cleanup consent or session state changed; local branch left intact")
       branchDeleteAttempted = true
-      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
+      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true, skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false })
       if (result.deleted)
         return { deleted: true, attempted: branchDeleteAttempted, moved: movedBase, fastForwardAttempted, message: [...parts, `local branch ${pull.headBranch} deleted`].join(" · ") }
       return fail(result.message ?? "local branch could not be safely deleted")
@@ -4256,7 +4256,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // checked-out branch.
       // Git RPCs run against the verified physical checkout, never a mutable
       // alias spelling: a retargeted symlink must not redirect deletion.
-      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
+      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true, skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false })
       return result.deleted
         ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
         // Neutral wording for an RPC refusal: the server maps subprocess
@@ -4780,6 +4780,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           keywords: "merge delete branch tree worktree cleanup",
         },
         {
+          id: "skip-hooks-on-branch-delete",
+          title: ctx.t("settings.skipHooksOnBranchDelete"),
+          description: ctx.t("settings.skipHooksOnBranchDelete.description"),
+          keywords: "git hooks pre-push verify no-verify hk delete branch",
+        },
+        {
           id: "fast-forward-base",
           title: ctx.t("settings.fastForwardBase"),
           description: ctx.t("settings.fastForwardBase.description"),
@@ -5021,6 +5027,18 @@ const MuninnSettings = (): JSX.Element => {
             label={ctx.t("settings.deleteBranch")}
             hideLabel
             onChange={(checked) => ctx.stores.settings.update((draft) => { draft.deleteBranch = checked })}
+          />
+        </ui.SettingsRow>
+        <ui.SettingsRow
+          id="skip-hooks-on-branch-delete"
+          title={ctx.t("settings.skipHooksOnBranchDelete")}
+          description={ctx.t("settings.skipHooksOnBranchDelete.description")}
+        >
+          <ui.Switch
+            checked={ctx.stores.settings.value.skipHooksOnBranchDelete !== false}
+            label={ctx.t("settings.skipHooksOnBranchDelete")}
+            hideLabel
+            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.skipHooksOnBranchDelete = checked })}
           />
         </ui.SettingsRow>
         <ui.SettingsRow

@@ -293,6 +293,21 @@ export const symbolicProbeExitCode = (error: unknown): number | undefined => {
   return !err.killed && !err.signal && typeof err.code === "number" ? err.code : undefined
 }
 
+/** Argv (after `git`) for the internal lease-push branch deletion: an
+ * expected-SHA force-with-lease delete of the branch ref, pushed to the
+ * repo itself. `skipHooks` defaults on (including when omitted by an
+ * older caller): `--no-verify` keeps pre-push hooks — hook suites, or
+ * tooling unresolvable in the desktop server's PATH — from blocking a
+ * deletion that publishes no code. Only an explicit `false` (the user's
+ * "Skip git hooks on branch deletion" setting off) runs the hooks. */
+export const branchDeletePushArgs = (args: { directory: string; branch: string; expectedHeadSha: string; skipHooks?: boolean }): string[] => [
+  "-C", args.directory, "push",
+  ...(args.skipHooks === false ? [] : ["--no-verify"]),
+  `--force-with-lease=refs/heads/${args.branch}:${args.expectedHeadSha}`,
+  args.directory,
+  `:refs/heads/${args.branch}`,
+]
+
 /** Whether a pending record's quarantine grant (recorded under `armID` at
  * arm time) must be REVOKED on positive evidence from the authoritative
  * arm list:
