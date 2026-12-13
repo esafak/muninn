@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, decorateLeftoversChanged, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, treeRemovedBranchUnconfirmedMessage, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -175,7 +175,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * every poll, which is what re-drives automatic cleanup after a
    * busy-origin abort at async-merge landing time.
    */
-  const notePendingCleanup = (pull: PullEntity, opts: { quarantineConsent: boolean; origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean }): void => {
+  const notePendingCleanup = (pull: PullEntity, opts: { quarantineConsent: boolean; origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean; confirmationRequired?: boolean }): void => {
     const current = opts.origin ?? session()
     if (!current) return
     ctx.stores.pendingCleanups.update((draft) => {
@@ -195,9 +195,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           existing.at = Date.now()
           if (fields.armID !== undefined) existing.armID = fields.armID
           existing.quarantineConsent = fields.quarantineConsent
+          // A verified arm-time write is fresh originating consent for
+          // this checkout: any legacy confirmation requirement is spent.
+          if (opts.armID !== undefined) delete existing.confirmationRequired
         }
       } else {
-        entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha, sessionID: current.id, directory: current.directory, quarantineConsent: opts.quarantineConsent, ...(opts.armID !== undefined ? { armID: opts.armID } : {}), at: Date.now() })
+        entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha, sessionID: current.id, directory: current.directory, quarantineConsent: opts.quarantineConsent, ...(opts.armID !== undefined ? { armID: opts.armID } : {}), ...(opts.confirmationRequired ? { confirmationRequired: true } : {}), at: Date.now() })
       }
       draft.entries = entries.slice(-32)
     })
@@ -323,6 +326,45 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (repoKey(entity.repo) !== repoKey(repo)) continue
       if (entity.headBranch !== branch || entity.headSha !== headSha) continue
       notePendingCleanup(entity, { quarantineConsent: false, origin })
+    }
+  }
+  /** Resumes pending-cleanup records for merges that landed across a
+   * plugin upgrade/reload before any record could be written (arm
+   * confirmed under a previous version, landing observed only as an
+   * already-merged cache row). Predicate: shouldResumePendingCleanup.
+   * Records created here never carry quarantine consent and are
+   * confirmationRequired: automatic cleanup asks once (even on a clean
+   * tree) before deleting anything for them. */
+  const resumeStalePendingCleanups = (args: {
+    origin: { id: string; directory: string }
+    repo: RepoRef
+    branch: string
+    headSha: string | null | undefined
+    priorArmedKeys: ReadonlySet<string>
+    serverArmKeys: ReadonlySet<string> | undefined
+  }): void => {
+    if (!args.branch || !args.headSha) return
+    const now = Date.now()
+    for (const entity of Object.values(entities)) {
+      if (entity.kind !== "pr" || entity.state !== "merged") continue
+      if (repoKey(entity.repo) !== repoKey(args.repo)) continue
+      if (entity.headBranch !== args.branch || entity.headSha !== args.headSha) continue
+      // A durable decline (repo/PR/head-scoped) is authoritative: without
+      // this skip the dropped record would be recreated every refresh
+      // for as long as the landed tombstone lives, keeping polling and
+      // safety-ref hydration alive for up to 30 days.
+      if (autoCleanupDeclined(entity)) continue
+      if (pendingFor(entity, args.origin)) continue
+      const key = `${repoKey(entity.repo)}#${entity.number}`
+      if (shouldResumePendingCleanup({
+        priorArmed: args.priorArmedKeys.has(key),
+        serverArmPresent: args.serverArmKeys?.has(key),
+        landedPresent: landedByKey.has(key),
+        pullMerged: true,
+        liveMatch: true,
+        cacheStamp: ctx.stores.cache.value.at[entityKey(entity)],
+        now,
+      })) notePendingCleanup(entity, { quarantineConsent: false, origin: args.origin, confirmationRequired: true })
     }
   }
   /** A stashed transition for the current checkout is itself a reason to
@@ -979,8 +1021,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         }
         // Server arms are authoritative; the GUI store is a projection. Any
         // legacy GUI-only arm is dropped here and needs an explicit re-arm.
+        // Snapshot the pre-sync projection first: entries the server no
+        // longer lists are resume evidence for merges that landed across
+        // an upgrade (see resumeStalePendingCleanups).
+        const priorArmedKeys = new Set(ctx.stores.armed.value.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`))
         const serverArms = await client.rpc(Muninn).arms({}).catch(() => undefined)
-        if (serverArms && currentRefresh()) {
+        // An unavailable read is not an empty arm list: keep the prior
+        // projection and landed evidence untouched rather than syncing
+        // against unknown state.
+        if (serverArms && !serverArms.unavailable && currentRefresh()) {
           ctx.stores.armed.update((draft) => {
             // Replace, never merge: the server arm ID is authoritative.
             draft.entries = serverArms.entries.map((entry) => ({
@@ -1004,6 +1053,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // transitions for THIS captured session before admission so their
         // records ride this refresh.
         drainUnverifiedTransitions(current, repo, branch ?? "", info.headSha)
+        resumeStalePendingCleanups({
+          origin: current,
+          repo,
+          branch: branch ?? "",
+          headSha: info.headSha,
+          priorArmedKeys,
+          serverArmKeys: serverArms && !serverArms.unavailable ? new Set(serverArms.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`)) : undefined,
+        })
 
         const found = refs()
         const recoveryTargets: { repo: RepoRef; number: number }[] = []
@@ -1968,7 +2025,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         description += ` · ${cleanup.message}`
       } else {
         const detail = `${cleanup.message}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
-        if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length)
+        if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length || cleanup.leftoversChanged)
           record(pull, "branch-delete-failed", via, method, detail)
         description += ` · ${detail}`
       }
@@ -2407,7 +2464,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // another window mid-flight — or the record expiring across a long
         // idle lookup — vetoes the next boundary instead of riding the
         // entry-time snapshot.
-        const grantLive = (): boolean => pendingFor(pull, originSession) !== undefined
+        const grantLive = (): boolean => { const live = pendingFor(pull, originSession); return live !== undefined && !live.confirmationRequired }
         if (phase === "post" && flowKind !== "canonical")
           return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
         if (phase === "post") return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
@@ -2429,6 +2486,42 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const kind = classifiedKind
       flowKind = kind
       if (!autoEnabled()) { abort(); return }
+      // A resume-created record (merge landed before the record existed,
+      // e.g. across a plugin upgrade) carries no originating consent:
+      // ask once explicitly before any fast-forward or cleanup mutation —
+      // even on a clean tree — naming this exact checkout, with wording
+      // matching the classified kind. Runs only after successful
+      // classification (an unavailable classification retries without
+      // having prompted). Rechecked live after that await: originating
+      // session, setting, durable decline, and the pending record itself;
+      // confirming clears the requirement only on the record actually
+      // confirmed (matched by its timestamp).
+      const livePending = pendingFor(pull, originSession)
+      if (!livePending) { abort(); return }
+      if (livePending.confirmationRequired) {
+        if (!autoEnabled() || autoCleanupDeclined(pull) || !sessionAttemptCurrent(originSession, session())) { abort(); return }
+        const confirmed = await ctx.dialogs.confirm({
+          title: `Clean up merged PR #${pull.number}?`,
+          description: kind === "canonical"
+            ? `This checkout (${originSession.directory}) is on the merged PR's branch at its merged head, but Muninn has no cleanup record from when it merged — for example, it merged across a plugin upgrade. Clean it up now? This checkout switches to ${pull.baseBranch} and the local branch ${pull.headBranch} is deleted.`
+            : `This checkout (${originSession.directory}) is on the merged PR's branch at its merged head, but Muninn has no cleanup record from when it merged — for example, it merged across a plugin upgrade. Clean it up now? This session moves to the base checkout, the worktree is removed, and the local branch ${pull.headBranch} is deleted.`,
+          confirm: "Clean up",
+          danger: true,
+        })
+        if (!confirmed) { declineAutoCleanup(pull, originSession); return }
+        // The record may have been replaced while the dialog was open:
+        // proceed only if the SAME record (by timestamp) is still live.
+        // A replacement record's own confirmation requirement must be
+        // honored by a later attempt — abort and refund instead.
+        const stillSame = pendingFor(pull, originSession)
+        if (!stillSame || stillSame.at !== livePending.at) { abort(); return }
+        ctx.stores.pendingCleanups.update((draft) => {
+          const entry = draft.entries.find((candidate) =>
+            candidate.sessionID === originSession.id && candidate.directory === originSession.directory &&
+            candidate.number === pull.number && repoKey(candidate.repo) === repoKey(pull.repo) && candidate.at === livePending.at)
+          if (entry) delete entry.confirmationRequired
+        })
+      }
       const parts: string[] = []
       // Same flows and fast-forward split as the manual merge flow, but in
       // explicit mode: unattended deletion gets the stricter gates, not the
@@ -2484,7 +2577,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (cleanup.deleted) {
         ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: message, variant: "success" })
       } else if (outcomeRecorded) {
-        ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: message, variant: "default" })
+        ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: message, variant: "default" })
       }
       if (cleanup.deleted || cleanup.moved) void refresh({ full: true })
     } catch (error) {
@@ -2495,7 +2588,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const detail = `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`
         const recorded = recordCleanupOutcomeOnce(pull, detail)
         if (recorded && session()?.id === originSession.id)
-          ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: detail, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
       }
     } finally {
       mergeInFlight.delete(claim)
@@ -2607,9 +2700,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // skipped pre-mutation gate still records nothing, so a later
           // success never shows both verdicts for a no-op attempt.)
           const detail = `${raw.message ?? "Local checkout left intact."}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
-          if (shouldRecordCleanupFailure(raw.attempted, raw.deleted) || recoveryPaths.length)
+          if (shouldRecordCleanupFailure(raw.attempted, raw.deleted) || recoveryPaths.length || raw.leftoversChanged)
             record(pull, "branch-delete-failed", "manual", undefined, detail)
-          ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: detail, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
         }
         // Refresh after a confirmed mutation: a successful cleanup, or a
         // switch/move the flow reports. Gate failures never reach the flow,
@@ -2621,7 +2714,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     } catch (error) {
       // Pre-confirm reads and the confirm dialog itself can reject (transport
       // loss, torn-down host): never let that escape the click handler.
-      ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
+      ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
     } finally {
       cleanupPending.delete(directory)
     }
@@ -2732,7 +2825,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // nothing; the record below is still preserved prompt-only, and
         // the refresh reconciles authoritatively.
         const authoritative = await client.rpc(Muninn).arms({}).catch(() => undefined)
-        if (authoritative) {
+        if (authoritative && !authoritative.unavailable) {
           ctx.stores.armed.update((draft) => {
             draft.entries = authoritative.entries.map((entry) => ({ repo: entry.repo, number: entry.number, method: entry.method, armID: entry.armID }))
           })
@@ -3322,6 +3415,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean; autoQuarantine?: () => boolean },
     recoveryPaths: string[] = [],
   ): Promise<CleanupFlowResult> => {
+    // Leftover-mutation evidence, recorded where the disposal RPC returns
+    // (inside confirmLeftoverDeletion below) and applied ONCE when the
+    // inner flow settles: a later no-op refusal cannot erase an earlier
+    // confirmed deletion, and a zero-mutation outcome passes through
+    // untouched. Unknown-result deletions are conservative (`mutationUnknown`
+    // spends/records without claiming confirmed deletions in the message).
+    let mutationUnknown = false
+    let archivedAny = false
+    const confirmedDeletedPaths: string[] = []
+    const runCleanupTreeAndBranch = async (): Promise<CleanupFlowResult> => {
     const client = ctx.client
     let treeRemoved = false
     let sessionMoved = false
@@ -3356,10 +3459,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // dialog; idle non-origin sessions are named in it.
       type LeftoverPromptResult =
         | { proceed: true; entries: LeftoverEntry[]; occupancyConfirmed?: boolean; occupancyConfirmedFor?: string[]; quarantine?: string }
-        | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; terminal?: boolean; needsConfirmation?: boolean; message: string } }
-      const failLeftover = (message: string, flags?: { terminal?: boolean; needsConfirmation?: boolean }): LeftoverPromptResult => ({
+        | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; terminal?: boolean; needsConfirmation?: boolean; leftoversChanged?: boolean; message: string } }
+      const failLeftover = (message: string, flags?: { terminal?: boolean; needsConfirmation?: boolean; leftoversChanged?: boolean }): LeftoverPromptResult => ({
         proceed: false,
-        result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, ...(flags?.terminal ? { terminal: true as const } : {}), ...(flags?.needsConfirmation ? { needsConfirmation: true as const } : {}), message },
+        result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, ...(flags?.terminal ? { terminal: true as const } : {}), ...(flags?.needsConfirmation ? { needsConfirmation: true as const } : {}), ...(flags?.leftoversChanged ? { leftoversChanged: true as const } : {}), message },
       })
       const coveredBy = (ids: readonly string[], consented: readonly string[]): boolean =>
         ids.every((id) => consented.includes(id))
@@ -3456,28 +3559,31 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             ? " Another idle session also uses this worktree; removing it will leave that session without this directory."
             : ""
           // Automatic cleanup whose arm confirmation granted unattended
-          // quarantining does not ask again: quarantining only MOVES
-          // leftover paths into a recoverable folder (nothing is deleted),
-          // so an ignored build cache must not strand a merge-when-ready
-          // cleanup behind a modal nobody may be watching. The prompt
-          // remains for manual cleanup, for merges with no such consent on
-          // record (forge-side landings), and whenever another idle session
-          // shares the tree — that consent is about the other session, not
-          // the files. Every post-confirm recheck below (exact listing,
-          // guards, occupancy) still runs before the quarantine dispatch.
+          // quarantining does not ask again: it ARCHIVES leftover paths
+          // into a recoverable folder (nothing is deleted unattended), so
+          // an ignored build cache must not strand a merge-when-ready
+          // cleanup behind a modal nobody may be watching. Every other
+          // path asks, with only Delete/Cancel on offer: Delete removes
+          // the listed paths permanently (the user chose it just now);
+          // the prompt also remains whenever another idle session shares
+          // the tree — that consent is about the other session, not the
+          // files. Every post-confirm recheck below (exact listing,
+          // guards, occupancy) still runs before either dispatch.
           const skippedPrompt = explicit?.automatic === true && explicit.autoQuarantine?.() === true && !idle.otherSessions
           const ok = skippedPrompt
             ? true
             : await ctx.dialogs.confirm({
-                title: `Quarantine leftover files for PR #${pull.number}?`,
-                description: `PR #${pull.number} is merged, but the worktree still contains untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Move those paths into a recoverable Muninn quarantine folder beside the worktree, then remove the worktree and delete the local branch ${pull.headBranch}? Nothing is permanently deleted: restore by moving the folder's contents back.`,
-                confirm: "Quarantine files and clean up",
+                title: `Dirty worktree for PR #${pull.number}`,
+                description: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete removes loose files permanently; folders are archived into a recoverable Muninn folder instead of being deleted. Then the worktree is removed and the local branch ${pull.headBranch} deleted. Tracked files are never touched. Deletion cannot be undone.`,
+                confirm: "Delete",
                 danger: true,
               })
           if (!ok) {
             if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
-            return failLeftover(`${args.blocker}; leftover files were kept because quarantine was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
+            return failLeftover(`${args.blocker}; leftover files were kept because deletion was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
           }
+          // The user's Delete press, or the consented unattended archive.
+          const action: "delete" | "archive" = skippedPrompt ? "archive" : "delete"
           // Recheck order matters: the (potentially long) re-listing runs
           // first, then consent/session and occupancy are re-read, and the
           // deletion dispatch follows immediately — no awaited check expires
@@ -3505,6 +3611,33 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // a different arm) must not inherit the skip.
           if (skippedPrompt && explicit?.autoQuarantine?.() !== true)
             return failLeftover(`${args.blocker}; quarantine consent changed while confirming, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true })
+          if (action === "delete") {
+            const deleted = await client.rpc(Muninn).deleteLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) }).catch(() => undefined)
+            // Recovery locations persist even on partial failure (archived
+            // folders, held staging files), exactly like the quarantine
+            // path below: manual/merge callers ledger them via
+            // recoveryPaths, and the automatic path must not retry against
+            // an already-mutated tree.
+            if (deleted?.quarantine && !recoveryPaths.includes(deleted.quarantine)) recoveryPaths.push(deleted.quarantine)
+            if (deleted?.remaining && !recoveryPaths.includes(deleted.remaining)) recoveryPaths.push(deleted.remaining)
+            // Record mutation evidence at the RPC return (structured
+            // deletedPaths/archived only — a bare deleted:true can mean
+            // every path was already gone and mutated nothing).
+            if (!deleted) mutationUnknown = true
+            else {
+              if (deleted.deletedPaths?.length) confirmedDeletedPaths.push(...deleted.deletedPaths)
+              if (deleted.archived?.length) archivedAny = true
+            }
+            const mutated = (deleted?.deletedPaths?.length ?? 0) > 0 || (deleted?.archived?.length ?? 0) > 0
+            // A rejected deletion RPC is not a pre-mutation read failure:
+            // paths may already be gone. Spend the attempt (terminal for
+            // unattended retries) instead of re-running against a moved tree.
+            if (!deleted)
+              return failLeftover(`${args.blocker}; leftover deletion result unknown, so the local branch was not deleted`, { terminal: true, leftoversChanged: true })
+            if (!deleted.deleted)
+              return failLeftover(`${args.blocker}; leftover files could not be fully deleted, so the local branch was not deleted: ${deleted.message ?? "deletion failed"}${deleted.remaining && !(deleted.message ?? "").includes(deleted.remaining) ? `; remaining files held at ${deleted.remaining}` : ""}`, { ...(mutated ? { terminal: true, leftoversChanged: true } : {}) })
+            return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs, ...(deleted.quarantine ? { quarantine: deleted.quarantine } : {}) }
+          }
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) }).catch(() => undefined)
           // A rejected quarantine RPC is not a pre-mutation read failure:
           // paths may already have moved. Spend the attempt (terminal for
@@ -3810,7 +3943,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       return result.deleted
         ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
-        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
+        // Neutral wording for an RPC refusal: the server maps subprocess
+        // timeouts to deleted:false too, and the lease push may have
+        // landed before timing out — "branch kept" is unverifiable here.
+        // The server's detail (preserved verbatim) explains confirmed
+        // refusals. The pre-dispatch guard refusal above keeps its wording.
+        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: treeRemovedBranchUnconfirmedMessage(result.message ?? "branch could not be safely deleted", sessionMoved) }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {
@@ -3818,12 +3956,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         attempted: branchDeleteAttempted, moved: sessionMoved,
         ...(moveDispatched ? { terminal: true as const } : {}),
         message: treeRemoved
-          ? cleanupResultMessage(true, false, `branch deletion failed or could not be confirmed: ${detail}`, sessionMoved)
+          ? treeRemovedBranchUnconfirmedMessage(`branch deletion failed or could not be confirmed: ${detail}`, sessionMoved)
           : moveDispatched && !sessionMoved
             ? cleanupResultMessage(false, false, `session move result unknown: ${detail}`, sessionMoved)
             : cleanupResultMessage(false, false, sessionMoved ? `worktree removal failed: ${detail}` : `local cleanup failed; tree and branch left intact: ${detail}`, sessionMoved),
       }
     }
+    }
+    const settled = await runCleanupTreeAndBranch()
+    return decorateLeftoversChanged(settled, { mutated: mutationUnknown || archivedAny || confirmedDeletedPaths.length > 0, deletedPaths: confirmedDeletedPaths })
   }
 
   const fastForwardLocalBase = async (

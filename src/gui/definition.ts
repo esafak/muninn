@@ -227,6 +227,12 @@ export const definition = Plugin.define({
              * the grant; a replacement arm replaces it. Transition records
              * carry no armID and never hold quarantine consent. */
             armID: Schema.optional(Schema.String),
+            /** Resume-created records (merge landed before this record
+             * existed, e.g. across a plugin upgrade) carry no originating
+             * consent: automatic cleanup must ask once before deleting
+             * anything, even on a clean tree. Cleared on confirmation or
+             * by a verified arm-time write. */
+            confirmationRequired: Schema.optional(Schema.Boolean),
             at: Schema.Number,
           }),
         ),

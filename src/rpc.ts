@@ -285,6 +285,11 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string(), entries: z.array(z.object({ path: z.string(), manifest: z.string() })).max(32768) }),
       output: z.object({ quarantined: z.boolean(), quarantine: z.string().optional(), message: z.string().optional() }),
     },
+    /** Dispose of confirmed untracked/ignored leftover paths per the user's dialog choice: leaf files/symlinks are permanently deleted (staged into a private folder, identity-revalidated against the original collection, removed only as verified entries); directory trees are archived into the recoverable quarantine folder instead of being deleted. Same per-path server re-verification as quarantineLocalLeftovers (exact root/linkage, branch/head, tracked cleanliness, manifest equality, safe relative paths, no symlink crossing or embedded repositories, currently untracked/ignored, no filesystem-mount crossing). Only ever dispatched on an explicit Delete choice in the cleanup dialog — never unattended. Partial outcomes report deleted/archived/remaining paths explicitly. */
+    deleteLocalLeftovers: {
+      input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string(), entries: z.array(z.object({ path: z.string(), manifest: z.string() })).max(32768) }),
+      output: z.object({ deleted: z.boolean(), remaining: z.string().optional(), archived: z.array(z.string()).optional(), deletedPaths: z.array(z.string()).optional(), quarantine: z.string().optional(), message: z.string().optional() }),
+    },
     /** Resolve directories to their physical paths (symlinks resolved server-side, dangling-symlink targets followed with a bounded hop count). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null for symlink loops, paths requiring lexical `..` guessing (filesystem order matters), or where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
     resolvePaths: {
       input: z.object({ directories: z.array(z.string()).max(8192) }),
@@ -423,6 +428,12 @@ export const Muninn = Rpc.define({
           armID: z.string(),
           at: z.number(),
         })),
+        /** True when the arm/landed storage could not be read: entries and
+         * landed are empty placeholders, NOT proof that no arm exists.
+         * Callers must treat the whole read as unavailable (no projection
+         * sync, no grant reconciliation, no resume) rather than as an
+         * authoritative empty list. */
+        unavailable: z.boolean().optional(),
       }),
     },
     gatePolicy: {

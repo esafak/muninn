@@ -80,13 +80,49 @@ export interface CleanupFlowOutcome {
   moved?: boolean
   terminal?: boolean
   needsConfirmation?: boolean
+  /** Leftover paths were permanently deleted or archived (tree mutated)
+   * even though branch deletion was not reached: manual/merge callers
+   * persist a branch-delete-failed ledger entry on this alone, since no
+   * recovery folder may exist to trigger recording via recoveryPaths. */
+  leftoversChanged?: boolean
 }
 
 export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =>
   outcome.deleted ||
   outcome.attempted ||
   outcome.moved === true ||
-  outcome.terminal === true
+  outcome.terminal === true ||
+  outcome.leftoversChanged === true
+
+/** Decorates a settled cleanup-flow failure with leftover-mutation
+ * evidence recorded where the disposal RPC returned: once any confirmed
+ * deletion/archival happened (or an unknown-result deletion must be
+ * treated conservatively as mutated), the failure carries
+ * `leftoversChanged` so callers persist it and automatic cleanup spends
+ * its attempt — and its message names the already-deleted files instead
+ * of claiming the tree was left intact. A zero-mutation outcome is
+ * returned untouched (never spends on its own), and evidence already on
+ * the result is never cleared by a later no-op refusal. */
+export const decorateLeftoversChanged = <T extends CleanupFlowOutcome & { message?: string }>(
+  result: T,
+  evidence: { mutated: boolean; deletedPaths: readonly string[] },
+): T => {
+  if (result.deleted) return result
+  if (!evidence.mutated && !result.leftoversChanged) return result
+  // Report only what the evidence verifies: confirmed deletions are named,
+  // the actual blocker text is preserved with any "left it intact" claim
+  // stripped (false once files were deleted/moved), and nothing is claimed
+  // about the branch/worktree outcome — branch deletion may already have
+  // been dispatched with an unconfirmed result.
+  const note = evidence.deletedPaths.length ? `Leftover files already deleted (${evidence.deletedPaths.join(", ")}).` : ""
+  const blocker = (result.message ?? "")
+    .replace(/;?\s*(?:(?:tree and branch|old worktree|worktree|checkout and branch|tree|branch)\s+)?left (?:it )?intact:?/gi, (match) => match.includes(":") ? ": " : "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/;\s*$/, "")
+    .trim()
+  const message = [note, blocker].filter(Boolean).join(" ")
+  return { ...result, leftoversChanged: true, ...(message ? { message } : {}) }
+}
 
 export interface CleanupLedgerEntry {
   at: number
@@ -115,6 +151,70 @@ export const latestCleanupOutcome = (
   }
   return latest
 }
+
+/** Recency bound for resuming a pending cleanup from cache evidence
+ * alone (see shouldResumePendingCleanup): a merged row hydrated within
+ * this window before an upgrade/reload is recent landing evidence; older
+ * rows are historical. */
+export const PENDING_RESUME_WINDOW_MS = 24 * 60 * 60_000
+
+/** Whether a merged PR that currently has NO pending-cleanup record
+ * should gain one (prompt-only, never quarantine consent) because its
+ * landing is already evidenced: the merge is recent and owned by this
+ * checkout, no live arm remains for it, and either a landed tombstone
+ * exists (an arm merged it — possibly confirmed under a previous plugin
+ * version that wrote no record) or the pre-sync GUI arm projection held
+ * it with a cache stamp inside the resume window (arm confirmed, merge
+ * landed, and the app reloaded before any poll could observe the
+ * transition). Unrelated historical merges — old cache stamps, no
+ * tombstone, no prior arm — never resume. */
+export const shouldResumePendingCleanup = (args: {
+  priorArmed: boolean
+  /** False only when an authoritative arms read PROVED no live arm exists;
+   * undefined (read failed) never resumes on this evidence alone. */
+  serverArmPresent: boolean | undefined
+  landedPresent: boolean
+  pullMerged: boolean
+  liveMatch: boolean
+  cacheStamp: number | undefined
+  now: number
+}): boolean =>
+  args.pullMerged && args.liveMatch && args.serverArmPresent === false &&
+  (args.landedPresent ||
+    (args.priorArmed && args.cacheStamp !== undefined && args.cacheStamp >= args.now - PENDING_RESUME_WINDOW_MS))
+
+/** Identity map for staged deletion: the collected plan nodes PLUS the
+ * staging-created parent directories (e.g. `src/` for a confirmed
+ * `src/scratch.txt`), keyed by staged absolute path. Without the parents,
+ * the per-node ancestor walk finds no identity for a staging-created
+ * parent and wrongly stops deletion of nested paths. */
+export const buildStagedIdentityMap = (
+  plan: readonly { target: string; dev: number; ino: number }[],
+  stagingParents: readonly { target: string; dev: number; ino: number }[],
+): Map<string, { dev: number; ino: number }> =>
+  new Map([...stagingParents, ...plan].map((node) => [node.target, { dev: node.dev, ino: node.ino }]))
+
+/** Pure containment decision for one staged node about to be removed:
+ * the node must match its collected identity (dev+inode+type), and every
+ * ancestor snapshot (walked from the staging root) must match its
+ * expected identity and be a real directory. Any mismatch stops deletion
+ * with the remainder held recoverably in staging. */
+export const stagedNodeContained = (args: {
+  nodeActual: { dev: number; ino: number; directory: boolean }
+  nodeExpected: { dev: number; ino: number; directory: boolean } | undefined
+  ancestorsActual: readonly { dev: number; ino: number; directory: boolean; symlink: boolean }[]
+  ancestorsExpected: readonly ({ dev: number; ino: number } | undefined)[]
+}): boolean =>
+  args.nodeExpected !== undefined &&
+  args.nodeActual.dev === args.nodeExpected.dev &&
+  args.nodeActual.ino === args.nodeExpected.ino &&
+  args.nodeActual.directory === args.nodeExpected.directory &&
+  args.ancestorsActual.length === args.ancestorsExpected.length &&
+  args.ancestorsActual.every((ancestor, index) => {
+    const expected = args.ancestorsExpected[index]
+    return expected !== undefined && !ancestor.symlink && ancestor.directory &&
+      ancestor.dev === expected.dev && ancestor.ino === expected.ino
+  })
 
 /** Whether unattended quarantining may skip its confirmation at dispatch:
  * the live record consents, is bound to a non-empty arm ID, is still the
@@ -665,3 +765,11 @@ export const cleanupResultMessage = (treeRemoved: boolean, branchDeleted: boolea
   if (sessionMoved) return `${moved}old worktree left intact${detail ? `: ${detail}` : ""}`
   return detail ?? "local cleanup was skipped; tree and branch left intact"
 }
+
+/** Message for the tree-removed catch path where the branch-delete RPC's
+ * result was lost: the session move and worktree removal are verified
+ * facts, but whether the branch still exists is NOT — so no kept/deleted
+ * branch claim is made (cleanupResultMessage's "local branch kept" is
+ * only for confirmed branch-delete refusals). */
+export const treeRemovedBranchUnconfirmedMessage = (detail: string, sessionMoved = false): string =>
+  `${sessionMoved ? "session switched to the base checkout; " : ""}worktree removed: ${detail}`
