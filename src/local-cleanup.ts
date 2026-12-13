@@ -104,7 +104,7 @@ export interface CleanupFlowOutcome {
    * outcome or park on the confirmation backoff. Like `needsConfirmation`
    * it never spends the attempt. */
   busySuppressed?: boolean
-  /** Leftover paths were permanently deleted or archived (tree mutated)
+  /** Leftover paths were permanently deleted (tree mutated)
    * even though branch deletion was not reached: manual/merge callers
    * persist a branch-delete-failed ledger entry on this alone, since no
    * recovery folder may exist to trigger recording via recoveryPaths. */
@@ -120,7 +120,7 @@ export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =
 
 /** Decorates a settled cleanup-flow failure with leftover-mutation
  * evidence recorded where the disposal RPC returned: once any confirmed
- * deletion/archival happened (or an unknown-result deletion must be
+ * deletion happened (or an unknown-result deletion must be
  * treated conservatively as mutated), the failure carries
  * `leftoversChanged` so callers persist it and automatic cleanup spends
  * its attempt — and its message names the already-deleted files instead
@@ -183,7 +183,7 @@ export const latestCleanupOutcome = (
 export const PENDING_RESUME_WINDOW_MS = 24 * 60 * 60_000
 
 /** Whether a merged PR that currently has NO pending-cleanup record
- * should gain one (prompt-only, never quarantine consent) because its
+ * should gain one (prompt-only; no record ever pre-authorizes deletion) because its
  * landing is already evidenced: the merge is recent and owned by this
  * checkout, no live arm remains for it, and either a landed tombstone
  * exists (an arm merged it — possibly confirmed under a previous plugin
@@ -240,38 +240,22 @@ export const stagedNodeContained = (args: {
       ancestor.dev === expected.dev && ancestor.ino === expected.ino
   })
 
-/** Whether unattended quarantining may skip its confirmation at dispatch:
- * the live record consents, is bound to a non-empty arm ID, is still the
- * SAME arm captured at cleanup entry, and positive landed evidence names
- * that arm. The non-empty check matters: persisted records could in
- * principle carry consent with no armID, and `undefined === undefined`
- * against a missing tombstone must never authorize the skip. */
-export const quarantineSkipAllowed = (
-  live: { quarantineConsent: boolean; armID?: string } | undefined,
-  entryArmID: string | undefined,
-  landedArmID: string | undefined,
-): boolean =>
-  live?.quarantineConsent === true &&
-  typeof live.armID === "string" && live.armID !== "" &&
-  live.armID === entryArmID &&
-  landedArmID === live.armID
-
-/** The grant fields a pending-cleanup write produces for an existing
- * record. Arm-time writes replace the grant wholesale (a replacement arm
- * confirmed without quarantining must not inherit its predecessor's
- * consent); transition writes (no armID) preserve it; and an
- * UNVERIFIED arm acknowledgement — a delayed reply whose authoritative
- * read did not confirm it as the current arm — is insert-only: it may
- * create a fallback record but must never overwrite a newer grant
- * already stored for the same checkout (out-of-order replies). */
+/** The arm field a pending-cleanup write produces for an existing
+ * record. Arm-time writes replace it wholesale (a replacement arm must
+ * not inherit its predecessor's binding); transition writes (no armID)
+ * preserve it; and an UNVERIFIED arm acknowledgement — a delayed reply
+ * whose authoritative read did not confirm it as the current arm — is
+ * insert-only: it may create a fallback record but must never overwrite
+ * a newer binding already stored for the same checkout (out-of-order
+ * replies). Leftover deletion is never pre-authorized by a record. */
 export const pendingCleanupFields = (
-  existing: { armID?: string; quarantineConsent: boolean } | undefined,
-  write: { armID?: string; quarantineConsent: boolean; insertOnly?: boolean },
-): { armID?: string; quarantineConsent: boolean } => {
-  if (!existing) return { armID: write.armID, quarantineConsent: write.quarantineConsent }
-  if (write.insertOnly) return { armID: existing.armID, quarantineConsent: existing.quarantineConsent }
-  if (write.armID !== undefined) return { armID: write.armID, quarantineConsent: write.quarantineConsent }
-  return { armID: existing.armID, quarantineConsent: existing.quarantineConsent }
+  existing: { armID?: string } | undefined,
+  write: { armID?: string; insertOnly?: boolean },
+): { armID?: string } => {
+  if (!existing) return { armID: write.armID }
+  if (write.insertOnly) return { armID: existing.armID }
+  if (write.armID !== undefined) return { armID: write.armID }
+  return { armID: existing.armID }
 }
 
 /** Whether a branch ref resolved as a symbolic ref to another branch:
@@ -324,34 +308,6 @@ export const branchDeletePushArgs = (args: { directory: string; branch: string; 
   args.directory,
   `:refs/heads/${args.branch}`,
 ]
-
-/** Whether a pending record's quarantine grant (recorded under `armID` at
- * arm time) must be REVOKED on positive evidence from the authoritative
- * arm list:
- * - landed evidence for the PR exists: revoked unless THIS arm landed it;
- * - else a live server arm exists: revoked unless it is still this arm.
- * Missing evidence (arm gone, nothing landed on record) does NOT revoke
- * here — evidence may still arrive (the landing arm records it) — but it
- * also does not authorize skipping the prompt: the dispatch check
- * requires a positive landed match, so the cleanup prompts until
- * evidence lands. Transition records carry no armID and never hold
- * consent: never revoked here (there is nothing to revoke). Repo
- * comparison is exact, matching `latestCleanupOutcome`. */
-export const armGrantRevoked = (
-  record: { repo: { host: string; owner: string; repo: string }; number: number; armID?: string },
-  arms: readonly { repo: { host: string; owner: string; repo: string }; number: number; armID?: string }[],
-  landed: readonly { repo: { host: string; owner: string; repo: string }; number: number; armID: string }[],
-): boolean => {
-  if (record.armID === undefined) return false
-  const samePR = (candidate: { repo: { host: string; owner: string; repo: string }; number: number }): boolean =>
-    candidate.number === record.number &&
-    candidate.repo.host === record.repo.host && candidate.repo.owner === record.repo.owner && candidate.repo.repo === record.repo.repo
-  const landedArm = landed.find(samePR)
-  if (landedArm) return landedArm.armID !== record.armID
-  const liveArm = arms.find(samePR)
-  if (liveArm?.armID !== undefined) return liveArm.armID !== record.armID
-  return false
-}
 
 /** Whether the latest cleanup outcome for this PR already is this exact
  * outcome, so a retryable block re-polled every cycle records (and toasts)
@@ -811,6 +767,47 @@ export const newLeftoverEntries = (current: readonly LeftoverEntry[], confirmed:
 export const leftoverManifestEncoding = (nodes: readonly { path: string; directory: boolean }[]): string => {
   const sorted = [...nodes].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
   return sorted.map((node) => `${node.directory ? "d" : "f"}:${new TextEncoder().encode(node.path).length}:${node.path}`).join("\n")
+}
+
+/** Display path of a staged leftover node: entry paths for directories
+ * carry a trailing slash in git status, while confirmed manifests use
+ * normalized (no trailing slash) root-relative paths. Rebase a staged
+ * node's relative path onto the normalized entry path so the staged
+ * manifest hashes identically to the confirmed one (a trailing slash
+ * would double it for descendants and never match). */
+export const rebasedLeftoverPath = (path: string, relativePath: string): string => {
+  const base = path.replace(/\/+$/, "")
+  return relativePath ? `${base}/${relativePath}` : base
+}
+
+/** The reply shape for deleteLocalLeftovers: optional fields are OMITTED
+ * when absent, never present-but-undefined. The RPC transport rejects
+ * non-JSON values, and an undefined field on a successful reply
+ * previously turned the whole response into a 500 after the files were
+ * already deleted (#79 regression, introduced with the unconditional
+ * wrapper returns). */
+export const deleteLeftoversReply = (result: { disposed: boolean; remaining?: string; deletedPaths?: readonly string[]; message?: string }): { deleted: boolean; remaining?: string; deletedPaths?: string[]; message?: string } => ({
+  deleted: result.disposed,
+  ...(result.remaining !== undefined ? { remaining: result.remaining } : {}),
+  ...(result.deletedPaths !== undefined ? { deletedPaths: [...result.deletedPaths] } : {}),
+  ...(result.message !== undefined ? { message: result.message } : {}),
+})
+
+/** One node of a held-tree purge plan, with its captured identity. */
+export interface HeldPlanNode { target: string; directory: boolean; dev: number; ino: number }
+
+/** Whether a freshly collected held tree is exactly the captured purge
+ * plan: same paths, device/inode identities, and node types. Any late
+ * addition, removal, or replacement makes it false, and the caller must
+ * preserve the whole held tree (reporting it held) instead of deleting
+ * paths that never passed verification. Order-insensitive. */
+export const heldPlanMatches = (plan: readonly HeldPlanNode[], current: readonly HeldPlanNode[]): boolean => {
+  if (plan.length !== current.length) return false
+  const byTarget = new Map(current.map((node) => [node.target, node]))
+  return plan.every((node) => {
+    const other = byTarget.get(node.target)
+    return other?.dev === node.dev && other?.ino === node.ino && other?.directory === node.directory
+  })
 }
 
 /** Exact equality of two leftover listings (path, kind, expanded file count,

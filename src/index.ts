@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf } from "./local-cleanup"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, deleteLeftoversReply, fastForwardDecision, gitOutputLine, heldPlanMatches, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, rebasedLeftoverPath, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf, type HeldPlanNode } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -20,7 +20,7 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync } from "node:fs"
 import { chmod, link, mkdir, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
@@ -299,7 +299,7 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
     const linked = (await listedWorktrees(commonDir)).includes(root)
     if (!linked) return { root, linked, ...identity }
     // Identity binding for the linked tree, checked here so callers can fail
-    // BEFORE side effects (quarantine, session moves): the tree's `.git`
+    // BEFORE side effects (session moves, deletions): the tree's `.git`
     // pointer and the admin entry's backlink must resolve to each other
     // (either may be relative in --relative-paths worktrees).
     let identityVerified = false
@@ -328,6 +328,62 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
     return { root, linked: false, ...identity, unavailable: true }
   }
 }
+/** Collect a held tree's nodes bottom-up (children before their directory),
+ * never following symlinks and never descending across a filesystem
+ * boundary (a nested mount is outside the verified scope). */
+const collectHeldTree = (target: string, rootDev?: number, out: HeldPlanNode[] = []): HeldPlanNode[] => {
+  const stat = lstatSync(target)
+  if (rootDev !== undefined && stat.dev !== rootDev)
+    throw new Error(`held path ${target} crosses a filesystem mount; left held`)
+  if (!stat.isDirectory()) {
+    out.push({ target, directory: false, dev: stat.dev, ino: stat.ino })
+    return out
+  }
+  for (const name of readdirSync(target)) collectHeldTree(join(target, name), rootDev ?? stat.dev, out)
+  out.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
+  return out
+}
+
+/** Whether a collected held node still matches its captured identity. */
+const heldNodeMatches = (node: HeldPlanNode): boolean => {
+  const current = lstatSync(node.target)
+  return current.dev === node.dev && current.ino === node.ino && current.isDirectory() === node.directory
+}
+
+/** Whether every ancestor of a held node up to the pinned holding root
+ * still matches its captured identity (plan node, or the holding root's
+ * own pinned dev+inode) and is a real directory. An ancestor outside the
+ * captured plan fails closed instead of walking to the filesystem root. */
+const heldAncestorsMatch = (holdingRoot: string, holdingRootIdentity: { dev: number; ino: number }, expected: ReadonlyMap<string, { dev: number; ino: number }>, target: string): boolean => {
+  let ancestor = dirname(target)
+  for (;;) {
+    const identity = ancestor === holdingRoot ? holdingRootIdentity : expected.get(ancestor)
+    if (!identity) return false
+    const stat = lstatSync(ancestor)
+    if (!stat.isDirectory() || stat.isSymbolicLink() || stat.dev !== identity.dev || stat.ino !== identity.ino) return false
+    if (ancestor === holdingRoot) return true
+    ancestor = dirname(ancestor)
+  }
+}
+
+/** Permanently purge one held tree from its CAPTURED plan only: the tree
+ * must still be exactly the captured plan (heldPlanMatches — late
+ * additions, removals, or replacements abort the purge untouched), then
+ * every node is re-verified (identity + pinned ancestors) immediately
+ * before its bottom-up removal. Throws on any mismatch; the caller
+ * reports the remainder as held, never as deleted. */
+const purgeHeldTree = async (holdingRoot: string, holdingRootIdentity: { dev: number; ino: number }, tree: string, plan: readonly HeldPlanNode[]): Promise<void> => {
+  if (!heldPlanMatches(plan, collectHeldTree(tree)))
+    throw new Error(`held tree at ${tree} changed since verification; left held`)
+  const expected = new Map(plan.map((node) => [node.target, { dev: node.dev, ino: node.ino }]))
+  for (const node of plan) {
+    if (!heldNodeMatches(node) || !heldAncestorsMatch(holdingRoot, holdingRootIdentity, expected, node.target))
+      throw new Error(`held path ${node.target} changed during purge`)
+    if (node.directory) await rmdir(node.target)
+    else await unlink(node.target)
+  }
+}
+
 /** Remove a manually created linked worktree the host never registered. Only
  * the git-verified shape qualifies, re-checked immediately before removal:
  * the directory is the exact worktree root (never widened to a root the
@@ -335,9 +391,10 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
  * listed by `worktree list`, on the expected branch at the expected head
  * SHA, and clean including ignored files (a plain `worktree remove` would
  * silently delete ignored files such as a local `.env`). The tree is then
- * renamed into an owner-only holding folder, re-verified there, and
- * unregistered by removing only its admin entry — contents stay recoverable
- * at the returned holding path. */
+ * renamed into an owner-only holding folder as a transactional snapshot,
+ * re-verified there, unregistered by moving only its admin entry, and
+ * finally purged permanently (identity-bound, bottom-up). The holding
+ * path is returned only when that purge or a rollback fails. */
 const removeLocalWorktree = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string) => {
   try {
     if (!safeBranch(branch))
@@ -411,7 +468,11 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       }
     }
     const cleanlinessBlocker = async (dir: string, explicitGitDir = false): Promise<string | undefined> => {
-      const prefix = explicitGitDir ? ["--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
+      // --no-optional-locks on the held-tree reads: plain `git status`
+      // refreshes (rewrites) the admin index, replacing its inode and
+      // invalidating the captured purge plan through no fault of any
+      // writer. Lock-free reads leave the captured identities intact.
+      const prefix = explicitGitDir ? ["--no-optional-locks", "--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
       const current = (await exec("git", [...prefix, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
       if (current !== branch) return "local worktree is not on the PR branch; left it intact"
       const head = (await exec("git", [...prefix, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
@@ -424,8 +485,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const blocker = await cleanlinessBlocker(directory)
     if (blocker) return { removed: false, message: blocker }
     // Snapshot by rename into an owner-only holding folder, re-verify, then
-    // unregister by moving the verified admin entry into recoverable storage
-    // instead of purging anything: files created at the original path after
+    // unregister by moving the verified admin entry into storage, and purge
+    // the held copy only after unregister succeeds: files created at the original path after
     // the rename are preserved, late arrivals inside the held tree are caught
     // by the post-rename check, a writer already inside the tree can only
     // write into the recoverable holding copy, and a later failure moves both
@@ -433,7 +494,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     // BEFORE the first rename, so an interruption at any later step still
     // leaves a durable record tying tree, admin entry, and recovery ref
     // together for manual restoration.
-    const holdingRoot = join(dirname(toplevel), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
+    const holdingRoot = join(dirname(toplevel), `.muninn-holding-${process.pid}-${randomUUID()}`)
     await mkdir(holdingRoot, { mode: 0o700 })
     await chmod(holdingRoot, 0o700)
     const held = join(holdingRoot, basename(toplevel))
@@ -441,6 +502,9 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const recoveryRef = `refs/muninn/recovery/${randomUUID()}`
     let adminMoved = false
     let recoveryRefCreated = false
+    let heldPlan: HeldPlanNode[] | undefined
+    let adminPlan: HeldPlanNode[] | undefined
+    let holdingRootIdentity: { dev: number; ino: number } | undefined
     await writeFile(join(holdingRoot, "muninn-holding.json"), `${JSON.stringify({
       originalPath: toplevel,
       heldPath: held,
@@ -465,15 +529,23 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
         throw new Error("worktree .git changed during removal; left intact")
       if (!verifyAdminEntry())
         throw new Error("worktree admin entry changed during removal; left intact")
+      // Capture the purge plans BEFORE the held cleanliness check: only
+      // identities captured here may be purged after unregister. Anything
+      // arriving later (a writer still inside the held tree) is outside
+      // the captured plan and is preserved + reported, never adopted.
+      const holdingRootStat = lstatSync(holdingRoot)
+      holdingRootIdentity = { dev: holdingRootStat.dev, ino: holdingRootStat.ino }
+      heldPlan = collectHeldTree(held)
+      adminPlan = collectHeldTree(gitDir).map((node) => ({ ...node, target: node.target === gitDir ? adminHeld : join(adminHeld, relative(gitDir, node.target)) }))
       const postBlocker = await cleanlinessBlocker(held, true)
       if (postBlocker) throw new Error(`worktree changed during removal (${postBlocker})`)
       if (existsSync(join(gitDir, "locked")))
         throw new Error("worktree is locked; left intact")
       // Preserve the merged tip against GC once the branch ref is deleted:
       // a recovery ref in the shared repository keeps the (possibly
-      // squash-only) commit reachable until the holding copy is discarded.
+      // squash-only) commit reachable until the held copy is purged.
       // Named in the manifest (written before the first rename); removed
-      // again only on a full rollback.
+      // again on a full rollback or after a successful purge.
       await exec("git", ["-C", canonicalDirectory, "update-ref", recoveryRef, expectedHeadSha], { timeout: 30_000 })
       recoveryRefCreated = true
       if (!verifyAdminEntry())
@@ -498,7 +570,21 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
         await exec("git", ["-C", canonicalDirectory, "update-ref", "-d", recoveryRef], { timeout: 30_000 }).catch(() => undefined)
       return { removed: false, message: `worktree removal failed; left it intact: ${detail}` }
     }
-    return { removed: true, holding: holdingRoot }
+    try {
+      await purgeHeldTree(holdingRoot, holdingRootIdentity!, held, heldPlan!)
+      await purgeHeldTree(holdingRoot, holdingRootIdentity!, adminHeld, adminPlan!)
+      await unlink(join(holdingRoot, "muninn-holding.json"))
+      await rmdir(holdingRoot)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      return { removed: true, holding: holdingRoot, message: `worktree removed; held copy could not be fully deleted, files held at ${holdingRoot}: ${detail}` }
+    }
+    if (recoveryRefCreated) {
+      const refError = await exec("git", ["-C", canonicalDirectory, "update-ref", "-d", recoveryRef], { timeout: 30_000 }).then(() => undefined, (error: unknown) => error instanceof Error ? error.message : String(error))
+      if (refError !== undefined)
+        return { removed: true, message: `worktree removed; recovery ref could not be deleted: ${recoveryRef}: ${refError}` }
+    }
+    return { removed: true }
   } catch (error) {
     return { removed: false, message: error instanceof Error ? error.message : String(error) }
   }
@@ -584,48 +670,46 @@ const listLocalLeftovers = async (directory: string) => {
     return { entries: [], message: error instanceof Error ? error.message : String(error) }
   }
 }
-/** Dispose of confirmed leftover paths from a worktree: archive moves them
- * into a recoverable Muninn quarantine folder beside it (nothing permanently
- * deleted); delete permanently removes only individually confirmed LEAF
- * entries (files/symlinks, identity-bound in staging) and archives
- * directory trees instead — only ever on an explicit user choice in the
- * cleanup dialog, never unattended. The directory
- * must be the exact root of the worktree linked to the canonical checkout
- * the caller gated. Each path is verified immediately before its own disposal:
- * PR branch/head and tracked cleanliness rechecked, safe relative path, no
- * symlink segment crossed, non-symlink target resolving inside the root, no
- * tracked files beneath it (literal pathspecs), currently untracked or
- * ignored, no embedded or bare repository beneath it, and the filesystem
- * plan about to be disposed hashing exactly to the confirmed manifest. The
- * disposal is a single rename (archive) per top-level path after an ancestor
- * revalidation; delete instead stages the verified target into an
- * owner-only staging folder, revalidates the staged tree's identity
+/** Permanently delete confirmed leftover paths from a worktree, files and
+ * folder trees alike — only ever on an explicit user choice in the cleanup
+ * dialog, never unattended; there is no archive/quarantine mode. The
+ * directory must be the exact root of the worktree linked to the canonical
+ * checkout the caller gated. Each path is verified immediately before its
+ * own disposal: PR branch/head and tracked cleanliness rechecked, safe
+ * relative path, no symlink segment crossed, non-symlink target resolving
+ * inside the root, no tracked files beneath it (literal pathspecs),
+ * currently untracked or ignored, no embedded or bare repository beneath
+ * it, and the filesystem plan about to be deleted hashing exactly to the
+ * confirmed manifest. Disposal stages the verified target (file, symlink,
+ * or whole folder tree) into an owner-only staging folder under an
+ * immediate-child name, revalidates the staged tree's identity
  * (dev+inode) and manifest, binds every removal to the collected node and
  * ancestor identities, and deletes only verified entries bottom-up,
  * reporting any partial deletion with the staging location (staged
  * directories are never restored over a recreated path — they stay held
- * recoverably; files/symlinks restore via atomic link). A path that
- * vanished since the confirmation is already gone and is skipped. */
-const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; archived?: string[]; deletedPaths?: string[]; message?: string }> => {
+ * recoverably at the staging root; files/symlinks restore via atomic
+ * link). A path that vanished since the confirmation is already gone and
+ * is skipped. */
+const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]): Promise<{ disposed: boolean; remaining?: string; deletedPaths?: string[]; message?: string }> => {
   if (!safeBranch(branch))
     return { disposed: false, message: "local branch name is not safe to clean up" }
-  let quarantineRoot = ""
   let deleteStagingRoot = ""
-  let disposedAny = false
   const deletedPaths: string[] = []
-  const archivedPaths: string[] = []
   let removedInEntry: string[] = []
+  let removedInEntryCount = 0
   let deleteStagingRootIdentity: { dev: number; ino: number } | undefined
   // Partial deletions are reported explicitly on every failure path
   // (including the outer catch): completed entries and nodes removed
   // within the current entry are named, never silently implied.
+  // Partial-deletion evidence is bounded: completed top-level entries are
+  // exact, the incomplete entry contributes its first 8 removed paths as
+  // a sample plus a count. A huge folder tree failing partway must not
+  // produce a multi-megabyte RPC reply or store record.
   const partialNote = (): string => {
-    const all = [...deletedPaths, ...removedInEntry]
-    return mode === "delete" && all.length ? `Deleted already: ${all.join(", ")}. ` : ""
+    const sample = [...deletedPaths, ...removedInEntry]
+    const total = deletedPaths.length + removedInEntryCount
+    return total ? `Deleted already: ${sample.join(", ")}${total > sample.length ? ` (+${total - sample.length} more)` : ""}. ` : ""
   }
-  const archivedNote = (): string =>
-    mode === "delete" && archivedPaths.length ? `Archived folders: ${archivedPaths.join(", ")} (held at ${quarantineRoot}). ` : ""
-  let quarantineRootCreated = false
   let deleteStagingCreated = false
   try {
     const root = await toplevelOf(directory).catch(() => "")
@@ -636,16 +720,24 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       return { disposed: false, message: "local tree is not the verified linked worktree of the base checkout; leftover files kept" }
     const rootPhysical = resolveOnePath(root)
     if (!rootPhysical) return { disposed: false, message: "local tree root could not be resolved; leftover files kept" }
-    quarantineRoot = join(dirname(root), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
     deleteStagingRoot = join(dirname(root), `.muninn-delete-staging-${process.pid}-${randomUUID()}`)
-    const fail = (message: string, remaining?: string) => ({
-      disposed: false,
-      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
-      remaining,
-      archived: archivedPaths.length ? [...archivedPaths] : undefined,
-      deletedPaths: [...deletedPaths, ...removedInEntry].length ? [...deletedPaths, ...removedInEntry] : undefined,
-      message: `${partialNote()}${archivedNote()}${message}`,
-    })
+    const fail = (message: string, remaining?: string) => {
+      // An early failure may leave the lazily created staging root empty
+      // (failure before the first rename, or after every staged node was
+      // restored): remove it instead of stranding an empty folder. A
+      // non-empty root holds a reported remainder and stays.
+      if (remaining === undefined && deleteStagingCreated) {
+        try {
+          if (readdirSync(deleteStagingRoot).length === 0) rmdirSync(deleteStagingRoot)
+        } catch {}
+      }
+      return {
+        disposed: false,
+        ...(remaining !== undefined ? { remaining } : {}),
+        ...([...deletedPaths, ...removedInEntry].length ? { deletedPaths: [...deletedPaths, ...removedInEntry] } : {}),
+        message: `${partialNote()}${message}`,
+      }
+    }
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
     const gitStateBlocker = async (): Promise<string | undefined> => {
@@ -660,9 +752,12 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     type PlanNode = { target: string; directory: boolean; dev: number; ino: number }
     const planManifest = (plan: readonly PlanNode[]): string =>
       createHash("sha256").update(leftoverManifestEncoding(plan.map((node) => ({ path: relative(root, node.target).split(sep).join("/"), directory: node.directory })))).digest("hex")
-    const collect = async (target: string, displayPath: string, rootDev?: number): Promise<PlanNode[]> => {
+    const collect = async (target: string, displayPath: string, rootDev?: number, out: PlanNode[] = []): Promise<PlanNode[]> => {
       const stat = lstatSync(target)
-      if (!stat.isDirectory()) return [{ target, directory: false, dev: stat.dev, ino: stat.ino }]
+      if (!stat.isDirectory()) {
+        out.push({ target, directory: false, dev: stat.dev, ino: stat.ino })
+        return out
+      }
       // Never descend across a filesystem boundary: a nested mount inside
       // the confirmed scope would put outside files in the disposal plan.
       if (rootDev !== undefined && stat.dev !== rootDev)
@@ -670,11 +765,10 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       const names = await readdir(target)
       if (names.includes(".git") || (names.includes("HEAD") && names.includes("objects") && names.includes("refs")))
         throw new Error(`leftover path ${displayPath} contains a repository; kept`)
-      const plan: PlanNode[] = []
       for (const name of names)
-        plan.push(...await collect(join(target, name), displayPath, rootDev ?? stat.dev))
-      plan.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
-      return plan
+        await collect(join(target, name), displayPath, rootDev ?? stat.dev, out)
+      out.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
+      return out
     }
     for (const entry of entries) {
       const path = entry.path
@@ -738,30 +832,6 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       }
       if (planManifest(plan) !== entry.manifest)
         return fail(`leftover path ${path} changed since confirmation; kept`)
-      // Permanent deletion is only for individually confirmed LEAF entries
-      // (files/symlinks), staged identity-bound under the private staging
-      // root. Directory TREES are never permanently deleted — in delete
-      // mode they archive recoverably instead, exactly like archive mode,
-      // and are reported as archived (pathname operations cannot anchor
-      // recursive tree deletion to verified identities at mutation time).
-      const planRootIsDirectory = plan.find((node) => node.target === target)?.directory === true
-      const archiveThis = mode === "archive" || planRootIsDirectory
-      const destination = join(quarantineRoot, ...segments)
-      if (archiveThis) {
-        try {
-          // Owner-only root, created lazily at the first actual move (never
-          // reported as a recovery location until something lands in it) and
-          // fully prepared before the last ancestor check below.
-          if (!quarantineRootCreated) {
-            await mkdir(quarantineRoot, { mode: 0o700 })
-            await chmod(quarantineRoot, 0o700)
-            quarantineRootCreated = true
-          }
-          await mkdir(dirname(destination), { recursive: true })
-        } catch (error) {
-          return fail(`quarantine folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
-        }
-      }
       // Ancestor revalidation immediately before the single rename: a
       // directory swapped for a symlink after collection stops the move
       // instead of redirecting it outside the worktree.
@@ -780,201 +850,179 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           break
         }
         if (!ancestorStat.isDirectory())
-          return fail(`leftover path ${path} changed during quarantine; stopped`)
+          return fail(`leftover path ${path} changed during deletion; stopped`)
       }
       if (ancestorGone) continue
-      if (archiveThis) {
+      // Delete via staging, never a recursive rm on the live tree:
+      // rename the verified target (file, symlink, or whole folder tree) into the owner-only staging
+      // root as an IMMEDIATE CHILD under a unique generated name — no
+      // intermediate directories exist below the private root, so the
+      // ancestor chain at mutation time is exactly that root (identity
+      // captured at creation) and cannot be swapped underneath the
+      // unlink. Revalidate the staged target's identity (dev+ino) and
+      // manifest against the original collection, then remove it
+      // node by node, bottom-up.
+      // The original path is kept separately for reporting/recovery.
+      // A staged mismatch restores files/symlinks via atomic link(),
+      // else reports the staging folder as the recovery point
+      // (partial deletion is reported explicitly, never silently).
+      const staged = join(deleteStagingRoot, randomUUID())
+      try {
+        if (!deleteStagingCreated) {
+          await mkdir(deleteStagingRoot, { mode: 0o700 })
+          await chmod(deleteStagingRoot, 0o700)
+          const rootStat = lstatSync(deleteStagingRoot)
+          deleteStagingRootIdentity = { dev: rootStat.dev, ino: rootStat.ino }
+          deleteStagingCreated = true
+        }
+      } catch (error) {
+        return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      removedInEntry = []
+      removedInEntryCount = 0
+      try {
+        await rename(target, staged)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        if (errorCode(error) === "ENOENT") continue
+        return fail(`leftover files could not be staged for deletion: ${detail}`)
+      }
+      // Restore is no-clobber for files/symlinks via link()+unlink (link
+      // fails EEXIST atomically if the original path was recreated).
+      // Directories are NEVER restored: even after an atomic mkdir, a
+      // child created in the fresh directory could be overwritten by a
+      // per-child rename — the staged copy stays put and is reported.
+      const restoreOrFail = async (message: string) => {
         try {
-          await rename(target, destination)
-          disposedAny = true
-          if (mode === "delete") archivedPaths.push(path)
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error)
-          if (errorCode(error) === "ENOENT") continue
-          return fail(`leftover files could not be moved to quarantine: ${detail}`)
-        }
-      } else {
-        // Delete via staging, never a recursive rm on the live tree:
-        // rename the verified LEAF target into the owner-only staging
-        // root as an IMMEDIATE CHILD under a unique generated name — no
-        // intermediate directories exist below the private root, so the
-        // ancestor chain at mutation time is exactly that root (identity
-        // captured at creation) and cannot be swapped underneath the
-        // unlink. Revalidate the staged leaf's identity (dev+ino) and
-        // manifest against the original collection, then unlink just it.
-        // The original path is kept separately for reporting/recovery.
-        // A staged mismatch restores files/symlinks via atomic link(),
-        // else reports the staging folder as the recovery point
-        // (partial deletion is reported explicitly, never silently).
-        const staged = join(deleteStagingRoot, randomUUID())
-        try {
-          if (!deleteStagingCreated) {
-            await mkdir(deleteStagingRoot, { mode: 0o700 })
-            await chmod(deleteStagingRoot, 0o700)
-            const rootStat = lstatSync(deleteStagingRoot)
-            deleteStagingRootIdentity = { dev: rootStat.dev, ino: rootStat.ino }
-            deleteStagingCreated = true
-          }
-        } catch (error) {
-          return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
-        }
-        const stagingParents: { target: string; dev: number; ino: number }[] = []
-        removedInEntry = []
-        try {
-          await rename(target, staged)
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error)
-          if (errorCode(error) === "ENOENT") continue
-          return fail(`leftover files could not be staged for deletion: ${detail}`)
-        }
-        disposedAny = true
-        // Restore is no-clobber for files/symlinks via link()+unlink (link
-        // fails EEXIST atomically if the original path was recreated).
-        // Directories are NEVER restored: even after an atomic mkdir, a
-        // child created in the fresh directory could be overwritten by a
-        // per-child rename — the staged copy stays put and is reported.
-        const restoreOrFail = async (message: string) => {
-          try {
-            const current = lstatSync(staged)
-            if (current.isDirectory())
-              return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
-            await link(staged, target)
-            await unlink(staged)
-            return fail(message)
-          } catch {
-            return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
-          }
-        }
-        let stagedStat
-        try {
-          stagedStat = lstatSync(staged)
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error)
-          return fail(`staged leftover path ${path} could not be inspected; remaining files held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
-        }
-        if (!targetIdentity || stagedStat.dev !== targetIdentity.dev || stagedStat.ino !== targetIdentity.ino)
-          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
-        let stagedPlan: PlanNode[]
-        try {
-          stagedPlan = await collect(staged, path)
-        } catch (error) {
-          return restoreOrFail(error instanceof Error ? error.message : String(error))
-        }
-        const stagedManifest = createHash("sha256").update(leftoverManifestEncoding(stagedPlan.map((node) => {
-          const rel = relative(staged, node.target).split(sep).join("/")
-          return { path: rel ? `${path}/${rel}` : path, directory: node.directory }
-        }))).digest("hex")
-        if (stagedManifest !== entry.manifest)
-          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
-        // Original-vs-staged identity equality: every staged node's
-        // dev+inode must equal the corresponding collected node's — a
-        // replacement during the staging window (same names/types,
-        // different files) is caught here, before anything is removed.
-        const originalIdentity = new Map(plan.map((node) => [relative(target, node.target), { dev: node.dev, ino: node.ino }]))
-        const stagedIdentityOk = stagedPlan.length === originalIdentity.size && stagedPlan.every((node) => {
-          const original = originalIdentity.get(relative(staged, node.target))
-          return original !== undefined && original.dev === node.dev && original.ino === node.ino
-        })
-        if (!stagedIdentityOk)
-          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
-        const identityByTarget = buildStagedIdentityMap(stagedPlan, stagingParents)
-        let leafUnlinked = false
-        for (const node of stagedPlan) {
-          // Identity binding per node (stagedNodeContained): the node's
-          // own dev+inode AND every ancestor's dev+inode (collected plan
-          // nodes, staging-created parents, and the staging root identity
-          // captured at creation) must still match immediately before the
-          // operation. Node/Bun exposes no dirfd-relative unlink, so this
-          // lstat-then-operate sequence against captured identities is
-          // the enforceable bound: any replacement, swapped ancestor, or
-          // bind mount (different inode) stops deletion with the
-          // remainder held recoverably in staging.
-          let contained = false
-          let vanished = false
-          try {
-            const nodeStat = lstatSync(node.target)
-            const ancestorsActual: { dev: number; ino: number; directory: boolean; symlink: boolean }[] = []
-            const ancestorsExpected: ({ dev: number; ino: number } | undefined)[] = []
-            let cur = dirname(node.target)
-            for (;;) {
-              const s = lstatSync(cur)
-              ancestorsActual.push({ dev: s.dev, ino: s.ino, directory: s.isDirectory(), symlink: s.isSymbolicLink() })
-              ancestorsExpected.push(cur === deleteStagingRoot ? deleteStagingRootIdentity : identityByTarget.get(cur))
-              if (cur === deleteStagingRoot || dirname(cur) === cur) break
-              cur = dirname(cur)
-            }
-            const expectedNode = identityByTarget.get(node.target)
-            contained = stagedNodeContained({
-              nodeActual: { dev: nodeStat.dev, ino: nodeStat.ino, directory: nodeStat.isDirectory() },
-              nodeExpected: expectedNode ? { ...expectedNode, directory: node.directory } : undefined,
-              ancestorsActual,
-              ancestorsExpected,
-            })
-          } catch (error) {
-            if (errorCode(error) === "ENOENT") vanished = true
-          }
-          if (vanished) continue
-          if (!contained)
-            return fail(`leftover deletion stopped: staged path ${path} changed during deletion; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
-          try {
-            if (node.directory) await rmdir(node.target)
-            else await unlink(node.target)
-            leafUnlinked = true
-            const rel = relative(staged, node.target).split(sep).join("/")
-            removedInEntry.push(rel ? `${path}/${rel}` : path)
-          } catch (error) {
-            const detail = error instanceof Error ? error.message : String(error)
-            if (errorCode(error) === "ENOENT") continue
-            return fail(`leftover deletion stopped partway; remaining files held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
-          }
-        }
-        // Only an actually-unlinked leaf counts as deleted by Muninn: a
-        // leaf that vanished on its own (ENOENT skip above) is already
-        // gone, but reporting it as our deletion would falsely turn a
-        // later failure into a terminal mutation outcome.
-        if (leafUnlinked) {
-          deletedPaths.push(path)
-          removedInEntry = []
-        }
-        // Staging parents for this entry are empty now; remove best-effort.
-        // The staging root itself stays private (0o700) for the whole batch
-        // and is removed once at the end — never recreated with default
-        // permissions between entries.
-        let parent = dirname(staged)
-        while (parent !== deleteStagingRoot && parent.startsWith(`${deleteStagingRoot}${sep}`)) {
-          await rmdir(parent).catch(() => undefined)
-          parent = dirname(parent)
+          const current = lstatSync(staged)
+          if (current.isDirectory())
+            return fail(`${message}; remaining files held at ${staged} (original path ${path})`, deleteStagingRoot)
+          await link(staged, target)
+          await unlink(staged)
+          return fail(message)
+        } catch {
+          return fail(`${message}; remaining files held at ${staged} (original path ${path})`, deleteStagingRoot)
         }
       }
+      let stagedStat
+      try {
+        stagedStat = lstatSync(staged)
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error)
+        return fail(`staged leftover path ${path} could not be inspected; remaining files held at ${staged}: ${detail}`, deleteStagingRoot)
+      }
+      if (!targetIdentity || stagedStat.dev !== targetIdentity.dev || stagedStat.ino !== targetIdentity.ino)
+        return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+      let stagedPlan: PlanNode[]
+      try {
+        stagedPlan = await collect(staged, path)
+      } catch (error) {
+        return restoreOrFail(error instanceof Error ? error.message : String(error))
+      }
+      // Entry paths for directories carry a trailing slash in git status;
+      // the confirmed manifest uses normalized (no trailing slash) paths,
+      // so hash/report against the rebased path or a folder tree would
+      // always mismatch and never delete.
+      const stagedManifest = createHash("sha256").update(leftoverManifestEncoding(stagedPlan.map((node) => {
+        const rel = relative(staged, node.target).split(sep).join("/")
+        return { path: rebasedLeftoverPath(path, rel), directory: node.directory }
+      }))).digest("hex")
+      if (stagedManifest !== entry.manifest)
+        return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+      // Original-vs-staged identity equality: every staged node's
+      // dev+inode must equal the corresponding collected node's — a
+      // replacement during the staging window (same names/types,
+      // different files) is caught here, before anything is removed.
+      const originalIdentity = new Map(plan.map((node) => [relative(target, node.target), { dev: node.dev, ino: node.ino }]))
+      const stagedIdentityOk = stagedPlan.length === originalIdentity.size && stagedPlan.every((node) => {
+        const original = originalIdentity.get(relative(staged, node.target))
+        return original !== undefined && original.dev === node.dev && original.ino === node.ino
+      })
+      if (!stagedIdentityOk)
+        return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+      const identityByTarget = buildStagedIdentityMap(stagedPlan, [])
+      let nodeRemoved = false
+      for (const node of stagedPlan) {
+        // Identity binding per node (stagedNodeContained): the node's
+        // own dev+inode AND every ancestor's dev+inode (collected plan
+        // nodes and the staging root identity captured at creation)
+        // must still match immediately before the
+        // operation. Node/Bun exposes no dirfd-relative unlink, so this
+        // lstat-then-operate sequence against captured identities is
+        // the enforceable bound: any replacement, swapped ancestor, or
+        // bind mount (different inode) stops deletion with the
+        // remainder held recoverably in staging.
+        let contained = false
+        let vanished = false
+        try {
+          const nodeStat = lstatSync(node.target)
+          const ancestorsActual: { dev: number; ino: number; directory: boolean; symlink: boolean }[] = []
+          const ancestorsExpected: ({ dev: number; ino: number } | undefined)[] = []
+          let cur = dirname(node.target)
+          for (;;) {
+            const s = lstatSync(cur)
+            ancestorsActual.push({ dev: s.dev, ino: s.ino, directory: s.isDirectory(), symlink: s.isSymbolicLink() })
+            ancestorsExpected.push(cur === deleteStagingRoot ? deleteStagingRootIdentity : identityByTarget.get(cur))
+            if (cur === deleteStagingRoot || dirname(cur) === cur) break
+            cur = dirname(cur)
+          }
+          const expectedNode = identityByTarget.get(node.target)
+          contained = stagedNodeContained({
+            nodeActual: { dev: nodeStat.dev, ino: nodeStat.ino, directory: nodeStat.isDirectory() },
+            nodeExpected: expectedNode ? { ...expectedNode, directory: node.directory } : undefined,
+            ancestorsActual,
+            ancestorsExpected,
+          })
+        } catch (error) {
+          if (errorCode(error) === "ENOENT") vanished = true
+        }
+        if (vanished) continue
+        if (!contained)
+          return fail(`leftover deletion stopped: staged path ${path} changed during deletion; remaining files held at ${staged} (original path ${path})`, deleteStagingRoot)
+        try {
+          if (node.directory) await rmdir(node.target)
+          else await unlink(node.target)
+          nodeRemoved = true
+          removedInEntryCount++
+          if (removedInEntry.length < 8) removedInEntry.push(rebasedLeftoverPath(path, relative(staged, node.target).split(sep).join("/")))
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          if (errorCode(error) === "ENOENT") continue
+          return fail(`leftover deletion stopped partway; remaining files held at ${staged} (original path ${path}): ${detail}`, deleteStagingRoot)
+        }
+      }
+      // Only an actually-removed node counts as deleted by Muninn: a
+      // node that vanished on its own (ENOENT skip above) is already
+      // gone, but reporting it as our deletion would falsely turn a
+      // later failure into a terminal mutation outcome.
+      if (nodeRemoved) {
+        deletedPaths.push(path)
+        removedInEntry = []
+        removedInEntryCount = 0
+      }
+      // The staging root itself stays private (0o700) for the whole batch
+      // and is removed once at the end — never recreated with default
+      // permissions between entries. Staged targets are immediate
+      // children, so there are no staging parents to clean per entry.
     }
-    if (mode === "delete" && deleteStagingCreated) await rmdir(deleteStagingRoot).catch(() => undefined)
+    if (deleteStagingCreated) await rmdir(deleteStagingRoot).catch(() => undefined)
     return {
       disposed: true,
-      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
-      archived: archivedPaths.length ? [...archivedPaths] : undefined,
-      deletedPaths: deletedPaths.length ? [...deletedPaths] : undefined,
-      message: archivedPaths.length ? `Archived folders instead of deleting: ${archivedPaths.join(", ")}` : undefined,
+      ...(deletedPaths.length ? { deletedPaths: [...deletedPaths] } : {}),
     }
   } catch (error) {
     return {
       disposed: false,
-      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
-      remaining: mode === "delete" && deleteStagingCreated ? deleteStagingRoot : undefined,
-      archived: archivedPaths.length ? [...archivedPaths] : undefined,
-      deletedPaths: [...deletedPaths, ...removedInEntry].length ? [...deletedPaths, ...removedInEntry] : undefined,
-      message: `${partialNote()}${archivedNote()}${error instanceof Error ? error.message : String(error)}`,
+      ...(deleteStagingCreated ? { remaining: deleteStagingRoot } : {}),
+      ...([...deletedPaths, ...removedInEntry].length ? { deletedPaths: [...deletedPaths, ...removedInEntry] } : {}),
+      message: `${partialNote()}${error instanceof Error ? error.message : String(error)}`,
     }
   }
 }
 
-const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
-  const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "archive")
-  return { quarantined: result.disposed, quarantine: result.quarantine, message: result.message }
-}
-
 const deleteLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
-  const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "delete")
-  return { deleted: result.disposed, remaining: result.remaining, archived: result.archived, deletedPaths: result.deletedPaths, quarantine: result.quarantine, message: result.message }
+  const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries)
+  return deleteLeftoversReply(result)
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
@@ -1415,7 +1463,6 @@ export default Plugin.define({
       localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
       removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
       listLocalLeftovers: async (input) => listLocalLeftovers(input.directory),
-      quarantineLocalLeftovers: async (input) => quarantineLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
       deleteLocalLeftovers: async (input) => deleteLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false, input.expectedBranch, input.expectedHeadSha),
       checkClean: async (input) => checkClean(input.directory),
