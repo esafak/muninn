@@ -561,8 +561,11 @@ const listLocalLeftovers = async (directory: string) => {
  * disposal is a single rename (archive) per top-level path after an ancestor
  * revalidation; delete instead stages the verified target into an
  * owner-only staging folder, revalidates the staged tree's identity
- * (dev+inode) and manifest, and removes only verified entries bottom-up,
- * reporting any partial deletion with the staging location. A path that
+ * (dev+inode) and manifest, binds every removal to the collected node and
+ * ancestor identities, and deletes only verified entries bottom-up,
+ * reporting any partial deletion with the staging location (staged
+ * directories are never restored over a recreated path — they stay held
+ * recoverably; files/symlinks restore via atomic link). A path that
  * vanished since the confirmation is already gone and is skipped. */
 const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; message?: string }> => {
   if (!safeBranch(branch))
@@ -571,6 +574,15 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
   let deleteStagingRoot = ""
   let disposedAny = false
   const deletedPaths: string[] = []
+  let removedInEntry: string[] = []
+  let deleteStagingRootIdentity: { dev: number; ino: number } | undefined
+  // Partial deletions are reported explicitly on every failure path
+  // (including the outer catch): completed entries and nodes removed
+  // within the current entry are named, never silently implied.
+  const partialNote = (): string => {
+    const all = [...deletedPaths, ...removedInEntry]
+    return mode === "delete" && all.length ? `Deleted already: ${all.join(", ")}. ` : ""
+  }
   let quarantineRootCreated = false
   let deleteStagingCreated = false
   try {
@@ -588,9 +600,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       disposed: false,
       quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
       remaining,
-      // Partial deletions across earlier entries are reported explicitly:
-      // files already permanently deleted are named, never silently implied.
-      message: mode === "delete" && deletedPaths.length ? `Deleted already: ${deletedPaths.join(", ")}. ${message}` : message,
+      message: `${partialNote()}${message}`,
     })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
@@ -603,12 +613,12 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       if (!isCleanStatus(trackedStatus)) return "local worktree has tracked changes; leftover files kept"
       return undefined
     }
-    type PlanNode = { target: string; directory: boolean }
+    type PlanNode = { target: string; directory: boolean; dev: number; ino: number }
     const planManifest = (plan: readonly PlanNode[]): string =>
       createHash("sha256").update(leftoverManifestEncoding(plan.map((node) => ({ path: relative(root, node.target).split(sep).join("/"), directory: node.directory })))).digest("hex")
     const collect = async (target: string, displayPath: string, rootDev?: number): Promise<PlanNode[]> => {
       const stat = lstatSync(target)
-      if (!stat.isDirectory()) return [{ target, directory: false }]
+      if (!stat.isDirectory()) return [{ target, directory: false, dev: stat.dev, ino: stat.ino }]
       // Never descend across a filesystem boundary: a nested mount inside
       // the confirmed scope would put outside files in the disposal plan.
       if (rootDev !== undefined && stat.dev !== rootDev)
@@ -619,7 +629,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       const plan: PlanNode[] = []
       for (const name of names)
         plan.push(...await collect(join(target, name), displayPath, rootDev ?? stat.dev))
-      plan.push({ target, directory: true })
+      plan.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
       return plan
     }
     for (const entry of entries) {
@@ -745,12 +755,15 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           if (!deleteStagingCreated) {
             await mkdir(deleteStagingRoot, { mode: 0o700 })
             await chmod(deleteStagingRoot, 0o700)
+            const rootStat = lstatSync(deleteStagingRoot)
+            deleteStagingRootIdentity = { dev: rootStat.dev, ino: rootStat.ino }
             deleteStagingCreated = true
           }
           await mkdir(dirname(staged), { recursive: true })
         } catch (error) {
           return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
         }
+        removedInEntry = []
         try {
           await rename(target, staged)
         } catch (error) {
@@ -759,22 +772,18 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           return fail(`leftover files could not be staged for deletion: ${detail}`)
         }
         disposedAny = true
-        // No-clobber restore: a plain rename back could overwrite a file
-        // recreated at the original path while the staged tree was being
-        // checked. Directories restore via an atomic mkdir (EEXIST when
-        // occupied) plus per-child renames into the fresh directory;
-        // files/symlinks via link()+unlink (link fails EEXIST atomically).
+        // Restore is no-clobber for files/symlinks via link()+unlink (link
+        // fails EEXIST atomically if the original path was recreated).
+        // Directories are NEVER restored: even after an atomic mkdir, a
+        // child created in the fresh directory could be overwritten by a
+        // per-child rename — the staged copy stays put and is reported.
         const restoreOrFail = async (message: string) => {
           try {
             const current = lstatSync(staged)
-            if (current.isDirectory()) {
-              await mkdir(target)
-              for (const name of await readdir(staged)) await rename(join(staged, name), join(target, name))
-              await rmdir(staged)
-            } else {
-              await link(staged, target)
-              await unlink(staged)
-            }
+            if (current.isDirectory())
+              return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
+            await link(staged, target)
+            await unlink(staged)
             return fail(message)
           } catch {
             return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
@@ -801,31 +810,46 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         }))).digest("hex")
         if (stagedManifest !== entry.manifest)
           return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+        const identityByTarget = new Map(stagedPlan.map((node) => [node.target, node]))
         for (const node of stagedPlan) {
-          // Containment per node: the ancestor chain from the staging root
-          // must still be real directories on the staged filesystem, and
-          // the node itself must live on that filesystem — a swapped
-          // symlink ancestor or nested mount after collection stops the
-          // deletion instead of redirecting it outside the staged tree.
+          // Identity binding per node: pathname checks alone (type/device)
+          // would let a same-device replacement at an approved name be
+          // unlinked. The node's own dev+inode AND every ancestor's
+          // dev+inode (captured during staged collection; the staging
+          // root's identity captured at creation) must still match
+          // immediately before the operation — a swapped ancestor, a
+          // replacement entry, or a same-device bind mount (different
+          // inode) stops deletion with the remainder held recoverably
+          // in staging. Node has no dirfd-relative unlink, so this
+          // lstat-then-operate sequence is the enforceable bound.
           let contained = true
+          let vanished = false
           try {
-            let cur = dirname(node.target)
-            for (;;) {
-              const s = lstatSync(cur)
-              if (s.isSymbolicLink() || !s.isDirectory() || s.dev !== stagedStat.dev) { contained = false; break }
-              if (cur === deleteStagingRoot) break
-              cur = dirname(cur)
+            const nodeStat = lstatSync(node.target)
+            contained = nodeStat.dev === node.dev && nodeStat.ino === node.ino && nodeStat.isDirectory() === node.directory
+            if (contained) {
+              let cur = dirname(node.target)
+              for (;;) {
+                const want = cur === deleteStagingRoot ? deleteStagingRootIdentity : identityByTarget.get(cur)
+                if (!want) { contained = false; break }
+                const s = lstatSync(cur)
+                if (s.isSymbolicLink() || !s.isDirectory() || s.dev !== want.dev || s.ino !== want.ino) { contained = false; break }
+                if (cur === deleteStagingRoot) break
+                cur = dirname(cur)
+              }
             }
-            if (contained && lstatSync(node.target).dev !== stagedStat.dev) contained = false
           } catch (error) {
-            if (errorCode(error) === "ENOENT") continue
-            contained = false
+            if (errorCode(error) === "ENOENT") vanished = true
+            else contained = false
           }
+          if (vanished) continue
           if (!contained)
             return fail(`leftover deletion stopped: staged path ${path} changed during deletion; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
           try {
             if (node.directory) await rmdir(node.target)
             else await unlink(node.target)
+            const rel = relative(staged, node.target).split(sep).join("/")
+            removedInEntry.push(rel ? `${path}/${rel}` : path)
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error)
             if (errorCode(error) === "ENOENT") continue
@@ -851,7 +875,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       disposed: false,
       quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
       remaining: mode === "delete" && deleteStagingCreated ? deleteStagingRoot : undefined,
-      message: error instanceof Error ? error.message : String(error),
+      message: `${partialNote()}${error instanceof Error ? error.message : String(error)}`,
     }
   }
 }
