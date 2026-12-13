@@ -3787,6 +3787,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
             if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
               return failLeftover(`${args.blocker}; session moved during cleanup; left it intact`)
+            // Synchronous re-read after the awaited resolve: manual cleanup
+            // supplies no guardConsent, so without this a session switch
+            // during the await would dispatch against the old checkout
+            // unchecked (the previous mutationBlocker rechecked here too).
+            if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
+              return failLeftover(`${args.blocker}; session moved during cleanup; left it intact`)
             if (explicit.guardConsent && !explicit.guardConsent(args.phase))
               return failLeftover(`${args.blocker}; cleanup consent or session state changed; left it intact`)
           } else {
