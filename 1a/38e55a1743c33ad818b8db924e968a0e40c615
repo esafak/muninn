@@ -1,0 +1,19 @@
+src/gui/window.tsx
+  s_d4a0a256a7a4b1::t_7a78deaeb1848e 4226
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "1a38e55a1743c33ad818b8db924e968a0e40c615",
+  "prompts": {},
+  "sessions": {
+    "s_d4a0a256a7a4b1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d921d3e70ffe68HrVofTXQoM8J",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
