@@ -3483,18 +3483,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // different identities for the same checkout.
       const checkout = (await resolvePhysical([directory])).get(directory) ?? null
       if (!checkout) return fail("local checkout could not be resolved; left it intact")
-      // Occupancy is assessed at the verified worktree ROOT, not the
-      // session directory: a session in a subdirectory still switches the
-      // whole tree, so occupants anywhere in it count — while the
-      // session-directory guards below stay bound to `directory`. An
-      // unverifiable root fails closed like an unresolvable checkout.
+      // Occupancy and the Git RPCs act at the verified worktree ROOT, not
+      // the session directory: a session in a subdirectory still switches
+      // the whole tree (occupants anywhere in it count), and a self-push
+      // deletion destination must be the repo root, not a subdirectory —
+      // while the session-directory guards below stay bound to
+      // `directory`. Only a fresh positive mainWorktree result authorizes
+      // canonical cleanup; an unverifiable or changed identity fails
+      // closed like an unresolvable checkout.
       const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory }).catch(() => null)
-      const occupancyRoot = rootInfo?.root ? (await resolvePhysical([rootInfo.root])).get(rootInfo.root) ?? null : null
-      if (!occupancyRoot) return fail("local checkout could not be resolved; left it intact")
-      const sessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), occupancyRoot)
-      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, occupancyRoot, false)
+      const verifiedRoot = rootInfo?.root ? (await resolvePhysical([rootInfo.root])).get(rootInfo.root) ?? null : null
+      if (!verifiedRoot || rootInfo?.mainWorktree !== true) return fail("local checkout could not be resolved; left it intact")
+      const sessions = await physicalSessions(await sessionsAtWorktree(verifiedRoot, { fresh: true }), verifiedRoot)
+      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, verifiedRoot, false)
       if (!occupancy.safe) return fail(occupancyRefusalMessage(occupancy, "another session uses this checkout; local branch left intact"))
-      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
+      const check = await client.rpc(Muninn).checkLocalWorktree({ directory: verifiedRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
       const decision = cleanupDecision({
         enabled: true,
         merged: true,
@@ -3528,13 +3531,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // and the switch RPC itself re-verifies expected branch/SHA at
         // dispatch. Occupancy present and origin idle are both taken from
         // this single fresh listing.
-        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), occupancyRoot)
-        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, occupancyRoot, false)
+        const finalSessions = await physicalSessions(await sessionsAtWorktree(verifiedRoot, { fresh: true }), verifiedRoot)
+        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, verifiedRoot, false)
         if (!finalOccupancy.safe) return fail(occupancyRefusalMessage(finalOccupancy, "another session uses this checkout; local branch left intact"))
         const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
         if (explicit.automatic && (!originEntryFinal || !(originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle))))
           return fail("cleanup consent or session state changed; checkout left intact")
-        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: false })
+        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: verifiedRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: false })
         if (!strictFinal.eligible)
           return fail(strictFinal.message ?? "local checkout has changes; left it intact")
         // Synchronous re-read after the awaited checks: a same-session move
@@ -3547,7 +3550,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           return fail("session moved during cleanup; left it intact")
       }
       switchDispatched = true
-      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true, expectedBranch: pull.headBranch, expectedHeadSha: pull.headSha } : {}) })
+      const switched = await client.rpc(Muninn).checkoutBase({ directory: verifiedRoot, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true, expectedBranch: pull.headBranch, expectedHeadSha: pull.headSha } : {}) })
       if (switched.unconfirmed)
         return fail(switched.message ?? `local checkout switch to ${pull.baseBranch} could not be confirmed; cleanup stopped`, true)
       // A refusal message fails even when previous === baseBranch (the
@@ -3568,7 +3571,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (explicit?.guard && !(await explicit.guard("post")))
         return fail("cleanup consent or session state changed; local branch left intact")
       branchDeleteAttempted = true
-      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true, skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false })
+      const result = await client.rpc(Muninn).deleteLocalBranch({ directory: verifiedRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true, skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false })
       if (result.deleted)
         return { deleted: true, attempted: branchDeleteAttempted, moved: movedBase, fastForwardAttempted, message: [...parts, `local branch ${pull.headBranch} deleted`].join(" · ") }
       return fail(result.message ?? "local branch could not be safely deleted")
