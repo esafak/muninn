@@ -2598,10 +2598,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // dispatch guards re-verify idle at mutation time.
           parts.push("local base unchanged (session busy)")
         } else {
-          // Consent-only guard for the optional pre-prompt fast-forward: it
-          // must never wait for idle and delay the dialog — ff is best-effort
-          // here, and dispatch guards re-verify idle before any mutation.
-          const update = await fastForwardLocalBase(origin, pull, true, (phase) => Promise.resolve(guardConsent(phase)))
+          // Fresh, non-waiting idle check AT the ff dispatch boundary: the
+          // pre-check above can go stale across the awaited project/path
+          // lookups inside fastForwardLocalBase, and its consent-only guard
+          // must never wait for idle and delay the dialog — if busy or
+          // unverifiable at dispatch, ff is skipped (best-effort here) and
+          // the flow proceeds to the prompt.
+          const ffGuard = async (phase: "pre" | "post"): Promise<boolean> => {
+            if (phase === "pre" && await originIdle(resolved, true) !== true) return false
+            return guardConsent(phase)
+          }
+          const update = await fastForwardLocalBase(origin, pull, true, ffGuard)
           parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
         }
       }
@@ -3466,6 +3473,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // while the RPCs were pending must not reach the base switch below.
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
           return fail("session moved during cleanup; left it intact")
+        // Final fresh session validation after all awaited checks: occupancy
+        // present at the earlier read may have changed, and the origin may
+        // have gone busy again — neither may authorize the switch.
+        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
+        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, checkout, false)
+        if (!finalOccupancy.safe) return fail(finalOccupancy.message ?? "another session uses this checkout; local branch left intact")
+        const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
+        if (!originEntryFinal || !(originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle)))
+          return fail("cleanup consent or session state changed; checkout left intact")
         if (explicit.guardConsent && !explicit.guardConsent("pre"))
           return fail("cleanup consent or session state changed; checkout left intact")
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
@@ -3642,14 +3658,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // still busy (the dispatch wait may have exhausted after the user
           // answered long ago — a fresh time window must not reopen the
           // modal cycle). The prompt returns as soon as idle is observed.
+          // Suppression lifts ONLY on a fresh positive idle observation:
+          // a missing origin entry, a failed listing, or a cached idle
+          // snapshot all keep it suppressed — never re-prompt on no evidence.
           const promptSuppressedWhileBusy = async (): Promise<boolean> => {
             if (!explicit?.automatic) return false
             if (!lastCleanupPromptAt.has(promptKey)) return false
-            const sessions = await sessionsAtWorktree(root).catch(() => undefined)
+            const sessions = await sessionsAtWorktree(root, { fresh: true }).catch(() => undefined)
             const originEntry = sessions?.find((candidate) => candidate.id === origin.sessionID)
-            return originEntry !== undefined && !(originEntry.time.idle !== undefined && (originEntry.time.busy === undefined || originEntry.time.busy <= originEntry.time.idle))
+            const idleObserved = originEntry !== undefined && originEntry.time.idle !== undefined && (originEntry.time.busy === undefined || originEntry.time.busy <= originEntry.time.idle)
+            return !idleObserved
           }
+          // Only AUTOMATIC prompts mark suppression history: a manual
+          // prompt must not suppress the first automatic prompt later.
           const markPromptShown = (): void => {
+            if (!explicit?.automatic) return
             lastCleanupPromptAt.set(promptKey, Date.now())
             if (lastCleanupPromptAt.size > 256) lastCleanupPromptAt.delete(lastCleanupPromptAt.keys().next().value!)
           }
@@ -3938,6 +3961,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // while the RPCs were pending must not reach the session move below.
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
+        // Final fresh session validation after all awaited checks: occupancy
+        // and origin idleness are re-read fresh (the wait above and the
+        // dialog interval can both have changed them), and any other
+        // occupants must still be exactly the set the confirmation covered.
+        const finalSessions = await physicalSessions(await sessionsAtWorktree(root, { fresh: true }), rootPhysical)
+        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, rootPhysical, false)
+        const finalIdle = leftoverCleanupOccupancyDecision(finalSessions, origin.sessionID, rootPhysical, false)
+        const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
+        const originIdleNow = originEntryFinal !== undefined && originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle)
+        const occupancyOk = finalOccupancy.safe || (confirmedLeftoverCleanup && finalIdle.safe && coveredBy(finalIdle.otherSessionIDs, consentedOccupants ?? []))
+        if (!originIdleNow)
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "cleanup consent or session state changed; left it intact" }
+        if (!occupancyOk)
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "worktree occupants changed; retry cleanup so the current occupants can be confirmed" }
         if (explicit.guardConsent && !explicit.guardConsent("pre"))
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "cleanup consent or session state changed; left it intact" }
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
