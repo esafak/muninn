@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -24,6 +24,47 @@ describe("shouldResumePendingCleanup", () => {
   test("an unavailable arms read (undefined) is not evidence of no arm", () => {
     expect(shouldResumePendingCleanup({ ...base, landedPresent: true, serverArmPresent: undefined })).toBe(false)
     expect(shouldResumePendingCleanup({ ...base, priorArmed: true, serverArmPresent: undefined })).toBe(false)
+  })
+})
+
+describe("buildStagedIdentityMap + stagedNodeContained", () => {
+  const root = "/stage"
+  const rootId = { dev: 1, ino: 10 }
+  // Regression: a confirmed nested leftover (src/scratch.txt) stages into
+  // a staging-created `src/` parent that is NOT in the collected plan —
+  // without parent identities the ancestor walk finds nothing and the
+  // deletion of an unchanged nested path always stops.
+  test("nested leftover inside a tracked directory verifies when staging parents are mapped", () => {
+    const plan = [{ target: `${root}/src/scratch.txt`, dev: 1, ino: 99 }]
+    const parents = [{ target: `${root}/src`, dev: 1, ino: 50 }]
+    const map = buildStagedIdentityMap(plan, parents)
+    expect(map.get(`${root}/src`)).toEqual({ dev: 1, ino: 50 })
+    expect(map.get(`${root}/src/scratch.txt`)).toEqual({ dev: 1, ino: 99 })
+    expect(stagedNodeContained({
+      nodeActual: { dev: 1, ino: 99, directory: false },
+      nodeExpected: { dev: 1, ino: 99, directory: false },
+      ancestorsActual: [
+        { dev: 1, ino: 50, directory: true, symlink: false },
+        { dev: 1, ino: 10, directory: true, symlink: false },
+      ],
+      ancestorsExpected: [map.get(`${root}/src`), rootId],
+    })).toBe(true)
+  })
+  test("a missing parent identity or a swapped ancestor fails containment", () => {
+    const plan = [{ target: `${root}/src/scratch.txt`, dev: 1, ino: 99 }]
+    const map = buildStagedIdentityMap(plan, [])
+    expect(stagedNodeContained({
+      nodeActual: { dev: 1, ino: 99, directory: false },
+      nodeExpected: { dev: 1, ino: 99, directory: false },
+      ancestorsActual: [{ dev: 1, ino: 50, directory: true, symlink: false }],
+      ancestorsExpected: [map.get(`${root}/src`)],
+    })).toBe(false)
+    expect(stagedNodeContained({
+      nodeActual: { dev: 1, ino: 100, directory: false },
+      nodeExpected: { dev: 1, ino: 99, directory: false },
+      ancestorsActual: [],
+      ancestorsExpected: [],
+    })).toBe(false)
   })
 })
 

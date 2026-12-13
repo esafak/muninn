@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, untrackedFilesArg } from "./local-cleanup"
+import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -763,6 +763,22 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         } catch (error) {
           return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
         }
+        // Identities of the staging-created parents (e.g. `src/` for a
+        // confirmed `src/scratch.txt`): the per-node ancestor walk needs
+        // them or nested paths can never verify containment.
+        const stagingParents: { target: string; dev: number; ino: number }[] = []
+        {
+          const chain: string[] = []
+          let parent = dirname(staged)
+          while (parent !== deleteStagingRoot && parent.startsWith(`${deleteStagingRoot}${sep}`)) {
+            chain.push(parent)
+            parent = dirname(parent)
+          }
+          for (const parentPath of chain.reverse()) {
+            const s = lstatSync(parentPath)
+            stagingParents.push({ target: parentPath, dev: s.dev, ino: s.ino })
+          }
+        }
         removedInEntry = []
         try {
           await rename(target, staged)
@@ -810,37 +826,51 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         }))).digest("hex")
         if (stagedManifest !== entry.manifest)
           return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
-        const identityByTarget = new Map(stagedPlan.map((node) => [node.target, node]))
+        // Original-vs-staged identity equality: every staged node's
+        // dev+inode must equal the corresponding collected node's — a
+        // replacement during the staging window (same names/types,
+        // different files) is caught here, before anything is removed.
+        const originalIdentity = new Map(plan.map((node) => [relative(target, node.target), { dev: node.dev, ino: node.ino }]))
+        const stagedIdentityOk = stagedPlan.length === originalIdentity.size && stagedPlan.every((node) => {
+          const original = originalIdentity.get(relative(staged, node.target))
+          return original !== undefined && original.dev === node.dev && original.ino === node.ino
+        })
+        if (!stagedIdentityOk)
+          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+        const identityByTarget = buildStagedIdentityMap(stagedPlan, stagingParents)
         for (const node of stagedPlan) {
-          // Identity binding per node: pathname checks alone (type/device)
-          // would let a same-device replacement at an approved name be
-          // unlinked. The node's own dev+inode AND every ancestor's
-          // dev+inode (captured during staged collection; the staging
-          // root's identity captured at creation) must still match
-          // immediately before the operation — a swapped ancestor, a
-          // replacement entry, or a same-device bind mount (different
-          // inode) stops deletion with the remainder held recoverably
-          // in staging. Node has no dirfd-relative unlink, so this
-          // lstat-then-operate sequence is the enforceable bound.
-          let contained = true
+          // Identity binding per node (stagedNodeContained): the node's
+          // own dev+inode AND every ancestor's dev+inode (collected plan
+          // nodes, staging-created parents, and the staging root identity
+          // captured at creation) must still match immediately before the
+          // operation. Node/Bun exposes no dirfd-relative unlink, so this
+          // lstat-then-operate sequence against captured identities is
+          // the enforceable bound: any replacement, swapped ancestor, or
+          // bind mount (different inode) stops deletion with the
+          // remainder held recoverably in staging.
+          let contained = false
           let vanished = false
           try {
             const nodeStat = lstatSync(node.target)
-            contained = nodeStat.dev === node.dev && nodeStat.ino === node.ino && nodeStat.isDirectory() === node.directory
-            if (contained) {
-              let cur = dirname(node.target)
-              for (;;) {
-                const want = cur === deleteStagingRoot ? deleteStagingRootIdentity : identityByTarget.get(cur)
-                if (!want) { contained = false; break }
-                const s = lstatSync(cur)
-                if (s.isSymbolicLink() || !s.isDirectory() || s.dev !== want.dev || s.ino !== want.ino) { contained = false; break }
-                if (cur === deleteStagingRoot) break
-                cur = dirname(cur)
-              }
+            const ancestorsActual: { dev: number; ino: number; directory: boolean; symlink: boolean }[] = []
+            const ancestorsExpected: ({ dev: number; ino: number } | undefined)[] = []
+            let cur = dirname(node.target)
+            for (;;) {
+              const s = lstatSync(cur)
+              ancestorsActual.push({ dev: s.dev, ino: s.ino, directory: s.isDirectory(), symlink: s.isSymbolicLink() })
+              ancestorsExpected.push(cur === deleteStagingRoot ? deleteStagingRootIdentity : identityByTarget.get(cur))
+              if (cur === deleteStagingRoot || dirname(cur) === cur) break
+              cur = dirname(cur)
             }
+            const expectedNode = identityByTarget.get(node.target)
+            contained = stagedNodeContained({
+              nodeActual: { dev: nodeStat.dev, ino: nodeStat.ino, directory: nodeStat.isDirectory() },
+              nodeExpected: expectedNode ? { ...expectedNode, directory: node.directory } : undefined,
+              ancestorsActual,
+              ancestorsExpected,
+            })
           } catch (error) {
             if (errorCode(error) === "ENOENT") vanished = true
-            else contained = false
           }
           if (vanished) continue
           if (!contained)

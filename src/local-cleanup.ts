@@ -147,6 +147,39 @@ export const shouldResumePendingCleanup = (args: {
   (args.landedPresent ||
     (args.priorArmed && args.cacheStamp !== undefined && args.cacheStamp >= args.now - PENDING_RESUME_WINDOW_MS))
 
+/** Identity map for staged deletion: the collected plan nodes PLUS the
+ * staging-created parent directories (e.g. `src/` for a confirmed
+ * `src/scratch.txt`), keyed by staged absolute path. Without the parents,
+ * the per-node ancestor walk finds no identity for a staging-created
+ * parent and wrongly stops deletion of nested paths. */
+export const buildStagedIdentityMap = (
+  plan: readonly { target: string; dev: number; ino: number }[],
+  stagingParents: readonly { target: string; dev: number; ino: number }[],
+): Map<string, { dev: number; ino: number }> =>
+  new Map([...stagingParents, ...plan].map((node) => [node.target, { dev: node.dev, ino: node.ino }]))
+
+/** Pure containment decision for one staged node about to be removed:
+ * the node must match its collected identity (dev+inode+type), and every
+ * ancestor snapshot (walked from the staging root) must match its
+ * expected identity and be a real directory. Any mismatch stops deletion
+ * with the remainder held recoverably in staging. */
+export const stagedNodeContained = (args: {
+  nodeActual: { dev: number; ino: number; directory: boolean }
+  nodeExpected: { dev: number; ino: number; directory: boolean } | undefined
+  ancestorsActual: readonly { dev: number; ino: number; directory: boolean; symlink: boolean }[]
+  ancestorsExpected: readonly ({ dev: number; ino: number } | undefined)[]
+}): boolean =>
+  args.nodeExpected !== undefined &&
+  args.nodeActual.dev === args.nodeExpected.dev &&
+  args.nodeActual.ino === args.nodeExpected.ino &&
+  args.nodeActual.directory === args.nodeExpected.directory &&
+  args.ancestorsActual.length === args.ancestorsExpected.length &&
+  args.ancestorsActual.every((ancestor, index) => {
+    const expected = args.ancestorsExpected[index]
+    return expected !== undefined && !ancestor.symlink && ancestor.directory &&
+      ancestor.dev === expected.dev && ancestor.ino === expected.ino
+  })
+
 /** Whether unattended quarantining may skip its confirmation at dispatch:
  * the live record consents, is bound to a non-empty arm ID, is still the
  * SAME arm captured at cleanup entry, and positive landed evidence names
