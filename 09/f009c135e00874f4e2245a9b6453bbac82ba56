@@ -1,0 +1,41 @@
+src/armed-scheduler.test.ts
+  s_9779f897abba88::t_9b3a192d5caca2 2,13
+src/armed-store.ts
+  s_9779f897abba88::t_7c25cbf430a36e 10,52-67,143-199,239-246,248-257,260
+src/gui/definition.test.ts
+  s_9779f897abba88::t_2b46a299e4a00b 117-149
+src/gui/definition.ts
+  s_9779f897abba88::t_5c449ae2042a10 238-267
+src/gui/window.tsx
+  s_9779f897abba88::t_301675ba768d96 43,257-264,1027-1037,1039,1242,1434-1441,1471,1473-1478,1482-1487,1489-1495,2042-2047,2049-2061,2350-2433,2435-2446,2448,2455-2457,2459-2472,2474-2476,2478,2480-2487,2491-2496,2499,2502,2534-2543,2547,2591-2603,2605,2720-2726,2728,2766-2771,2777,2779-2800,3223-3234,3236-3248,3250-3522,3524-3534,3536-3550,3552-3589,3593-3618,3620-3682,3684-3698,3700-3725,3727-3757,3759-3768,3770-3779,3781-3786,3789-3790,3792-3854,3856-3866,3868-3876,3878-3882,3884-3896,3899-3933,3936-3951
+src/index.ts
+  s_9779f897abba88::t_a7bccd5bba19a7 11,14-15,47-63,66,68,70,75-76,78,296-324,1137,1139-1141,1148,1176,1179,1184,1191,1200-1201,1207-1208,1210,1212,1259,1317-1318,1320-1321,1337-1338,1376,1709-1710
+src/local-cleanup.test.ts
+  s_06556bd0ba263c::t_fbc174c155c939 2,613-614,1055-2271
+src/rpc.ts
+  s_9779f897abba88::t_9a87d0a78a4236 271-272,297-298,318-325,415,468-476
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "09f009c135e00874f4e2245a9b6453bbac82ba56",
+  "prompts": {},
+  "sessions": {
+    "s_06556bd0ba263c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8e7d0655ffe3fDiIiYhh6swtA",
+        "model": "glm-5.4"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    },
+    "s_9779f897abba88": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8e76f0faffeYBNJvMQy5BxmjM",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
