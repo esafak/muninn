@@ -1,0 +1,20 @@
+src/armed-store.ts
+  h_ea91e2db23540f 60,67
+src/local-cleanup.ts
+  h_ea91e2db23540f 151,290
+src/providers/github.ts
+  h_ea91e2db23540f 9
+src/providers/types.ts
+  h_ea91e2db23540f 36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "684568518382c4b16973cc3a85b3149accf49d4e",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
