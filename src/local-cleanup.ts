@@ -91,7 +91,27 @@ export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =
   outcome.deleted ||
   outcome.attempted ||
   outcome.moved === true ||
-  outcome.terminal === true
+  outcome.terminal === true ||
+  outcome.leftoversChanged === true
+
+/** Decorates a settled cleanup-flow failure with leftover-mutation
+ * evidence recorded where the disposal RPC returned: once any confirmed
+ * deletion/archival happened (or an unknown-result deletion must be
+ * treated conservatively as mutated), the failure carries
+ * `leftoversChanged` so callers persist it and automatic cleanup spends
+ * its attempt — and its message names the already-deleted files instead
+ * of claiming the tree was left intact. A zero-mutation outcome is
+ * returned untouched (never spends on its own), and evidence already on
+ * the result is never cleared by a later no-op refusal. */
+export const decorateLeftoversChanged = <T extends CleanupFlowOutcome & { message?: string }>(
+  result: T,
+  evidence: { mutated: boolean; deletedPaths: readonly string[] },
+): T => {
+  if (result.deleted) return result
+  if (!evidence.mutated && !result.leftoversChanged) return result
+  const note = evidence.deletedPaths.length ? `Leftover files already deleted (${evidence.deletedPaths.join(", ")}); branch kept. ` : ""
+  return { ...result, leftoversChanged: true, ...(note ? { message: `${note}${result.message ?? ""}` } : {}) }
+}
 
 export interface CleanupLedgerEntry {
   at: number

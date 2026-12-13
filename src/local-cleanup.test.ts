@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -820,6 +820,38 @@ describe("autoCleanupSpendsAttempt", () => {
   })
   test("an unconfirmed dialog does not spend it: the host settles teardown like Cancel, so the attempt refunds and retries after backoff", () => {
     expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(false)
+  })
+  test("leftovers already deleted or archived spend it: the tree was mutated", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, leftoversChanged: true })).toBe(true)
+  })
+})
+
+describe("decorateLeftoversChanged", () => {
+  const refusal: CleanupFlowOutcome & { message: string } = { deleted: false, attempted: false, moved: false, message: "local worktree has leftover files; left it intact" }
+  test("a successful leaf deletion followed by a pre-move refusal is reported as mutated, naming the deleted files", () => {
+    const decorated = decorateLeftoversChanged(refusal, { mutated: true, deletedPaths: ["dist/app.js"] })
+    expect(decorated.leftoversChanged).toBe(true)
+    expect(decorated.message).toContain("Leftover files already deleted (dist/app.js); branch kept.")
+    expect(decorated.message).toContain("left it intact")
+    expect(autoCleanupSpendsAttempt(decorated)).toBe(true)
+  })
+  test("a later no-op refusal does not clear earlier mutation evidence", () => {
+    const already = { ...refusal, leftoversChanged: true }
+    expect(decorateLeftoversChanged(already, { mutated: false, deletedPaths: [] }).leftoversChanged).toBe(true)
+  })
+  test("zero-mutation outcomes pass through untouched and do not spend", () => {
+    const decorated = decorateLeftoversChanged(refusal, { mutated: false, deletedPaths: [] })
+    expect(decorated).toEqual(refusal)
+    expect(autoCleanupSpendsAttempt(decorated)).toBe(false)
+  })
+  test("conservative unknown-result evidence spends without claiming confirmed deletions", () => {
+    const decorated = decorateLeftoversChanged(refusal, { mutated: true, deletedPaths: [] })
+    expect(decorated.leftoversChanged).toBe(true)
+    expect(decorated.message).toBe(refusal.message)
+  })
+  test("successful cleanups are never decorated", () => {
+    const done = { deleted: true, attempted: true, moved: true, message: "local tree and branch deleted" }
+    expect(decorateLeftoversChanged(done, { mutated: true, deletedPaths: ["x.txt"] })).toEqual(done)
   })
 })
 

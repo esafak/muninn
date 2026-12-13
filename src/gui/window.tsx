@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, decorateLeftoversChanged, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -3415,6 +3415,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean; autoQuarantine?: () => boolean },
     recoveryPaths: string[] = [],
   ): Promise<CleanupFlowResult> => {
+    // Leftover-mutation evidence, recorded where the disposal RPC returns
+    // (inside confirmLeftoverDeletion below) and applied ONCE when the
+    // inner flow settles: a later no-op refusal cannot erase an earlier
+    // confirmed deletion, and a zero-mutation outcome passes through
+    // untouched. Unknown-result deletions are conservative (`mutationUnknown`
+    // spends/records without claiming confirmed deletions in the message).
+    let mutationUnknown = false
+    let archivedAny = false
+    const confirmedDeletedPaths: string[] = []
+    const runCleanupTreeAndBranch = async (): Promise<CleanupFlowResult> => {
     const client = ctx.client
     let treeRemoved = false
     let sessionMoved = false
@@ -3610,6 +3620,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             // an already-mutated tree.
             if (deleted?.quarantine && !recoveryPaths.includes(deleted.quarantine)) recoveryPaths.push(deleted.quarantine)
             if (deleted?.remaining && !recoveryPaths.includes(deleted.remaining)) recoveryPaths.push(deleted.remaining)
+            // Record mutation evidence at the RPC return (structured
+            // deletedPaths/archived only — a bare deleted:true can mean
+            // every path was already gone and mutated nothing).
+            if (!deleted) mutationUnknown = true
+            else {
+              if (deleted.deletedPaths?.length) confirmedDeletedPaths.push(...deleted.deletedPaths)
+              if (deleted.archived?.length) archivedAny = true
+            }
             const mutated = (deleted?.deletedPaths?.length ?? 0) > 0 || (deleted?.archived?.length ?? 0) > 0
             // A rejected deletion RPC is not a pre-mutation read failure:
             // paths may already be gone. Spend the attempt (terminal for
@@ -3939,6 +3957,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             : cleanupResultMessage(false, false, sessionMoved ? `worktree removal failed: ${detail}` : `local cleanup failed; tree and branch left intact: ${detail}`, sessionMoved),
       }
     }
+    }
+    const settled = await runCleanupTreeAndBranch()
+    return decorateLeftoversChanged(settled, { mutated: mutationUnknown || archivedAny || confirmedDeletedPaths.length > 0, deletedPaths: confirmedDeletedPaths })
   }
 
   const fastForwardLocalBase = async (
