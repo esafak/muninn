@@ -3746,14 +3746,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             lastCleanupPromptAt.set(promptKey, Date.now())
             if (lastCleanupPromptAt.size > 256) lastCleanupPromptAt.delete(lastCleanupPromptAt.keys().next().value!)
           }
-          const idle = await idleDecisionNow()
-          // Known leftovers always reach the Delete dialog below: the
-          // mutation/occupancy vetoes are dispatch-time checks (re-run
-          // after confirmation, before the deletion RPC), never
-          // pre-prompt vetoes hiding a verified warning the user must
-          // act on. The occupancy-only path (no files to delete) keeps
-          // its pre-prompt gates unchanged.
+          // Known leftovers always reach the Delete dialog below: no
+          // session lookup runs before it (a slow or failed lookup must
+          // never hide or delay a verified warning). The warning text
+          // uses the occupancy snapshot already taken by the outer flow
+          // (beforeOccupancy); the fresh, fail-closed occupancy lookup
+          // runs after confirmation, at dispatch. The occupancy-only
+          // path (no files to delete) keeps its pre-prompt lookup+gates.
           if (!listed.entries.length) {
+            const idle = await idleDecisionNow()
             const beforePrompt = await mutationBlocker({ prompt: true })
             if (beforePrompt) return failLeftover(`${args.blocker}; ${beforePrompt}`)
             if (!idle.safe && !(await promptEligible(idle)))
@@ -3800,7 +3801,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
             return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
           }
-          const otherWarning = idle.otherSessions
+          const consentedOtherIDs: string[] = [...(args.consentedOccupants ?? beforeOccupancy.otherSessionIDs ?? [])]
+          const otherWarning = consentedOtherIDs.length
             ? " Another session also uses this worktree; removing it will leave that session without this directory."
             : ""
           // The leftover list is already verified above, so the warning
@@ -3849,7 +3851,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const idleAfter = await idleDecisionNow({ fresh: true })
           if (!idleAfter.safe)
             return failLeftover(occupancyRefusalMessage(idleAfter, args.blocker))
-          if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
+          if (!coveredBy(idleAfter.otherSessionIDs, consentedOtherIDs))
             return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
           if (args.phase === "pre" && explicit) {
             // Final pre-dispatch step WITHOUT another session scan: the
@@ -3898,7 +3900,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             return failLeftover(`${args.blocker}; leftover deletion result unknown, so the local branch was not deleted`, { terminal: true, leftoversChanged: true })
           if (!deleted.deleted)
             return failLeftover(`${args.blocker}; leftover files could not be fully deleted, so the local branch was not deleted: ${deleted.message ?? "deletion failed"}${deleted.remaining && !(deleted.message ?? "").includes(deleted.remaining) ? `; remaining files held at ${deleted.remaining}` : ""}`, { ...(mutated ? { terminal: true, leftoversChanged: true } : {}) })
-          return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs }
+          return { proceed: true, entries: listed.entries, occupancyConfirmedFor: consentedOtherIDs }
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           return failLeftover(`${args.blocker}; leftover files could not be verified or deleted, so the local branch was not deleted: ${detail}`)
@@ -4201,7 +4203,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Consent is rechecked at the branch-deletion boundary too: disabling
       // cleanup while the removal RPC was pending must not still delete.
       if (explicit?.guard && !(await explicit.guard("post")))
-        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, "cleanup consent or session state changed; branch left intact", sessionMoved) }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, removal.message ? `${removal.message}; cleanup consent or session state changed; branch left intact` : "cleanup consent or session state changed; branch left intact", sessionMoved) }
       branchDeleteAttempted = true
       // Lease (force) deletion, as in the canonical flow: a squash/rebase tip
       // is not an ancestor of the local base, so plain `-d` always refuses it.
@@ -4211,13 +4213,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // alias spelling: a retargeted symlink must not redirect deletion.
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true, skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false })
       return result.deleted
-        ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
+        ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${removal.message ? `${removal.message} · ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
         // Neutral wording for an RPC refusal: the server maps subprocess
         // timeouts to deleted:false too, and the lease push may have
         // landed before timing out — "branch kept" is unverifiable here.
         // The server's detail (preserved verbatim) explains confirmed
         // refusals. The pre-dispatch guard refusal above keeps its wording.
-        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: treeRemovedBranchUnconfirmedMessage(result.message ?? "branch could not be safely deleted", sessionMoved) }
+        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: treeRemovedBranchUnconfirmedMessage(removal.message ? `${removal.message}; ${result.message ?? "branch could not be safely deleted"}` : result.message ?? "branch could not be safely deleted", sessionMoved) }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {

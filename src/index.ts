@@ -370,8 +370,7 @@ const heldAncestorsMatch = (holdingRoot: string, holdingRootIdentity: { dev: num
  * every node is re-verified (identity + pinned ancestors) immediately
  * before its bottom-up removal. Throws on any mismatch; the caller
  * reports the remainder as held, never as deleted. */
-const purgeHeldTree = async (holdingRoot: string, holdingRootIdentity: { dev: number; ino: number }, plan: readonly HeldPlanNode[]): Promise<void> => {
-  const tree = plan.find((node) => dirname(node.target) === holdingRoot)!.target
+const purgeHeldTree = async (holdingRoot: string, holdingRootIdentity: { dev: number; ino: number }, tree: string, plan: readonly HeldPlanNode[]): Promise<void> => {
   if (!heldPlanMatches(plan, collectHeldTree(tree)))
     throw new Error(`held tree at ${tree} changed since verification; left held`)
   const expected = new Map(plan.map((node) => [node.target, { dev: node.dev, ino: node.ino }]))
@@ -467,7 +466,11 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       }
     }
     const cleanlinessBlocker = async (dir: string, explicitGitDir = false): Promise<string | undefined> => {
-      const prefix = explicitGitDir ? ["--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
+      // --no-optional-locks on the held-tree reads: plain `git status`
+      // refreshes (rewrites) the admin index, replacing its inode and
+      // invalidating the captured purge plan through no fault of any
+      // writer. Lock-free reads leave the captured identities intact.
+      const prefix = explicitGitDir ? ["--no-optional-locks", "--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
       const current = (await exec("git", [...prefix, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
       if (current !== branch) return "local worktree is not on the PR branch; left it intact"
       const head = (await exec("git", [...prefix, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
@@ -566,8 +569,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       return { removed: false, message: `worktree removal failed; left it intact: ${detail}` }
     }
     try {
-      await purgeHeldTree(holdingRoot, holdingRootIdentity!, heldPlan!)
-      await purgeHeldTree(holdingRoot, holdingRootIdentity!, adminPlan!)
+      await purgeHeldTree(holdingRoot, holdingRootIdentity!, held, heldPlan!)
+      await purgeHeldTree(holdingRoot, holdingRootIdentity!, adminHeld, adminPlan!)
       await unlink(join(holdingRoot, "muninn-holding.json"))
       await rmdir(holdingRoot)
     } catch (error) {
