@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeKindOf, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, rebasedLeftoverPath, deleteLeftoversReply, heldPlanMatches, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeKindOf, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -68,21 +68,6 @@ describe("buildStagedIdentityMap + stagedNodeContained", () => {
   })
 })
 
-describe("quarantineSkipAllowed", () => {
-  test("allows only consent + same non-empty arm + matching landed evidence", () => {
-    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-a", "arm-a")).toBe(true)
-    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-a", "arm-b")).toBe(false)
-    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-b", "arm-a")).toBe(false)
-    expect(quarantineSkipAllowed({ quarantineConsent: false, armID: "arm-a" }, "arm-a", "arm-a")).toBe(false)
-    expect(quarantineSkipAllowed(undefined, "arm-a", "arm-a")).toBe(false)
-  })
-  test("regression: consent with a missing armID and no tombstone never skips (undefined === undefined hole)", () => {
-    expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, undefined)).toBe(false)
-    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "" }, "", "")).toBe(false)
-    expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, "arm-a")).toBe(false)
-  })
-})
-
 describe("isSymbolicBranchRef", () => {
   test("a symbolic-ref target means deletion would hit the target branch, not the alias", () => {
     expect(isSymbolicBranchRef("refs/heads/main")).toBe(true)
@@ -138,55 +123,29 @@ describe("branchDeletePushArgs", () => {
   })
 })
 
-describe("armGrantRevoked", () => {
-  const repo = { host: "github.com", owner: "acme", repo: "app" }
-  const record = { repo, number: 42, armID: "arm-a" }
-  const arm = (armID: string) => ({ repo, number: 42, armID })
-  const landed = (armID: string) => ({ repo, number: 42, armID })
-  test("stands when this arm is the live arm or landed the merge", () => {
-    expect(armGrantRevoked(record, [arm("arm-a")], [])).toBe(false)
-    expect(armGrantRevoked(record, [], [landed("arm-a")])).toBe(false)
-  })
-  test("revoked when a different arm is live or landed the merge", () => {
-    expect(armGrantRevoked(record, [arm("arm-b")], [])).toBe(true)
-    expect(armGrantRevoked(record, [], [landed("arm-b")])).toBe(true)
-    expect(armGrantRevoked(record, [arm("arm-a")], [landed("arm-b")])).toBe(true)
-  })
-  test("not revoked on missing evidence alone: dispatch still requires a positive landed match before skipping the prompt", () => {
-    expect(armGrantRevoked(record, [], [])).toBe(false)
-  })
-  test("transition records without an arm are never revoked (they never hold consent)", () => {
-    expect(armGrantRevoked({ repo, number: 42 }, [], [])).toBe(false)
-  })
-  test("evidence for another PR or repo does not count (no evidence for THIS PR: not revoked, dispatch still prompts)", () => {
-    expect(armGrantRevoked(record, [{ repo, number: 43, armID: "arm-b" }], [])).toBe(false)
-    expect(armGrantRevoked(record, [], [{ repo: { ...repo, repo: "other" }, number: 42, armID: "arm-a" }])).toBe(false)
-  })
-})
-
 describe("pendingCleanupFields", () => {
-  test("same-checkout out-of-order reply: an unverified acknowledgement never overwrites a newer grant", () => {
-    // C armed (verified) and recorded its grant for this checkout; B's
+  test("same-checkout out-of-order reply: an unverified acknowledgement never overwrites a newer binding", () => {
+    // C armed (verified) and recorded its binding for this checkout; B's
     // reply arrives late and unverified. B's write must leave C intact.
-    const existing = { armID: "arm-c", quarantineConsent: true }
-    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: true, insertOnly: true }))
-      .toEqual({ armID: "arm-c", quarantineConsent: true })
-    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: false, insertOnly: true }))
-      .toEqual({ armID: "arm-c", quarantineConsent: true })
+    const existing = { armID: "arm-c" }
+    expect(pendingCleanupFields(existing, { armID: "arm-b", insertOnly: true }))
+      .toEqual({ armID: "arm-c" })
+    expect(pendingCleanupFields(existing, { insertOnly: true }))
+      .toEqual({ armID: "arm-c" })
   })
   test("insert-only still creates the fallback record when none exists", () => {
-    expect(pendingCleanupFields(undefined, { armID: "arm-b", quarantineConsent: true, insertOnly: true }))
-      .toEqual({ armID: "arm-b", quarantineConsent: true })
+    expect(pendingCleanupFields(undefined, { armID: "arm-b", insertOnly: true }))
+      .toEqual({ armID: "arm-b" })
   })
-  test("a verified arm-time write replaces the grant wholesale", () => {
-    const existing = { armID: "arm-c", quarantineConsent: true }
-    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: false }))
-      .toEqual({ armID: "arm-b", quarantineConsent: false })
+  test("a verified arm-time write replaces the binding wholesale", () => {
+    const existing = { armID: "arm-c" }
+    expect(pendingCleanupFields(existing, { armID: "arm-b" }))
+      .toEqual({ armID: "arm-b" })
   })
-  test("a transition write (no armID) preserves the existing grant", () => {
-    const existing = { armID: "arm-c", quarantineConsent: true }
-    expect(pendingCleanupFields(existing, { quarantineConsent: false }))
-      .toEqual({ armID: "arm-c", quarantineConsent: true })
+  test("a transition write (no armID) preserves the existing binding", () => {
+    const existing = { armID: "arm-c" }
+    expect(pendingCleanupFields(existing, {}))
+      .toEqual({ armID: "arm-c" })
   })
 })
 
@@ -772,6 +731,61 @@ describe("leftoverManifestEncoding", () => {
       .not.toBe(leftoverManifestEncoding([{ path: "build", directory: false }]))
     // Order-independent: the same plan encoded from any traversal order matches.
     expect(leftoverManifestEncoding([...two].reverse())).toBe(leftoverManifestEncoding(two))
+  })
+})
+
+describe("rebasedLeftoverPath", () => {
+  test("normalizes the trailing slash git status puts on directory entries", () => {
+    expect(rebasedLeftoverPath("node_modules/", "")).toBe("node_modules")
+    expect(rebasedLeftoverPath("node_modules/", "vite/index.js")).toBe("node_modules/vite/index.js")
+    expect(rebasedLeftoverPath("node_modules///", "x")).toBe("node_modules/x")
+    expect(rebasedLeftoverPath("dist/app.js", "")).toBe("dist/app.js")
+    expect(rebasedLeftoverPath("build/", "out")).toBe("build/out")
+  })
+  test("staged manifest of a rebased tree equals the confirmed normalized manifest", () => {
+    const confirmed = [
+      { path: "build", directory: true },
+      { path: "build/out", directory: false },
+    ]
+    const staged = confirmed.map((node) => ({
+      path: rebasedLeftoverPath("build/", node.path === "build" ? "" : "out"),
+      directory: node.directory,
+    }))
+    expect(leftoverManifestEncoding(staged)).toBe(leftoverManifestEncoding(confirmed))
+  })
+})
+
+describe("deleteLeftoversReply", () => {
+  test("success with no optional fields omits every absent key (RPC encode regression)", () => {
+    const reply = deleteLeftoversReply({ disposed: true })
+    expect(reply).toEqual({ deleted: true })
+    expect(Object.keys(reply)).toEqual(["deleted"])
+  })
+  test("present optionals are carried; absent ones stay absent", () => {
+    expect(deleteLeftoversReply({ disposed: false, message: "kept", deletedPaths: ["a.txt"] }))
+      .toEqual({ deleted: false, deletedPaths: ["a.txt"], message: "kept" })
+    expect(deleteLeftoversReply({ disposed: false, remaining: "/tmp/staging" }))
+      .toEqual({ deleted: false, remaining: "/tmp/staging" })
+  })
+})
+
+describe("heldPlanMatches", () => {
+  const node = (target: string, directory = false, ino = 1) => ({ target, directory, dev: 10, ino })
+  const plan = [node("/held/tree/a.txt", false, 2), node("/held/tree/sub/b.txt", false, 3), node("/held/tree/sub", true, 4), node("/held/tree", true, 5)]
+  test("exact same identities match in any order", () => {
+    expect(heldPlanMatches(plan, [...plan].reverse())).toBe(true)
+  })
+  test("a late addition preserves the whole held tree (no match)", () => {
+    expect(heldPlanMatches(plan, [...plan, node("/held/tree/late.txt", false, 9)])).toBe(false)
+  })
+  test("a replaced node (same path, new inode) does not match", () => {
+    const replaced = plan.map((entry) => entry.target === "/held/tree/a.txt" ? { ...entry, ino: 99 } : entry)
+    expect(heldPlanMatches(plan, replaced)).toBe(false)
+  })
+  test("a type change or missing node does not match", () => {
+    const flipped = plan.map((entry) => entry.target === "/held/tree/sub" ? { ...entry, directory: false } : entry)
+    expect(heldPlanMatches(plan, flipped)).toBe(false)
+    expect(heldPlanMatches(plan, plan.slice(1))).toBe(false)
   })
 })
 
