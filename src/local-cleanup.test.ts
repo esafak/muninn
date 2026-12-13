@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -123,6 +123,18 @@ describe("symbolicProbeExitCode", () => {
     expect(symbolicProbeExitCode({ code: "1" })).toBeUndefined()
     expect(symbolicProbeExitCode(undefined)).toBeUndefined()
     expect(symbolicProbeExitCode("boom")).toBeUndefined()
+  })
+})
+
+describe("branchDeletePushArgs", () => {
+  const base = { directory: "/repo", branch: "feat/x", expectedHeadSha: "abc123" }
+  const lease = ["-C", "/repo", "push", "--force-with-lease=refs/heads/feat/x:abc123", "/repo", ":refs/heads/feat/x"]
+  test("hooks are skipped by default (omitted or explicit true)", () => {
+    expect(branchDeletePushArgs(base)).toEqual(["-C", "/repo", "push", "--no-verify", ...lease.slice(3)])
+    expect(branchDeletePushArgs({ ...base, skipHooks: true })).toEqual(["-C", "/repo", "push", "--no-verify", ...lease.slice(3)])
+  })
+  test("an explicit false runs the hooks (no --no-verify)", () => {
+    expect(branchDeletePushArgs({ ...base, skipHooks: false })).toEqual(lease)
   })
 })
 
@@ -387,6 +399,15 @@ describe("locateCheckout", () => {
     ]
     expect(locateCheckout(conflicting, "/shared")).toBe("worktree")
   })
+
+  test("a project listing its own canonical checkout among its trees does not misroute it as a worktree", () => {
+    // Live failure shape (PR #76 cleanup): the host's tree list includes the
+    // main worktree, so the canonical dir appeared as its own project's tree
+    // and routed canonical cleanup into the linked-worktree flow.
+    const selfListed = [{ canonical: "/repo", trees: ["/repo", "/trees/a"] }]
+    expect(locateCheckout(selfListed, "/repo")).toBe("canonical")
+    expect(locateCheckout(selfListed, "/trees/a")).toBe("worktree")
+  })
 })
 
 describe("classifiedCheckoutKind", () => {
@@ -415,6 +436,13 @@ describe("classifiedCheckoutKind", () => {
         resolved: resolved({ "/repo-a": "/real/repo-a", "/trees/mystery": null }),
       }),
     ).toBe("unavailable")
+  })
+  test("a canonical checkout listed in its own project's trees classifies canonical, not worktree", () => {
+    const projects = [{ canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] }]
+    const all = resolved({ "/repo-a": "/real/repo-a", "/trees/a": "/real/trees/a" })
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all })).toBe("canonical")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/repo-a", resolved: all })).toBe("unavailable")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/trees/a", resolved: all })).toBe("worktree")
   })
   test("fully resolved reads classify normally, degraded canonical reads retry", () => {
     const projects = [{ canonical: "/repo-a", trees: ["/trees/a"] }]
@@ -477,6 +505,12 @@ describe("locateCleanupProject", () => {
   test("resolves a canonical checkout to its own project before the session fallback", () => {
     expect(locateCleanupProject(projects, "/repo-b", "/repo-a")).toEqual({ id: "project-b", canonical: "/repo-b", registered: false })
     expect(locateCleanupProject(projects, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+  })
+
+  test("a project listing its own canonical checkout among its trees does not claim it as registered", () => {
+    const selfListed = [{ id: "project-a", canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] }]
+    expect(locateCleanupProject(selfListed, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+    expect(locateCleanupProject(selfListed, "/trees/a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
   })
 
   test("fails closed without a listed session project or any match", () => {
@@ -863,6 +897,9 @@ describe("autoCleanupSpendsAttempt", () => {
   })
   test("an unconfirmed dialog does not spend it: the host settles teardown like Cancel, so the attempt refunds and retries after backoff", () => {
     expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(false)
+  })
+  test("a busy-suppressed prompt does not spend it: the user already answered, so the attempt refunds silently and re-prompts when idle", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, busySuppressed: true })).toBe(false)
   })
   test("leftovers already deleted or archived spend it: the tree was mutated", () => {
     expect(autoCleanupSpendsAttempt({ ...base, leftoversChanged: true })).toBe(true)

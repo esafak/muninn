@@ -109,6 +109,11 @@ export const definition = Plugin.define({
          * forge deletes the remote head branch itself; this governs the
          * local tree and branch). */
         deleteBranch: Schema.Boolean,
+        /** Skip pre-push hooks (--no-verify) on the internal lease push that
+         * deletes the local branch after a merge. On (default): hook tooling
+         * (e.g. hk suites, or binaries unresolvable in the desktop server's
+         * PATH) cannot block cleanup. Off: hooks run and may refuse. */
+        skipHooksOnBranchDelete: Schema.optional(Schema.Boolean),
         /** Fast-forward the clean local base checkout after a successful merge. */
         fastForwardBase: Schema.optional(Schema.Boolean),
         waitForAllStatusChecks: Schema.optional(Schema.Boolean),
@@ -132,7 +137,7 @@ export const definition = Plugin.define({
         /** Pinned model ID for the judge (per-provider default when blank). */
         candidateModel: Schema.optional(Schema.String),
       }),
-      { retentionDays: 30, debugMode: true, mergeMethod: "squash", deleteBranch: true, fastForwardBase: false, waitForAllStatusChecks: true, requireApproval: false, requireResolvedThreads: false, decisionModelsEnabled: false, candidateProviderID: DEFAULT_DECISION_PROVIDER_ID },
+      { retentionDays: 30, debugMode: true, mergeMethod: "squash", deleteBranch: true, skipHooksOnBranchDelete: true, fastForwardBase: false, waitForAllStatusChecks: true, requireApproval: false, requireResolvedThreads: false, decisionModelsEnabled: false, candidateProviderID: DEFAULT_DECISION_PROVIDER_ID },
     ),
     /** Pull requests Muninn is driving to merge ("merge when ready"): armed
      * locally, fired by Muninn's refresh cycle once checks and reviews are green. */
@@ -274,6 +279,8 @@ export const definition = Plugin.define({
       "settings.mergeMethod.description": "How Muninn merges: squash, merge commit, or rebase.",
       "settings.deleteBranch": "Delete branch after merge",
       "settings.deleteBranch.description": "Delete the clean local tree and branch after a successful merge, including merges that landed outside Muninn's dialog.",
+      "settings.skipHooksOnBranchDelete": "Skip git hooks on branch deletion",
+      "settings.skipHooksOnBranchDelete.description": "Muninn deletes the local branch with an internal lease push to this repo. On (default): that push passes --no-verify, so pre-push hooks (hk test suites, or tooling unresolvable in the desktop server's PATH) can't block cleanup. Off: hooks run on that push and can refuse the deletion.",
       "settings.fastForwardBase": "Fast-forward clean base",
       "settings.fastForwardBase.description": "Fast-forward the clean local base checkout after a successful merge, when safe.",
       "settings.section.decisionModels": "Decision models",

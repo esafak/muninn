@@ -80,6 +80,13 @@ export interface CleanupFlowOutcome {
   moved?: boolean
   terminal?: boolean
   needsConfirmation?: boolean
+  /** An automatic confirmation was suppressed because the origin session
+   * is KNOWN busy (positive busy evidence, not merely unverifiable): the
+   * user already answered once, so the retry must defer silently and
+   * re-prompt when idle is observed — never record a "not confirmed"
+   * outcome or park on the confirmation backoff. Like `needsConfirmation`
+   * it never spends the attempt. */
+  busySuppressed?: boolean
   /** Leftover paths were permanently deleted or archived (tree mutated)
    * even though branch deletion was not reached: manual/merge callers
    * persist a branch-delete-failed ledger entry on this alone, since no
@@ -286,6 +293,21 @@ export const symbolicProbeExitCode = (error: unknown): number | undefined => {
   return !err.killed && !err.signal && typeof err.code === "number" ? err.code : undefined
 }
 
+/** Argv (after `git`) for the internal lease-push branch deletion: an
+ * expected-SHA force-with-lease delete of the branch ref, pushed to the
+ * repo itself. `skipHooks` defaults on (including when omitted by an
+ * older caller): `--no-verify` keeps pre-push hooks — hook suites, or
+ * tooling unresolvable in the desktop server's PATH — from blocking a
+ * deletion that publishes no code. Only an explicit `false` (the user's
+ * "Skip git hooks on branch deletion" setting off) runs the hooks. */
+export const branchDeletePushArgs = (args: { directory: string; branch: string; expectedHeadSha: string; skipHooks?: boolean }): string[] => [
+  "-C", args.directory, "push",
+  ...(args.skipHooks === false ? [] : ["--no-verify"]),
+  `--force-with-lease=refs/heads/${args.branch}:${args.expectedHeadSha}`,
+  args.directory,
+  `:refs/heads/${args.branch}`,
+]
+
 /** Whether a pending record's quarantine grant (recorded under `armID` at
  * arm time) must be REVOKED on positive evidence from the authoritative
  * arm list:
@@ -457,9 +479,21 @@ export const classifiedCheckoutKind = (args: {
 }): CheckoutKind | "unavailable" => {
   const resolvedPath = (path: string): string | null => args.resolved.get(path) ?? null
   const directoryPhysical = resolvedPath(args.directory)
+  // A tree claim counts only when the tree is NOT that project's own
+  // canonical checkout (worktree listings include the main worktree):
+  // a canonical dir listed among its own project's trees must not
+  // misroute canonical cleanup into the linked-worktree flow.
+  // The claiming project must have a RESOLVED canonical distinct from the
+  // directory: an unresolved canonical (null) must not satisfy
+  // `!== directoryPhysical` and fabricate a verified tree claim — that
+  // case falls through to the unresolved-path "unavailable" guard below.
   const verifiedTree =
     directoryPhysical !== null &&
-    args.projects.some((project) => project.trees.some((tree) => resolvedPath(tree) === directoryPhysical))
+    args.projects.some((project) => {
+      const canonicalPhysical = resolvedPath(project.canonical)
+      return canonicalPhysical !== null && canonicalPhysical !== directoryPhysical &&
+        project.trees.some((tree) => resolvedPath(tree) === directoryPhysical)
+    })
   if (verifiedTree) return "worktree"
   if (args.degraded) return "unavailable"
   if (
@@ -478,10 +512,13 @@ export const locateCheckout = (
   projects: readonly { canonical: string; trees: readonly string[] }[],
   directory: string,
 ): CheckoutKind => {
-  // Registered-tree claims beat canonical claims everywhere (the same
-  // precedence as locateCleanupProject): a directory both claimed decides the
-  // same way in routing and in cleanup ownership.
-  if (projects.some((project) => project.trees.includes(directory))) return "worktree"
+  // Registered-tree claims beat canonical claims across projects (the
+  // same precedence as locateCleanupProject): a directory claimed as one
+  // project's tree and another's canonical decides as worktree. But a
+  // project listing its OWN canonical checkout among its trees (worktree
+  // listings include the main worktree) is not a tree claim — the
+  // same-project canonical claim wins there.
+  if (projects.some((project) => project.canonical !== directory && project.trees.includes(directory))) return "worktree"
   if (projects.some((project) => project.canonical === directory)) return "canonical"
   return "unmanaged"
 }
@@ -501,7 +538,10 @@ export const locateCleanupProject = (
   directory: string,
   sessionCanonical: string | undefined,
 ): { id: string; canonical: string; registered: boolean } | { unknownRegistration: true } | undefined => {
-  const registered = projects.find((project) => project.trees?.includes(directory))
+  // Same-project canonical-in-trees exclusion as locateCheckout: a project
+  // listing its own canonical checkout among its trees must not claim it
+  // as a registered tree of itself.
+  const registered = projects.find((project) => project.canonical !== directory && project.trees?.includes(directory))
   if (registered) return { id: registered.id, canonical: registered.canonical, registered: true }
   const canonicalOwner = projects.find((project) => project.canonical === directory)
   if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }

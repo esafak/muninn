@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -62,7 +62,7 @@ const checkLocalWorktree = async (directory: string, branch: string, expectedHea
     return { eligible: false, message: error instanceof Error ? error.message : String(error) }
   }
 }
-const deleteLocalBranch = async (directory: string, branch: string, expectedHeadSha: string, force = false) => {
+const deleteLocalBranch = async (directory: string, branch: string, expectedHeadSha: string, force = false, skipHooks = true) => {
   if (!safeBranch(branch))
     return { deleted: false, message: "local branch name is not safe to delete" }
   try {
@@ -101,13 +101,14 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
       // CAS at mutation time); the checked-out-branch refusal is a
       // separate receive-side check before commit, not an atomicity
       // guarantee (and it is configurable). --no-verify skips pre-push
-      // hooks for this internal deletion push only: no code is being
-      // published, and hooks here are pure failure surface (full test
-      // suites, and tooling like hk that may be unresolvable in the
-      // desktop server's PATH).
+      // hooks for this internal deletion push only when the user hasn't
+      // turned it off (skipHooksOnBranchDelete, default on): no code is
+      // being published, and hooks here are otherwise pure failure
+      // surface (full test suites, and tooling like hk that may be
+      // unresolvable in the desktop server's PATH).
       await exec(
         "git",
-        ["-C", directory, "push", "--no-verify", `--force-with-lease=refs/heads/${branch}:${expectedHeadSha}`, directory, `:refs/heads/${branch}`],
+        branchDeletePushArgs({ directory, branch, expectedHeadSha, skipHooks }),
         { timeout: 5_000 },
       )
     } else {
@@ -973,11 +974,27 @@ const deleteLocalLeftovers = async (directory: string, canonicalDirectory: strin
  * environment boundary so no staged/tracked work is carried across branches.
  * Untracked files intentionally ride along (same as fast-forward): `switch`
  * either preserves them or fails safely on overwrite, which we report intact. */
-const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false) => {
+const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false, expectedBranch?: string, expectedHeadSha?: string) => {
   if (!safeBranch(branch)) return { switched: false, message: "base branch name is invalid" }
   let switchDispatched = false
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
+    // Mutation-time enforcement when the caller gated on a specific source
+    // branch/head: the switch refuses unless the checkout is still exactly
+    // there, closing the race between GUI-side checks and this dispatch.
+    // Runs BEFORE the already-on-base no-op below: a checkout manually
+    // switched onto the base branch in the race window is a refusal (with
+    // message), not a success — callers key genuine no-ops on the absence
+    // of a message. When expectedBranch and branch share a name (fork PR
+    // whose head branch matches the base), the branch check passes
+    // trivially and the SHA check decides.
+    if (expectedBranch !== undefined) {
+      if (current !== expectedBranch) return { switched: false, previous: current, message: `local checkout is not on ${expectedBranch}; left it intact` }
+      if (expectedHeadSha !== undefined) {
+        const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${expectedBranch}`], { timeout: 5_000 })).stdout.trim()
+        if (head !== expectedHeadSha) return { switched: false, previous: current, message: "local branch differs from the merged PR head; left it intact" }
+      }
+    }
     if (current === branch) return { switched: false, previous: current }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status)) return { switched: false, previous: current, message: "local checkout has changes; left it intact" }
@@ -1386,14 +1403,14 @@ export default Plugin.define({
         return { numbers: await source.downstackNumbers(repo, input.number, () => source.auth(ctx)).catch(() => []) }
       },
       checkLocalWorktree: async (input) => checkLocalWorktree(input.directory, input.branch, input.expectedHeadSha, input.trackedOnly ?? false, input.includeIgnored ?? false),
-      deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false),
+      deleteLocalBranch: async (input) => deleteLocalBranch(input.directory, input.branch, input.expectedHeadSha, input.force ?? false, input.skipHooks ?? true),
       resolvePaths: async (input) => ({ paths: resolvePaths(input.directories) }),
       localWorktreeInfo: async (input) => localWorktreeInfo(input.directory, input.canonicalDirectory),
       removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
       listLocalLeftovers: async (input) => listLocalLeftovers(input.directory),
       quarantineLocalLeftovers: async (input) => quarantineLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
       deleteLocalLeftovers: async (input) => deleteLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
-      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false),
+      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false, input.expectedBranch, input.expectedHeadSha),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
         const source = sourceFor(input.repo.host)
