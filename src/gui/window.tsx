@@ -2051,9 +2051,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const autoCleanupAttempted = new Set<string>()
   const autoCleanupRetryAt = new Map<string, number>()
   /** Records an automatic cleanup outcome (blocked, awaiting confirmation,
-   * or a setup failure) once per exact detail, so retries of a retryable
-   * block do not flood the bounded ledger or re-toast every poll. Returns
-   * whether this call recorded it. */
+   * or a setup failure) unless it already is the latest cleanup outcome for
+   * the PR, so retries of a retryable block do not flood the bounded ledger
+   * or re-toast every poll. Returns whether this call recorded it. */
   const recordCleanupOutcomeOnce = (pull: PullEntity, detail: string): boolean => {
     if (cleanupOutcomeRecorded(ctx.stores.activity.value.entries, pull.repo, pull.number, "cleanup-failed", detail)) return false
     record(pull, "cleanup-failed", "manual", undefined, detail)
@@ -2243,7 +2243,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // with backoff. The ledger is global; toasts stay with the origin.
       if (!autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) scheduleAutoCleanupRetry(attempt)
       outcomeSettled = true
-      // Every non-deletion outcome is recorded, deduped by exact detail.
+      // Every non-deletion outcome is recorded (cleanup-failed deduped against the latest outcome).
       if (cleanup.deleted) {
         record(pull, "branch-deleted", "manual", undefined, message)
       } else if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length) {

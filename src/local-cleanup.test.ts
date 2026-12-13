@@ -700,13 +700,30 @@ describe("autoCleanupRetryDue", () => {
 
 describe("cleanupOutcomeRecorded", () => {
   const repo = { host: "github.com", owner: "acme", repo: "app" }
-  const entries = [{ repo, number: 42, kind: "cleanup-failed", detail: "canonical checkout has changes; worktree left intact" }]
-  test("matches the same PR, kind, and detail only", () => {
+  const entries = [{ at: 1_000, repo, number: 42, kind: "cleanup-failed", detail: "canonical checkout has changes; worktree left intact" }]
+  test("matches the latest outcome for the same PR, kind, and detail only", () => {
     expect(cleanupOutcomeRecorded(entries, repo, 42, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(true)
     expect(cleanupOutcomeRecorded(entries, repo, 42, "cleanup-failed", "another reason")).toBe(false)
     expect(cleanupOutcomeRecorded(entries, repo, 43, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
     expect(cleanupOutcomeRecorded(entries, repo, 42, "branch-delete-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
     expect(cleanupOutcomeRecorded(entries, { ...repo, owner: "other" }, 42, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
+  })
+  test("a blocker that changed and recurs is not suppressed by its older entry", () => {
+    const sequence = [
+      { at: 3_000, repo, number: 42, kind: "branch-delete-failed", detail: "reason B" },
+      { at: 2_000, repo, number: 42, kind: "cleanup-failed", detail: "reason B" },
+      { at: 1_000, repo, number: 42, kind: "cleanup-failed", detail: "reason A" },
+    ]
+    expect(cleanupOutcomeRecorded(sequence, repo, 42, "cleanup-failed", "reason A")).toBe(false)
+    expect(cleanupOutcomeRecorded(sequence, repo, 42, "branch-delete-failed", "reason B")).toBe(true)
+  })
+  test("same-timestamp ties keep the first entry in ledger order", () => {
+    const tied = [
+      { at: 5_000, repo, number: 42, kind: "cleanup-failed", detail: "reason A" },
+      { at: 5_000, repo, number: 42, kind: "cleanup-failed", detail: "reason B" },
+    ]
+    expect(cleanupOutcomeRecorded(tied, repo, 42, "cleanup-failed", "reason A")).toBe(true)
+    expect(cleanupOutcomeRecorded(tied, repo, 42, "cleanup-failed", "reason B")).toBe(false)
   })
 })
 

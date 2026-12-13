@@ -1,5 +1,6 @@
 import { repoKey } from "../model"
 import type { PullEntity, RepoRef } from "../model"
+import { latestCleanupOutcome } from "../local-cleanup"
 
 interface AuditEntry {
   at: number
@@ -28,14 +29,7 @@ export const auditTitle = (entries: readonly AuditEntry[], pull: PullEntity): st
   // Latest cleanup outcome wins: a retry or manual cleanup that eventually
   // deletes the branch supersedes an older block, and a newer block
   // supersedes an older deletion failure.
-  const cleanup = entries
-    .filter(
-      (entry) =>
-        (entry.kind === "branch-deleted" || entry.kind === "branch-delete-failed" || entry.kind === "cleanup-failed") &&
-        entry.number === pull.number &&
-        repoKey(entry.repo) === repoKey(pull.repo),
-    )
-    .toSorted((a, b) => b.at - a.at)[0]
+  const cleanup = latestCleanupOutcome(entries, pull.repo, pull.number)
   const cleanupSuffix = !cleanup
     ? ""
     : cleanup.kind === "branch-deleted"

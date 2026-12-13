@@ -87,19 +87,49 @@ export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =
   outcome.terminal === true ||
   outcome.needsConfirmation === true
 
-/** Whether a cleanup outcome with this exact detail is already in the
- * ledger, so a retryable block re-polled every cycle records (and toasts)
- * once instead of flooding the bounded activity history. */
+export interface CleanupLedgerEntry {
+  at: number
+  repo: { host: string; owner: string; repo: string }
+  number: number
+  kind: string
+  detail?: string
+}
+
+/** The latest cleanup outcome for a PR across the cleanup kinds, by `at`;
+ * on a tie the first entry in ledger order wins (entries are prepended,
+ * newest first). Repo comparison is exact, matching `repoKey` — shared by
+ * the recording dedupe and the tooltip so they can never disagree about
+ * which outcome is current. */
+export const latestCleanupOutcome = (
+  entries: readonly CleanupLedgerEntry[],
+  repo: { host: string; owner: string; repo: string },
+  number: number,
+): CleanupLedgerEntry | undefined => {
+  let latest: CleanupLedgerEntry | undefined
+  for (const entry of entries) {
+    if (entry.number !== number) continue
+    if (entry.kind !== "branch-deleted" && entry.kind !== "branch-delete-failed" && entry.kind !== "cleanup-failed") continue
+    if (entry.repo.host !== repo.host || entry.repo.owner !== repo.owner || entry.repo.repo !== repo.repo) continue
+    if (!latest || entry.at > latest.at) latest = entry
+  }
+  return latest
+}
+
+/** Whether the latest cleanup outcome for this PR already is this exact
+ * outcome, so a retryable block re-polled every cycle records (and toasts)
+ * once instead of flooding the bounded activity history — while a blocker
+ * that changed and later recurs is recorded again instead of leaving the
+ * tooltip stuck on the intervening outcome. */
 export const cleanupOutcomeRecorded = (
-  entries: readonly { repo: { host: string; owner: string; repo: string }; number: number; kind: string; detail?: string }[],
+  entries: readonly CleanupLedgerEntry[],
   repo: { host: string; owner: string; repo: string },
   number: number,
   kind: string,
   detail: string,
-): boolean =>
-  entries.some(
-    (entry) => entry.kind === kind && entry.number === number && entry.detail === detail && isSameRepo(entry.repo, repo),
-  )
+): boolean => {
+  const latest = latestCleanupOutcome(entries, repo, number)
+  return latest?.kind === kind && latest?.detail === detail
+}
 
 /** Bound on automatic resume-only rechecks of a still-pending manual merge
  * whose server poll budget expired: each recheck polls server-side again
