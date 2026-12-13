@@ -250,6 +250,42 @@ export const pendingCleanupFields = (
   return { armID: existing.armID, quarantineConsent: existing.quarantineConsent }
 }
 
+/** Whether a branch ref resolved as a symbolic ref to another branch:
+ * deleting through it would delete the TARGET ref and leave the alias
+ * dangling (verified for both update-ref -d and lease-push deletes), so
+ * symbolic branch refs are refused before any deletion dispatch. */
+export const isSymbolicBranchRef = (symbolicTarget: string | undefined): boolean =>
+  symbolicTarget !== undefined && symbolicTarget.trim() !== ""
+
+/** Classification of a `git symbolic-ref -q` probe: exit 0 with a target
+ * printed = symbolic; exit 1 (documented -q "not a symbolic ref") =
+ * direct; anything else (fatal errors, timeouts, spawn failures, empty
+ * output on success) = unknown and must abort fail-closed — treating an
+ * inconclusive probe as "not symbolic" would let a symbolic ref reach
+ * the deletion dispatch. */
+export type SymbolicProbeOutcome =
+  | { kind: "symbolic"; target: string }
+  | { kind: "direct" }
+  | { kind: "unknown" }
+
+export const symbolicProbeOutcome = (probe: { stdout?: string; exitCode?: number }): SymbolicProbeOutcome => {
+  if (probe.exitCode === 1) return { kind: "direct" }
+  if (probe.exitCode === 0 && isSymbolicBranchRef(probe.stdout)) return { kind: "symbolic", target: (probe.stdout ?? "").trim() }
+  return { kind: "unknown" }
+}
+
+/** Exit code trusted from a failed execFile probe, or undefined when the
+ * failure shape can't prove the child exited on its own: timeout kills
+ * set `killed` (and Windows TerminateProcess / a SIGTERM-trapping child
+ * exiting 1 produce `code: 1` with `signal: null`), which would otherwise
+ * masquerade as git's documented exit 1 ("not a symbolic ref") and let a
+ * symbolic ref through. Only a clean, un-signalled numeric exit counts. */
+export const symbolicProbeExitCode = (error: unknown): number | undefined => {
+  if (!error || typeof error !== "object") return undefined
+  const err = error as { code?: unknown; killed?: unknown; signal?: unknown }
+  return !err.killed && !err.signal && typeof err.code === "number" ? err.code : undefined
+}
+
 /** Whether a pending record's quarantine grant (recorded under `armID` at
  * arm time) must be REVOKED on positive evidence from the authoritative
  * arm list:
