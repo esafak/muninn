@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -278,9 +278,16 @@ const resolveGitMetadataPath = (containingFile: string, value: string): string |
 const localWorktreeInfo = async (directory: string, canonicalDirectory?: string) => {
   const root = await toplevelOf(directory).catch(() => "")
   if (!root) return { root: null, linked: false, unavailable: true }
-  if (!canonicalDirectory) return { root, linked: false }
+  // Git identity of this directory, computed for every caller: main when
+  // its git-dir IS the common dir. Routing callers use it to override
+  // host project/tree listings, which can carry stale sibling claims.
+  const [gitDir, commonDir] = await Promise.all([gitDirOf(directory).catch(() => ""), commonDirOf(directory).catch(() => "")])
+  const kind = worktreeKindOf(gitDir, commonDir)
+  const mainWorktree = kind === "unavailable" ? undefined : kind === "main"
+  const identity = mainWorktree === undefined ? { unavailable: true as const } : { mainWorktree }
+  if (!canonicalDirectory) return { root, linked: false, ...identity }
   try {
-    const [commonDir, canonicalCommonDir, canonicalRoot, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory), gitDirOf(directory)])
+    const [canonicalCommonDir, canonicalRoot] = await Promise.all([commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory)])
     // Empty reads are unavailable evidence, not a proven mismatch: callers
     // that spend attempts on structural blocks must not treat a failed git
     // read as proof the tree is unlinked.
@@ -288,9 +295,9 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
     // Linked means this tree's own git dir is a per-worktree dir under the
     // shared store — the main working tree (git-dir == common-dir) is listed
     // by `worktree list` too, but is never a disposable linked tree.
-    if (commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false }
+    if (commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false, ...identity }
     const linked = (await listedWorktrees(commonDir)).includes(root)
-    if (!linked) return { root, linked }
+    if (!linked) return { root, linked, ...identity }
     // Identity binding for the linked tree, checked here so callers can fail
     // BEFORE side effects (quarantine, session moves): the tree's `.git`
     // pointer and the admin entry's backlink must resolve to each other
@@ -300,7 +307,7 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
     try {
       // A completed lstat reporting a non-regular `.git` is a proven
       // structural refusal, not a failed read: return it directly.
-      if (!lstatSync(join(root, ".git")).isFile()) return { root, linked, identityVerified: false }
+      if (!lstatSync(join(root, ".git")).isFile()) return { root, linked, identityVerified: false, ...identity }
       const pointerFile = readFileSync(join(root, ".git"), "utf8").trim()
       const pointer = pointerFile.startsWith("gitdir: ") ? pointerFile.slice("gitdir: ".length).trim() : ""
       const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
@@ -316,9 +323,9 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
       // read whose paths disagree proves an identity mismatch.
       identityUnavailable = true
     }
-    return { root, linked, identityVerified, ...(identityUnavailable ? { unavailable: true } : {}) }
+    return { root, linked, identityVerified, ...identity, ...(identityUnavailable ? { unavailable: true } : {}) }
   } catch {
-    return { root, linked: false, unavailable: true }
+    return { root, linked: false, ...identity, unavailable: true }
   }
 }
 /** Remove a manually created linked worktree the host never registered. Only

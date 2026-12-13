@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeKindOf, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -298,6 +298,7 @@ describe("worktreeOccupancyDecision", () => {
     ], "origin", "/tree", false)).toEqual({
       safe: false,
       message: "another session uses the worktree; left it intact",
+      otherSessionIDs: ["other"],
     })
   })
 
@@ -330,6 +331,7 @@ describe("worktreeOccupancyDecision", () => {
       expect(worktreeOccupancyDecision([session], "origin", "/tree", false)).toEqual({
         safe: false,
         message: "another session uses the worktree; left it intact",
+        otherSessionIDs: [session.id],
       })
   })
 
@@ -341,6 +343,7 @@ describe("worktreeOccupancyDecision", () => {
     ], "origin", "/tree", false)).toEqual({
       safe: false,
       message: "another session uses the worktree; left it intact",
+      otherSessionIDs: ["running"],
     })
   })
 
@@ -352,6 +355,7 @@ describe("worktreeOccupancyDecision", () => {
     ], "origin", "/tree", true)).toEqual({
       safe: false,
       message: "another session still uses the old worktree; left it intact",
+      otherSessionIDs: ["other"],
     })
     expect(worktreeOccupancyDecision([], "origin", "/tree", true)).toEqual({ safe: true })
   })
@@ -400,6 +404,17 @@ describe("locateCheckout", () => {
     expect(locateCheckout(conflicting, "/shared")).toBe("worktree")
   })
 
+  test("verified Git identity outranks conflicting listings", () => {
+    const conflicting = [
+      { canonical: "/shared", trees: [] as string[] },
+      { canonical: "/other", trees: ["/shared"] },
+    ]
+    expect(locateCheckout(conflicting, "/shared", "main")).toBe("canonical")
+    expect(locateCheckout(conflicting, "/other", "linked")).toBe("worktree")
+    // Unavailable Git reads keep the listing route for manual callers.
+    expect(locateCheckout(conflicting, "/shared", "unavailable")).toBe("worktree")
+  })
+
   test("a project listing its own canonical checkout among its trees does not misroute it as a worktree", () => {
     // Live failure shape (PR #76 cleanup): the host's tree list includes the
     // main worktree, so the canonical dir appeared as its own project's tree
@@ -407,6 +422,20 @@ describe("locateCheckout", () => {
     const selfListed = [{ canonical: "/repo", trees: ["/repo", "/trees/a"] }]
     expect(locateCheckout(selfListed, "/repo")).toBe("canonical")
     expect(locateCheckout(selfListed, "/trees/a")).toBe("worktree")
+  })
+})
+
+describe("worktreeKindOf", () => {
+  test("git-dir equal to common dir is the main worktree", () => {
+    expect(worktreeKindOf("/repo/.git", "/repo/.git")).toBe("main")
+  })
+  test("a per-worktree git dir under the common store is linked", () => {
+    expect(worktreeKindOf("/repo/.git/worktrees/a", "/repo/.git")).toBe("linked")
+  })
+  test("either read missing is unavailable, never a guess", () => {
+    expect(worktreeKindOf("", "/repo/.git")).toBe("unavailable")
+    expect(worktreeKindOf("/repo/.git", "")).toBe("unavailable")
+    expect(worktreeKindOf("", "")).toBe("unavailable")
   })
 })
 
@@ -450,6 +479,19 @@ describe("classifiedCheckoutKind", () => {
     expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all })).toBe("canonical")
     expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/elsewhere", resolved: new Map([...all, ["/elsewhere", "/elsewhere"]]) })).toBe("unmanaged")
     expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/repo-a", resolved: all })).toBe("unavailable")
+  })
+  test("verified Git identity beats conflicting listings and degraded reads", () => {
+    // Live failure shape: a sibling linked-worktree project lists the main
+    // worktree among its trees, claiming the canonical checkout as a tree.
+    const projects = [
+      { canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] },
+      { canonical: "/trees/a", trees: ["/repo-a", "/trees/a"] },
+    ]
+    const all = resolved({ "/repo-a": "/real/repo-a", "/trees/a": "/real/trees/a" })
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all })).toBe("worktree")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/repo-a", resolved: all, gitKind: "main" })).toBe("canonical")
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/trees/a", resolved: all, gitKind: "linked" })).toBe("worktree")
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all, gitKind: "unavailable" })).toBe("unavailable")
   })
 })
 
@@ -511,6 +553,20 @@ describe("locateCleanupProject", () => {
     const selfListed = [{ id: "project-a", canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] }]
     expect(locateCleanupProject(selfListed, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
     expect(locateCleanupProject(selfListed, "/trees/a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
+  })
+
+  test("verified main identity ignores a sibling project's tree claim on the canonical checkout", () => {
+    const siblingClaim = [
+      { id: "project-a", canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] },
+      { id: "project-linked", canonical: "/trees/a", trees: ["/repo-a", "/trees/a"] },
+    ]
+    expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a")).toEqual({ id: "project-linked", canonical: "/trees/a", registered: true })
+    expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a", "main")).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+    // Verified main with no owning project listed: undefined (callers
+    // refuse), never gated on unrelated projects' tree listings.
+    expect(locateCleanupProject([{ id: "project-x", canonical: "/elsewhere", trees: undefined }], "/repo-a", "/repo-a", "main")).toBeUndefined()
+    expect(locateCleanupProject(siblingClaim, "/trees/a", "/repo-a", "linked")).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
+    expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a", "unavailable")).toEqual({ unknownRegistration: true })
   })
 
   test("fails closed without a listed session project or any match", () => {
