@@ -1,0 +1,21 @@
+src/armed-scheduler.ts
+  s_14e7945e809826::t_2717e6b7326f91 197-205,209-219
+src/gui/window.tsx
+  s_14e7945e809826::t_41f0f7ada72e2d 3443,3478
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b4fed58844fb3b2564b9fc72e7b0a079ccaf64d4",
+  "prompts": {},
+  "sessions": {
+    "s_14e7945e809826": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d91fe1818ffe9vAN38R1OXMicc",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
