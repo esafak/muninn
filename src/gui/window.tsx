@@ -3458,14 +3458,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // instead). The manual flow keeps its tracked-only gate.
         if (explicit.guard && !(await explicit.guard("pre")))
           return fail("cleanup consent or session state changed; checkout left intact")
-        const sessionsAfterWait = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
-        const occupancyAfterWait = worktreeOccupancyDecision(sessionsAfterWait, origin.sessionID, checkout, false)
-        if (!occupancyAfterWait.safe) return fail(occupancyAfterWait.message ?? "another session uses this checkout; local branch left intact")
         const liveID = session()?.id
         const liveDir = session()?.directory
         const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
         if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
           return fail("session moved during cleanup; left it intact")
+        // Fresh session validation BEFORE the strict Git check: the scan is
+        // the expensive read, so cleanliness (fast, local) goes after it —
+        // and the switch RPC itself re-verifies expected branch/SHA at
+        // dispatch. Occupancy present and origin idle are both taken from
+        // this single fresh listing.
+        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
+        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, checkout, false)
+        if (!finalOccupancy.safe) return fail(finalOccupancy.message ?? "another session uses this checkout; local branch left intact")
+        const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
+        if (!originEntryFinal || !(originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle)))
+          return fail("cleanup consent or session state changed; checkout left intact")
         const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: false })
         if (!strictFinal.eligible)
           return fail(strictFinal.message ?? "local checkout has changes; left it intact")
@@ -3473,22 +3481,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // while the RPCs were pending must not reach the base switch below.
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
           return fail("session moved during cleanup; left it intact")
-        // Final fresh session validation after all awaited checks: occupancy
-        // present at the earlier read may have changed, and the origin may
-        // have gone busy again — neither may authorize the switch.
-        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
-        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, checkout, false)
-        if (!finalOccupancy.safe) return fail(finalOccupancy.message ?? "another session uses this checkout; local branch left intact")
-        const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
-        if (!originEntryFinal || !(originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle)))
-          return fail("cleanup consent or session state changed; checkout left intact")
         if (explicit.guardConsent && !explicit.guardConsent("pre"))
           return fail("cleanup consent or session state changed; checkout left intact")
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
           return fail("session moved during cleanup; left it intact")
       }
       switchDispatched = true
-      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true } : {}) })
+      const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true, expectedBranch: pull.headBranch, expectedHeadSha: pull.headSha } : {}) })
       if (switched.unconfirmed)
         return fail(switched.message ?? `local checkout switch to ${pull.baseBranch} could not be confirmed; cleanup stopped`, true)
       if (!switched.switched && switched.previous !== pull.baseBranch)
@@ -3775,8 +3774,25 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             return failLeftover(idleAfter.message ?? args.blocker)
           if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
             return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
-          const finalGuard = await mutationBlocker()
-          if (finalGuard) return failLeftover(`${args.blocker}; ${finalGuard}`)
+          if (args.phase === "pre" && explicit) {
+            // Final pre-dispatch step WITHOUT another session scan: the
+            // fresh occupancy read above already verified origin idle +
+            // the consented occupant set; re-running the full guard here
+            // would launch a new listing during which occupancy could
+            // change again unseen. Identity + consent rechecks only —
+            // both synchronous/local, no awaited scan between them and
+            // the dispatch check that follows the loop.
+            const liveID = session()?.id
+            const liveDir = session()?.directory
+            const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
+            if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
+              return failLeftover(`${args.blocker}; session moved during cleanup; left it intact`)
+            if (explicit.guardConsent && !explicit.guardConsent(args.phase))
+              return failLeftover(`${args.blocker}; cleanup consent or session state changed; left it intact`)
+          } else {
+            const finalGuard = await mutationBlocker()
+            if (finalGuard) return failLeftover(`${args.blocker}; ${finalGuard}`)
+          }
           if (!explicit?.waited?.current) break
           if (pass === 1) return failLeftover(`${args.blocker}; session still busy after waiting; retry cleanup`)
           }
@@ -3954,17 +3970,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
         if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
-        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
-        if (!strictFinal.eligible)
-          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: strictFinal.message ?? "local checkout has changes; left it intact" }
-        // Synchronous re-reads after the awaited checks: a same-session move
-        // while the RPCs were pending must not reach the session move below.
-        if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
-          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
-        // Final fresh session validation after all awaited checks: occupancy
-        // and origin idleness are re-read fresh (the wait above and the
-        // dialog interval can both have changed them), and any other
-        // occupants must still be exactly the set the confirmation covered.
+        // Fresh session validation BEFORE the strict Git check: the scan is
+        // the expensive read, so cleanliness (fast, local) goes after it —
+        // occupancy and origin idleness are taken from this single fresh
+        // listing, and any other occupants must still be exactly the set
+        // the confirmation covered.
         const finalSessions = await physicalSessions(await sessionsAtWorktree(root, { fresh: true }), rootPhysical)
         const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, rootPhysical, false)
         const finalIdle = leftoverCleanupOccupancyDecision(finalSessions, origin.sessionID, rootPhysical, false)
@@ -3975,6 +3985,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "cleanup consent or session state changed; left it intact" }
         if (!occupancyOk)
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "worktree occupants changed; retry cleanup so the current occupants can be confirmed" }
+        const strictFinal = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
+        if (!strictFinal.eligible)
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: strictFinal.message ?? "local checkout has changes; left it intact" }
+        // Synchronous re-reads after the awaited checks: a same-session move
+        // while the RPCs were pending must not reach the session move below.
+        if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "session moved during cleanup; left it intact" }
         if (explicit.guardConsent && !explicit.guardConsent("pre"))
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "cleanup consent or session state changed; left it intact" }
         if (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory)

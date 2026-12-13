@@ -307,7 +307,7 @@ export const Muninn = Rpc.define({
     },
     /** Switch a clean canonical checkout to its base branch after a merge. `noOverwriteIgnored` aborts instead of clobbering colliding ignored files; manual callers omit it. `unconfirmed` marks a dispatched switch whose landing could not be verified — the checkout may already be on the base branch. */
     checkoutBase: {
-      input: z.object({ directory: z.string(), baseBranch: z.string(), noOverwriteIgnored: z.boolean().optional() }),
+      input: z.object({ directory: z.string(), baseBranch: z.string(), noOverwriteIgnored: z.boolean().optional(), expectedBranch: z.string().optional(), expectedHeadSha: z.string().optional() }),
       output: z.object({ switched: z.boolean(), previous: z.string().optional(), message: z.string().optional(), unconfirmed: z.boolean().optional() }),
     },
     /** Tracked-only cleanliness of a canonical checkout for the worktree-flow gate. Untracked files never count; failure is fail-closed (clean false). */

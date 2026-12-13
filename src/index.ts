@@ -944,12 +944,22 @@ const deleteLocalLeftovers = async (directory: string, canonicalDirectory: strin
  * environment boundary so no staged/tracked work is carried across branches.
  * Untracked files intentionally ride along (same as fast-forward): `switch`
  * either preserves them or fails safely on overwrite, which we report intact. */
-const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false) => {
+const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false, expectedBranch?: string, expectedHeadSha?: string) => {
   if (!safeBranch(branch)) return { switched: false, message: "base branch name is invalid" }
   let switchDispatched = false
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
     if (current === branch) return { switched: false, previous: current }
+    // Mutation-time enforcement when the caller gated on a specific source
+    // branch/head: the switch refuses unless the checkout is still exactly
+    // there, closing the race between GUI-side checks and this dispatch.
+    if (expectedBranch !== undefined) {
+      if (current !== expectedBranch) return { switched: false, previous: current, message: `local checkout is not on ${expectedBranch}; left it intact` }
+      if (expectedHeadSha !== undefined) {
+        const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${expectedBranch}`], { timeout: 5_000 })).stdout.trim()
+        if (head !== expectedHeadSha) return { switched: false, previous: current, message: "local branch differs from the merged PR head; left it intact" }
+      }
+    }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status)) return { switched: false, previous: current, message: "local checkout has changes; left it intact" }
     // Branch-only semantics: unlike `checkout`, `switch` never detaches HEAD
@@ -1364,7 +1374,7 @@ export default Plugin.define({
       listLocalLeftovers: async (input) => listLocalLeftovers(input.directory),
       quarantineLocalLeftovers: async (input) => quarantineLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
       deleteLocalLeftovers: async (input) => deleteLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
-      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false),
+      checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false, input.expectedBranch, input.expectedHeadSha),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
         const source = sourceFor(input.repo.host)
