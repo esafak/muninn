@@ -247,13 +247,18 @@ const resolveGitMetadataPath = (containingFile: string, value: string): string |
  * physical root before any linkage claim is consulted. */
 const localWorktreeInfo = async (directory: string, canonicalDirectory?: string) => {
   const root = await toplevelOf(directory).catch(() => "")
-  if (!root || !canonicalDirectory) return { root: root || null, linked: false }
+  if (!root) return { root: null, linked: false, unavailable: true }
+  if (!canonicalDirectory) return { root, linked: false }
   try {
     const [commonDir, canonicalCommonDir, canonicalRoot, gitDir] = await Promise.all([commonDirOf(directory), commonDirOf(canonicalDirectory), toplevelOf(canonicalDirectory), gitDirOf(directory)])
+    // Empty reads are unavailable evidence, not a proven mismatch: callers
+    // that spend attempts on structural blocks must not treat a failed git
+    // read as proof the tree is unlinked.
+    if (!commonDir || !canonicalCommonDir || !canonicalRoot || !gitDir) return { root, linked: false, unavailable: true }
     // Linked means this tree's own git dir is a per-worktree dir under the
     // shared store — the main working tree (git-dir == common-dir) is listed
     // by `worktree list` too, but is never a disposable linked tree.
-    if (!commonDir || commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false }
+    if (commonDir !== canonicalCommonDir || canonicalRoot === root || canonicalRoot.startsWith(root.endsWith("/") ? root : `${root}/`) || gitDir === commonDir) return { root, linked: false }
     const linked = (await listedWorktrees(commonDir)).includes(root)
     if (!linked) return { root, linked }
     // Identity binding for the linked tree, checked here so callers can fail
@@ -261,20 +266,29 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
     // pointer and the admin entry's backlink must resolve to each other
     // (either may be relative in --relative-paths worktrees).
     let identityVerified = false
+    let identityUnavailable = false
     try {
-      if (!lstatSync(join(root, ".git")).isFile()) throw new Error("worktree .git is not a regular file")
+      // A completed lstat reporting a non-regular `.git` is a proven
+      // structural refusal, not a failed read: return it directly.
+      if (!lstatSync(join(root, ".git")).isFile()) return { root, linked, identityVerified: false }
       const pointerFile = readFileSync(join(root, ".git"), "utf8").trim()
       const pointer = pointerFile.startsWith("gitdir: ") ? pointerFile.slice("gitdir: ".length).trim() : ""
       const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
+      const pointerTarget = resolveGitMetadataPath(join(root, ".git"), pointer)
+      const gitDirResolved = resolveOnePath(gitDir)
+      const backlinkTarget = resolveGitMetadataPath(join(gitDir, "gitdir"), backlink)
+      const gitFileResolved = resolveOnePath(join(root, ".git"))
       identityVerified = Boolean(pointer) &&
-        resolveGitMetadataPath(join(root, ".git"), pointer) === resolveOnePath(gitDir) &&
-        resolveGitMetadataPath(join(gitDir, "gitdir"), backlink) === resolveOnePath(join(root, ".git"))
+        pointerTarget !== null && gitDirResolved !== null && pointerTarget === gitDirResolved &&
+        backlinkTarget !== null && gitFileResolved !== null && backlinkTarget === gitFileResolved
     } catch {
-      identityVerified = false
+      // A failed metadata read is unavailable evidence; only a completed
+      // read whose paths disagree proves an identity mismatch.
+      identityUnavailable = true
     }
-    return { root, linked, identityVerified }
+    return { root, linked, identityVerified, ...(identityUnavailable ? { unavailable: true } : {}) }
   } catch {
-    return { root, linked: false }
+    return { root, linked: false, unavailable: true }
   }
 }
 /** Remove a manually created linked worktree the host never registered. Only
@@ -464,7 +478,7 @@ const listLocalLeftovers = async (directory: string) => {
     const status = (await exec("git", ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching"], { timeout: 5_000, maxBuffer: 16 * 1024 * 1024 })).stdout
     const collapsed = collapseLeftoverEntries(parseLeftoverStatus(status).map((entry) => ({ ...entry, files: 1 })))
     if (collapsed.length > 256)
-      return { entries: [], message: `too many leftover paths (${collapsed.length}) in the worktree; remove some and retry` }
+      return { entries: [], message: `too many leftover paths (${collapsed.length}) in the worktree; remove some and retry`, tooMany: true }
     // One filesystem scan per entry drives everything the confirmation
     // needs: the exact plan nodes (for the manifest), repository detection,
     // and nothing else. An embedded/bare repository may sit below the
@@ -698,6 +712,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
  * either preserves them or fails safely on overwrite, which we report intact. */
 const switchToBase = async (directory: string, branch: string, noOverwriteIgnored = false) => {
   if (!safeBranch(branch)) return { switched: false, message: "base branch name is invalid" }
+  let switchDispatched = false
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
     if (current === branch) return { switched: false, previous: current }
@@ -705,12 +720,19 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
     if (!isCleanStatus(status)) return { switched: false, previous: current, message: "local checkout has changes; left it intact" }
     // Branch-only semantics: unlike `checkout`, `switch` never detaches HEAD
     // onto a same-named tag. Verify the landing spot regardless.
+    switchDispatched = true
     await exec("git", ["-C", directory, "switch", ...(noOverwriteIgnored ? ["--no-overwrite-ignore"] : []), branch], { timeout: 5_000 })
     const landed = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
-    if (landed !== branch) return { switched: false, previous: current, message: `local checkout did not land on ${branch}; left it intact` }
+    if (landed !== branch) return { switched: false, previous: current, unconfirmed: true, message: `local checkout switch to ${branch} could not be confirmed; cleanup stopped` }
     return { switched: true, previous: current }
   } catch (error) {
-    return { switched: false, message: error instanceof Error ? error.message : String(error) }
+    const detail = error instanceof Error ? error.message : String(error)
+    // Once the switch itself was dispatched, a failure is an unconfirmed
+    // mutation — the checkout may already be on the base branch — never a
+    // proven "left intact".
+    return switchDispatched
+      ? { switched: false, unconfirmed: true, message: `local checkout switch to ${branch} could not be confirmed: ${detail}` }
+      : { switched: false, message: detail }
   }
 }
 /** Tracked-only cleanliness for the worktree-flow canonical gate. Untracked
