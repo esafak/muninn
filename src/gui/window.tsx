@@ -4223,7 +4223,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const finalOccupants = await physicalSessions(await sessionsAtWorktree(root, { fresh: true }), rootPhysical)
       const finalIdle = leftoverCleanupOccupancyDecision(finalOccupants, origin.sessionID, rootPhysical, true)
       if (!finalIdle.safe)
-        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, finalIdle.message, sessionMoved) }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, occupancyRefusalMessage(finalIdle, "another session is active in the worktree; left it intact"), sessionMoved) }
       if (!coveredBy(finalIdle.otherSessionIDs, consentedOccupants ?? []))
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "worktree occupants changed; retry cleanup so the current occupants can be confirmed", sessionMoved) }
       // Latest occupancy data vetoes an origin found back in the old tree
