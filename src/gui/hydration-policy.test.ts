@@ -333,6 +333,54 @@ describe("safetyRefs", () => {
     expect(keys).not.toContain("51:pr");
     expect(keys).toContain("52:pr");
   });
+  test("a merged PR with a pending-cleanup target stays in the batch so automatic cleanup retriggers every poll", () => {
+    const refs = safetyRefs({
+      chains: [chain({
+        key: "eligible",
+        prs: [
+          pull({ number: 51, state: "merged", headBranch: "b", headSha: "sha" }),
+          pull({ number: 53, state: "merged", headBranch: "other", headSha: "sha" }),
+          pull({ number: 54, state: "merged", headBranch: "b", headSha: "stale" }),
+        ],
+      })],
+      eligibleKeys: new Set(["eligible"]),
+      pinnedKey: undefined,
+      armed: [],
+      recovery: [],
+      creation: [],
+      target: undefined,
+      cleanupTargets: [{ repo, number: 51 }],
+    });
+    const keys = refs.map((r) => `${r.number}:${r.kind}`);
+    expect(keys).toContain("51:pr");
+    expect(keys).not.toContain("53:pr");
+    expect(keys).not.toContain("54:pr");
+  });
+  test("cleanup targets are synthesized even with no chain to filter", () => {
+    const refs = safetyRefs({
+      chains: [],
+      eligibleKeys: new Set<string>(),
+      pinnedKey: undefined,
+      armed: [],
+      recovery: [],
+      creation: [],
+      target: undefined,
+      cleanupTargets: [{ repo, number: 51 }],
+    });
+    expect(refs.map((r) => `${r.number}:${r.kind}`)).toEqual(["51:pr"]);
+  });
+  test("without a pending-cleanup target no merged PR rides along, however the checkout looks", () => {
+    const refs = safetyRefs({
+      chains: [chain({ key: "eligible", prs: [pull({ number: 51, state: "merged", headBranch: "b", headSha: "sha" })] })],
+      eligibleKeys: new Set(["eligible"]),
+      pinnedKey: undefined,
+      armed: [],
+      recovery: [],
+      creation: [],
+      target: undefined,
+    });
+    expect(refs.map((r) => `${r.number}:${r.kind}`)).not.toContain("51:pr");
+  });
   test("adds current-head runs of armed PRs and dedupes repeats", () => {
     const refs = safetyRefs({
       chains: [chain({ key: "a", prs: [pull({ number: 40, headSha: "sha" })], runs: [run({ id: 202, headSha: "sha" }), run({ id: 203, headSha: "other" })] })],

@@ -414,6 +414,15 @@ export const Muninn = Rpc.define({
           method: z.enum(["merge", "squash", "rebase"]),
           armID: z.string(),
         })),
+        /** Arms whose own completed merge landed (excluding queue admission), latest per
+         * PR, retention-bounded server-side: the durable evidence of which
+         * arm landed the merge after the arm itself was cleared. */
+        landed: z.array(z.object({
+          repo: RepoRef,
+          number: z.number(),
+          armID: z.string(),
+          at: z.number(),
+        })),
       }),
     },
     gatePolicy: {

@@ -66,12 +66,14 @@ export const autoCleanupRetryDue = (retryAt: number | undefined, now: number): b
 /** Shape of a cleanup flow's outcome, as the automatic path needs it to
  * decide whether the one automatic attempt is spent. `terminal` marks
  * structural blocks unattended retries cannot clear (embedded repository,
- * verified identity/linkage mismatch, too many leftovers);
- * `needsConfirmation` marks a dismissed leftover/quarantine dialog, which
- * spends this window's attempt (no modal every poll) without recording a
- * durable decline. Anything else that never mutated — not deleted, branch
- * delete never attempted, session never moved — is retryable: the caller
- * refunds the attempt and retries after the backoff above. */
+ * verified identity/linkage mismatch, too many leftovers). A dismissed
+ * confirmation dialog (`needsConfirmation`) also never mutated, and the
+ * host settles Esc, click-outside, replacement, and window teardown
+ * identically to Cancel — spending the window's only attempt on a dialog
+ * nobody saw strands the cleanup, so it retries after the backoff above
+ * like any other pre-mutation block (the caller refunds the attempt).
+ * Anything else that never mutated — not deleted, branch delete never
+ * attempted, session never moved — is likewise retryable. */
 export interface CleanupFlowOutcome {
   deleted: boolean
   attempted: boolean
@@ -84,8 +86,7 @@ export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =
   outcome.deleted ||
   outcome.attempted ||
   outcome.moved === true ||
-  outcome.terminal === true ||
-  outcome.needsConfirmation === true
+  outcome.terminal === true
 
 export interface CleanupLedgerEntry {
   at: number
@@ -113,6 +114,68 @@ export const latestCleanupOutcome = (
     if (!latest || entry.at > latest.at) latest = entry
   }
   return latest
+}
+
+/** Whether unattended quarantining may skip its confirmation at dispatch:
+ * the live record consents, is bound to a non-empty arm ID, is still the
+ * SAME arm captured at cleanup entry, and positive landed evidence names
+ * that arm. The non-empty check matters: persisted records could in
+ * principle carry consent with no armID, and `undefined === undefined`
+ * against a missing tombstone must never authorize the skip. */
+export const quarantineSkipAllowed = (
+  live: { quarantineConsent: boolean; armID?: string } | undefined,
+  entryArmID: string | undefined,
+  landedArmID: string | undefined,
+): boolean =>
+  live?.quarantineConsent === true &&
+  typeof live.armID === "string" && live.armID !== "" &&
+  live.armID === entryArmID &&
+  landedArmID === live.armID
+
+/** The grant fields a pending-cleanup write produces for an existing
+ * record. Arm-time writes replace the grant wholesale (a replacement arm
+ * confirmed without quarantining must not inherit its predecessor's
+ * consent); transition writes (no armID) preserve it; and an
+ * UNVERIFIED arm acknowledgement — a delayed reply whose authoritative
+ * read did not confirm it as the current arm — is insert-only: it may
+ * create a fallback record but must never overwrite a newer grant
+ * already stored for the same checkout (out-of-order replies). */
+export const pendingCleanupFields = (
+  existing: { armID?: string; quarantineConsent: boolean } | undefined,
+  write: { armID?: string; quarantineConsent: boolean; insertOnly?: boolean },
+): { armID?: string; quarantineConsent: boolean } => {
+  if (!existing) return { armID: write.armID, quarantineConsent: write.quarantineConsent }
+  if (write.insertOnly) return { armID: existing.armID, quarantineConsent: existing.quarantineConsent }
+  if (write.armID !== undefined) return { armID: write.armID, quarantineConsent: write.quarantineConsent }
+  return { armID: existing.armID, quarantineConsent: existing.quarantineConsent }
+}
+
+/** Whether a pending record's quarantine grant (recorded under `armID` at
+ * arm time) must be REVOKED on positive evidence from the authoritative
+ * arm list:
+ * - landed evidence for the PR exists: revoked unless THIS arm landed it;
+ * - else a live server arm exists: revoked unless it is still this arm.
+ * Missing evidence (arm gone, nothing landed on record) does NOT revoke
+ * here — evidence may still arrive (the landing arm records it) — but it
+ * also does not authorize skipping the prompt: the dispatch check
+ * requires a positive landed match, so the cleanup prompts until
+ * evidence lands. Transition records carry no armID and never hold
+ * consent: never revoked here (there is nothing to revoke). Repo
+ * comparison is exact, matching `latestCleanupOutcome`. */
+export const armGrantRevoked = (
+  record: { repo: { host: string; owner: string; repo: string }; number: number; armID?: string },
+  arms: readonly { repo: { host: string; owner: string; repo: string }; number: number; armID?: string }[],
+  landed: readonly { repo: { host: string; owner: string; repo: string }; number: number; armID: string }[],
+): boolean => {
+  if (record.armID === undefined) return false
+  const samePR = (candidate: { repo: { host: string; owner: string; repo: string }; number: number }): boolean =>
+    candidate.number === record.number &&
+    candidate.repo.host === record.repo.host && candidate.repo.owner === record.repo.owner && candidate.repo.repo === record.repo.repo
+  const landedArm = landed.find(samePR)
+  if (landedArm) return landedArm.armID !== record.armID
+  const liveArm = arms.find(samePR)
+  if (liveArm?.armID !== undefined) return liveArm.armID !== record.armID
+  return false
 }
 
 /** Whether the latest cleanup outcome for this PR already is this exact

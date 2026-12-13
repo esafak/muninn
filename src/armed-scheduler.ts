@@ -5,13 +5,13 @@
  * rather than reusing a display result.
  */
 
-import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { mergeEvidenceSufficient, mergeReadyEvidence } from "./model"
 import {
   commitArmRequirements,
   commitArmRequirementsLocked,
   disarmArm,
+  recordLandedArm,
   hasPolicy,
   needsRequirementRepair,
   withArmLock,
@@ -44,6 +44,26 @@ interface Discovery {
   complete: boolean
   unavailable?: UnavailableResult
 }
+
+/** Attribution for landed evidence: only a COMPLETED merge of our own
+ * retained submission counts. Queue admission (enqueued) is not a
+ * landing — the entry may be removed and the PR merged otherwise,
+ * which a stale tombstone would then wrongly authorize — and
+ * alreadyHandled proves only that someone merged it. */
+export const pollOutcomeAttributable = (result: MergeResult): boolean => result.merged
+
+/** A direct submit outcome attributes only when it is a completed merge
+ * carrying this dispatch's attempt identity. */
+export const submitOutcomeAttributable = (result: MergeResult, attemptId: string): boolean =>
+  result.merged && result.attemptId === attemptId
+
+/** Stable attempt identity for one arm at one head: resumed ticks must
+ * present the SAME attempt identity as the original submission or the
+ * provider treats our own retained request as someone else's (external,
+ * unattributable) and no landed evidence can ever be recorded for
+ * merges spanning poll windows. Unique per arm+head — manual attempts
+ * carry random UUIDs, replacement arms carry different arm IDs. */
+export const armDispatchAttemptId = (armID: string, headSha: string): string => `${armID}:${headSha}`
 
 export const createArmedScheduler = (
   ctx: Plugin.Context,
@@ -106,6 +126,13 @@ export const createArmedScheduler = (
         // Enqueued hands the PR to the forge's merge queue, which owns the
         // outcome now; retrying would only re-report the same queue entry.
         if (result.merged || result.alreadyHandled || result.enqueued) {
+          // Landed evidence only for outcomes attributable to THIS arm's
+          // own submission: a known (our retained UUID) poll outcome.
+          // alreadyHandled and external observations prove a merge
+          // happened, not that this arm did it — recording them could
+          // authorize the wrong session's quarantine grant.
+          if (known && pollOutcomeAttributable(result))
+            await recordLandedArm(ctx, arm).catch(() => undefined)
           await disarmArm(ctx, arm.repo, arm.number, arm.armID).catch(() => false)
           return
         }
@@ -161,6 +188,39 @@ export const createArmedScheduler = (
           if (!probe.headSha || !probe.state) continue
           const pull = { headSha: probe.headSha, state: probe.state }
           if (pull.state === "merged" || pull.state === "closed") {
+            // Observation is not attribution: a probe seeing the PR merged
+            // proves nothing about which arm (or human) merged it, so no
+            // landed evidence is recorded here — the GUI prompts instead of
+            // skipping its quarantine confirmation on a guess. The one
+            // exception is our own retained submission for this exact
+            // arm+head finishing between poll windows: resume polling that
+            // exact UUID so its attributable completed outcome can record
+            // the tombstone before the arm is cleared. resumeOnly makes a
+            // fresh PUT impossible even if the retained request vanished
+            // between the check and the call; retryable failures (thrown
+            // transport, quota unavailable) back off instead of disarming
+            // and losing the recovery chance. Only a pending resume whose
+            // returned attempt identity matches ours is polled; anything
+            // else (attemptGone, external, mismatch) falls through to the
+            // plain disarm with no evidence recorded.
+            if (pull.state === "merged") {
+              const attemptId = armDispatchAttemptId(arm.armID, pull.headSha)
+              if (source.retainedAttempt?.(arm.repo, arm.number, attemptId, pull.headSha)) {
+                const resumed = await source.submitMerge(arm.repo, arm.number, arm.method, pull.headSha, auth, undefined, { origin: "armed", attemptId, resumeOnly: true }).catch(() => undefined)
+                if (!resumed) {
+                  deferredUntil.set(dkey, Date.now() + TICK_MS)
+                  continue
+                }
+                if (!resumed.merged && resumed.unavailable) {
+                  deferredUntil.set(dkey, resumed.unavailable.retryAfter + 1_000)
+                  continue
+                }
+                if (!resumed.merged && resumed.pending && resumed.uuid && resumed.attemptId === attemptId) {
+                  launchPoll(arm, pull.headSha, resumed.uuid, resumed.external !== true)
+                  continue
+                }
+              }
+            }
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }
@@ -187,10 +247,11 @@ export const createArmedScheduler = (
 
           // Both mutation boundaries are held across final authorization and
           // dispatch: neither a disarm nor a policy change can interleave.
-          // One attempt identity per dispatch: only this dispatch may claim
-          // a request it submitted; a resumed request from another attempt
-          // (manual or an earlier dispatch) is only observed.
-          const dispatchAttemptId = randomUUID()
+          // One attempt identity per arm+head, stable across resumed ticks:
+          // only this arm at this head may claim its retained request; a
+          // request from another attempt (manual or a replacement arm) is
+          // only observed.
+          const dispatchAttemptId = armDispatchAttemptId(arm.armID, head)
           const result: MergeResult = await withPolicyLock(() => withArmLock(arm.repo, arm.number, async () => {
             const current = await readArm(ctx, arm.repo, arm.number).catch(() => undefined)
             if (!current || current.armID !== arm.armID || current.method !== arm.method) return { merged: false, message: "arm superseded" }
@@ -241,6 +302,12 @@ export const createArmedScheduler = (
           // Enqueued hands the PR to the forge's merge queue, which owns the
           // outcome now; retrying would only re-report the same queue entry.
           if (result.merged || result.alreadyHandled || result.enqueued) {
+            // Only a terminal outcome carrying THIS dispatch's attempt
+            // identity attributes the landing to this arm. alreadyHandled
+            // (coordinator dedupe / merged-before-request) and external
+            // queue entries are observations, never attribution.
+            if (submitOutcomeAttributable(result, dispatchAttemptId))
+              await recordLandedArm(ctx, arm).catch(() => undefined)
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }

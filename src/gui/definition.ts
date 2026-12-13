@@ -199,6 +199,40 @@ export const definition = Plugin.define({
       }),
       { entries: [] },
     ),
+    /**
+     * Merged PRs with a cleanup still owed to a specific session checkout.
+     * An entry is created when Muninn arms merge-when-ready for a PR owned
+     * by the current session (`quarantineConsent: true` — the arm dialog
+     * the user confirmed names unattended quarantining), or when a refresh
+     * first observes the session-owned PR transition to merged (no
+     * quarantine consent — the leftover prompt still applies). Entries
+     * survive the server arm being cleared at merge time and later window
+     * reloads, and they alone keep a merged PR in the hydration safety
+     * batch: a merely historical merged row on a reopened checkout is
+     * never promoted. Dropped when the branch is deleted or the user
+     * declines cleanup; bounded and retention-pruned on write.
+     */
+    pendingCleanups: Store.global(
+      Schema.Struct({
+        entries: Schema.Array(
+          Schema.Struct({
+            repo: Repo,
+            number: Schema.Number,
+            headSha: Schema.String,
+            sessionID: Schema.String,
+            directory: Schema.String,
+            quarantineConsent: Schema.Boolean,
+            /** Server arm this record's consent was granted under (arm-time
+             * records only): disarming that arm from any session revokes
+             * the grant; a replacement arm replaces it. Transition records
+             * carry no armID and never hold quarantine consent. */
+            armID: Schema.optional(Schema.String),
+            at: Schema.Number,
+          }),
+        ),
+      }),
+      { entries: [] },
+    ),
   },
   i18n: {
     en: {
