@@ -33,7 +33,7 @@ interface MergeEvidence {
   unavailable?: UnavailableResult
 }
 
-export interface Hydration {
+interface Hydration {
   entities: Entity[]
   unresolved: Unresolved[]
   /** First provider error that prevented hydration (auth, rate limit, transport). Diagnostic only. */

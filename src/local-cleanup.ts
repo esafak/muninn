@@ -148,7 +148,7 @@ export const decorateLeftoversChanged = <T extends CleanupFlowOutcome & { messag
   return { ...result, leftoversChanged: true, ...(message ? { message } : {}) }
 }
 
-export interface CleanupLedgerEntry {
+interface CleanupLedgerEntry {
   at: number
   repo: { host: string; owner: string; repo: string }
   number: number
@@ -287,7 +287,7 @@ export const isSymbolicBranchRef = (symbolicTarget: string | undefined): boolean
  * output on success) = unknown and must abort fail-closed — treating an
  * inconclusive probe as "not symbolic" would let a symbolic ref reach
  * the deletion dispatch. */
-export type SymbolicProbeOutcome =
+type SymbolicProbeOutcome =
   | { kind: "symbolic"; target: string }
   | { kind: "direct" }
   | { kind: "unknown" }

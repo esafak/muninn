@@ -6,7 +6,7 @@
 
 import type { Credential, Plugin } from "@opencode/plugin"
 import type { Entity, IssueEntity, MergeState, PullEntity, Ref, RepoRef, ReviewState, RunEntity } from "../model"
-import type { Auth, Hydration, MergeMethod, MergeOptions, MergeResult, MergeSettings, SourceProvider } from "./types"
+import type { Auth, MergeMethod, MergeOptions, MergeResult, MergeSettings, SourceProvider } from "./types"
 import { execFile } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
