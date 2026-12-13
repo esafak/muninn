@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, decorateLeftoversChanged, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, treeRemovedBranchUnconfirmedMessage, worktreeOccupancyDecision, type CleanupFlowOutcome, type GitWorktreeKind } from "../local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, decorateLeftoversChanged, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, treeRemovedBranchUnconfirmedMessage, worktreeOccupancyDecision, type CleanupFlowOutcome, type GitWorktreeKind } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -3397,72 +3397,43 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
   }
 
-  /** Git-identity kind of a checkout directory via the server RPC
-   * (git-dir vs git-common-dir). Authoritative over host listings for
-   * routing: a verified main worktree is canonical even when a sibling
-   * project's tree list claims it, and a verified linked worktree is
-   * never canonical. Any failed read is "unavailable" (fail closed, no
-   * listing fallback). Never throws. */
-  const gitWorktreeKindOf = async (directory: string): Promise<GitWorktreeKind> => {
+  /** Git identity of a checkout directory via the server RPC (git-dir vs
+   * git-common-dir), with the verified worktree root. Authoritative over
+   * host listings for routing: a verified main worktree is canonical even
+   * when a sibling project's tree list claims it, and a verified linked
+   * worktree is never canonical. Any failed read is "unavailable" (fail
+   * closed, no listing fallback) with no root. Never throws. */
+  const gitWorktreeOf = async (directory: string): Promise<{ kind: GitWorktreeKind; root: string | null }> => {
     try {
       const info = await ctx.client.rpc(Muninn).localWorktreeInfo({ directory })
-      if (!info.root || info.unavailable === true || info.mainWorktree === undefined) return "unavailable"
-      return info.mainWorktree ? "main" : "linked"
+      if (!info.root || info.unavailable === true || info.mainWorktree === undefined) return { kind: "unavailable", root: null }
+      return { kind: info.mainWorktree ? "main" : "linked", root: info.root }
     } catch {
-      return "unavailable"
+      return { kind: "unavailable", root: null }
     }
   }
 
   /** Checkout classification for the automatic caller, which retries on
-   * "unavailable" instead of routing a misread checkout (see
-   * `classifiedCheckoutKind`). Never throws. */
+   * "unavailable" instead of routing a misread checkout. Decided directly
+   * from Git identity: routing must not depend on host project/tree
+   * listings succeeding (listings are consulted only inside the selected
+   * flow, for ownership/registration). Never throws. */
   const checkoutKindClassified = async (directory: string): Promise<CheckoutKind | "unavailable"> => {
-    try {
-      const client = ctx.client
-      if (!client) return "unavailable"
-      const gitKindPromise = gitWorktreeKindOf(directory)
-      const listed = []
-      let degraded = false
-      for (const project of await client.project.list()) {
-        const trees = await client.worktree.list({ projectID: project.id }).catch(() => undefined)
-        if (trees === undefined) degraded = true
-        listed.push({ canonical: project.canonical, trees: (trees ?? []).map((tree) => tree.directory) })
-      }
-      // Compare physical paths: a session directory may carry the physical
-      // spelling of a symlinked canonical (e.g. stored verbatim after a move
-      // to the verified physical checkout) and must still classify canonical.
-      const resolved = await resolvePhysical([directory, ...listed.flatMap((project) => [project.canonical, ...project.trees])])
-      return classifiedCheckoutKind({ projects: listed, degraded, directory, resolved, gitKind: await gitKindPromise })
-    } catch {
-      return "unavailable"
-    }
+    if (!ctx.client) return "unavailable"
+    const { kind } = await gitWorktreeOf(directory)
+    return kind === "main" ? "canonical" : kind === "linked" ? "worktree" : "unavailable"
   }
 
   /** Whether the session directory is a linked worktree, a project canonical
    * checkout, or outside managed checkouts. Never throws: unknowns route to
    * the worktree cleanup path, which reports its own errors. Routing is by
-   * Git identity when the server can verify it (see gitWorktreeKindOf);
-   * an unavailable Git read maps to "unmanaged" here (fail-closed gates in
-   * the flows report it), matching the automatic path's retry posture. */
+   * Git identity (see gitWorktreeOf); an unavailable Git read maps to
+   * "unmanaged" here (fail-closed gates in the flows report it),
+   * matching the automatic path's retry posture. */
   const checkoutKind = async (directory: string): Promise<CheckoutKind> => {
-    try {
-      const client = ctx.client
-      if (!client) return "unmanaged"
-      const gitKindPromise = gitWorktreeKindOf(directory)
-      const listed = []
-      for (const project of await client.project.list()) {
-        const trees = await client.worktree.list({ projectID: project.id }).catch(() => [])
-        listed.push({ canonical: project.canonical, trees: trees.map((tree) => tree.directory) })
-      }
-      // Compare physical paths: a session directory may carry the physical
-      // spelling of a symlinked canonical (e.g. stored verbatim after a move
-      // to the verified physical checkout) and must still classify canonical.
-      const resolved = await resolvePhysical([directory, ...listed.flatMap((project) => [project.canonical, ...project.trees])])
-      const kind = classifiedCheckoutKind({ projects: listed, degraded: false, directory, resolved, gitKind: await gitKindPromise })
-      return kind === "unavailable" ? "unmanaged" : kind
-    } catch {
-      return "unmanaged"
-    }
+    if (!ctx.client) return "unmanaged"
+    const { kind } = await gitWorktreeOf(directory)
+    return kind === "main" ? "canonical" : kind === "linked" ? "worktree" : "unmanaged"
   }
 
   /** Occupancy refusal text naming the blocking sessions when the decision
@@ -3512,8 +3483,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // different identities for the same checkout.
       const checkout = (await resolvePhysical([directory])).get(directory) ?? null
       if (!checkout) return fail("local checkout could not be resolved; left it intact")
-      const sessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
-      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, checkout, false)
+      // Occupancy is assessed at the verified worktree ROOT, not the
+      // session directory: a session in a subdirectory still switches the
+      // whole tree, so occupants anywhere in it count — while the
+      // session-directory guards below stay bound to `directory`. An
+      // unverifiable root fails closed like an unresolvable checkout.
+      const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory }).catch(() => null)
+      const occupancyRoot = rootInfo?.root ? (await resolvePhysical([rootInfo.root])).get(rootInfo.root) ?? null : null
+      if (!occupancyRoot) return fail("local checkout could not be resolved; left it intact")
+      const sessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), occupancyRoot)
+      const occupancy = worktreeOccupancyDecision(sessions, origin.sessionID, occupancyRoot, false)
       if (!occupancy.safe) return fail(occupancyRefusalMessage(occupancy, "another session uses this checkout; local branch left intact"))
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: checkout, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
       const decision = cleanupDecision({
@@ -3549,8 +3528,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // and the switch RPC itself re-verifies expected branch/SHA at
         // dispatch. Occupancy present and origin idle are both taken from
         // this single fresh listing.
-        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), checkout)
-        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, checkout, false)
+        const finalSessions = await physicalSessions(await sessionsAtWorktree(checkout, { fresh: true }), occupancyRoot)
+        const finalOccupancy = worktreeOccupancyDecision(finalSessions, origin.sessionID, occupancyRoot, false)
         if (!finalOccupancy.safe) return fail(occupancyRefusalMessage(finalOccupancy, "another session uses this checkout; local branch left intact"))
         const originEntryFinal = finalSessions.find((candidate) => candidate.id === origin.sessionID)
         if (explicit.automatic && (!originEntryFinal || !(originEntryFinal.time.idle !== undefined && (originEntryFinal.time.busy === undefined || originEntryFinal.time.busy <= originEntryFinal.time.idle))))
@@ -4333,7 +4312,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const { projects, sessionCanonical } = await cleanupProjects()
       const originPhysical = (await resolvePhysical([origin.directory])).get(origin.directory) ?? null
       if (!originPhysical) return { fastForwarded: false, message: "could not identify the local base checkout" }
-      const located = locateCleanupProject(projects, originPhysical, sessionCanonical, await gitWorktreeKindOf(origin.directory))
+      const originGit = await gitWorktreeOf(origin.directory)
+      const originRootPhysical = originGit.root ? (await resolvePhysical([originGit.root])).get(originGit.root) ?? null : null
+      const located = locateCleanupProject(projects, originRootPhysical ?? originPhysical, sessionCanonical, originGit.kind)
       if (!located || "unknownRegistration" in located) return { fastForwarded: false, message: "could not identify the local base checkout" }
       // Dispatch-boundary recheck: the project/path lookups above are
       // awaited, so consent/session state is verified again immediately
