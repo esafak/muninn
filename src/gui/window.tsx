@@ -2496,13 +2496,18 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // occupancy/cleanliness evidence after a wait instead of dispatching
       // on pre-wait snapshots. Reset per validation pass by the caller.
       const guardWaitState = { current: false }
-      // Set when a confirmation dialog was shown+accepted in this attempt:
-      // only then may the guard WAIT for idle (promptless flows get a
-      // single fresh check and a busy classification instead of stalling
-      // 60s holding claims). Shared mutation budget: one deadline for the
-      // whole attempt, however many guard calls it makes.
+      // Set when a confirmation dialog was ACCEPTED in this attempt: only
+      // then may the guard WAIT for idle (promptless flows get a single
+      // fresh check and a busy classification instead of stalling 60s
+      // holding claims). The shared wait budget starts at acceptance —
+      // time spent reading the dialog must not consume it. One deadline
+      // for the whole attempt, however many guard calls it makes.
       const promptShownState = { current: false }
-      const waitDeadline = Date.now() + 60_000
+      let waitDeadline = Number.POSITIVE_INFINITY
+      const acceptPrompt = (): void => {
+        promptShownState.current = true
+        if (!Number.isFinite(waitDeadline)) waitDeadline = Date.now() + 60_000
+      }
       const guardConsent = (phase: "pre" | "post"): boolean => {
         if (phase === "post" && flowKind !== "canonical")
           return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
@@ -2556,13 +2561,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // (pending record with quarantineConsent), re-read live at the
       // prompt/quarantine boundary rather than the entry snapshot;
       // observed forge-side merges keep the leftover prompt.
-      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, guardConsent, waited: guardWaitState, prompted: promptShownState, automatic: true, autoQuarantine: (): boolean => quarantineSkipAllowed(pendingFor(pull, originSession), pending.armID, landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`)) }
-      // Optional fast-forwards never wait: a fresh single idle check at
-      // their dispatch boundary, else skip (best-effort, flow proceeds).
+      // Optional fast-forwards never wait: fresh single idle check at their
+      // dispatch boundary + consent, else skipped (best-effort here).
       const ffGuard = async (phase: "pre" | "post"): Promise<boolean> => {
         if (phase === "pre" && await originIdle(resolved, true) !== true) return false
         return guardConsent(phase)
       }
+      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, guardConsent, ffGuard, waited: guardWaitState, prompted: promptShownState, promptAccepted: acceptPrompt, automatic: true, autoQuarantine: (): boolean => quarantineSkipAllowed(pendingFor(pull, originSession), pending.armID, landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`)) }
       const fastForward = ctx.stores.settings.value.fastForwardBase === true
       const classifiedKind = await checkoutKindClassified(origin.directory)
       if (classifiedKind === "unavailable") {
@@ -2602,7 +2607,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // honored by a later attempt — abort and refund instead.
         const stillSame = pendingFor(pull, originSession)
         if (!stillSame || stillSame.at !== livePending.at) { abort(); return }
-        promptShownState.current = true
+        acceptPrompt()
         ctx.stores.pendingCleanups.update((draft) => {
           const entry = draft.entries.find((candidate) =>
             candidate.sessionID === originSession.id && candidate.directory === originSession.directory &&
@@ -2611,6 +2616,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         })
       }
       const parts: string[] = []
+      let fastForwarded = false
       // Same flows and fast-forward split as the manual merge flow, but in
       // explicit mode: unattended deletion gets the stricter gates, not the
       // weaker tracked-only path a confirmed merge click may use.
@@ -2633,6 +2639,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           parts.push("local base unchanged (session busy)")
         } else {
           const update = await fastForwardLocalBase(origin, pull, true, ffGuard)
+          if (update.fastForwarded) fastForwarded = true
           parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
         }
       }
@@ -2646,17 +2653,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // modify the base in the same invocation.
       if (kind === "canonical" && fastForward && !cleanup.fastForwardAttempted && cleanup.terminal !== true && !originBusyAbort && (await guard("post"))) {
         const update = await fastForwardLocalBase(origin, pull, true, ffGuard)
+        if (update.fastForwarded) fastForwarded = true
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
       const baseMessage = [...parts, cleanup.message ?? ""].filter(Boolean).join(" · ")
       const message = !cleanup.deleted && recoveryPaths.length ? `${baseMessage} · recovery: files held at ${recoveryPaths.join(", ")}` : baseMessage
       // Silent busy abort: the flow reached a mutation boundary only to
       // find the origin busy (wait exhausted, or promptless single-check)
-      // and nothing was deleted, archived, moved, or recovered — refund
-      // without recording/toasting, exactly like the entry busy abort.
-      // autoCleanupSpendsAttempt guards this: any real mutation
-      // (deleted/attempted/moved/terminal/leftoversChanged) records normally.
-      if (originBusyAbort && !autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) { abort(); return }
+      // and nothing was deleted, archived, moved, recovered, or
+      // fast-forwarded — refund without recording/toasting, exactly like
+      // the entry busy abort. autoCleanupSpendsAttempt guards this: any
+      // real mutation (deleted/attempted/moved/terminal/leftoversChanged)
+      // records normally, as does a successful fast-forward (its result
+      // lives only in this message, so discarding it would lose reporting).
+      if (originBusyAbort && !fastForwarded && !autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) { abort(); return }
       // Settle retry state before reporting (below). Quarantined files spend
       // the attempt (tree already modified); a healthy-busy abort refunds
       // immediately (next poll retries — busy clears on its own, so the
@@ -3434,7 +3444,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
     fastForward: boolean,
-    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; waited?: { current: boolean }; prompted?: { current: boolean }; automatic?: boolean },
+    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; ffGuard?: (phase: "pre" | "post") => Promise<boolean>; waited?: { current: boolean }; prompted?: { current: boolean }; promptAccepted?: () => void; automatic?: boolean },
   ): Promise<CleanupFlowResult> => {
     const client = ctx.client
     let branchDeleteAttempted = false
@@ -3529,7 +3539,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (explicit?.guard && !(await explicit.guard("post")))
           return fail("cleanup consent or session state changed; local base left unchanged")
         fastForwardAttempted = true
-        const update = await fastForwardLocalBase(origin, pull, explicit !== undefined, explicit?.guard)
+        const update = await fastForwardLocalBase(origin, pull, explicit !== undefined, explicit?.ffGuard ?? explicit?.guard)
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
       if (explicit?.guard && !(await explicit.guard("post")))
@@ -3560,7 +3570,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const cleanupTreeAndBranch = async (
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
-    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; waited?: { current: boolean }; prompted?: { current: boolean }; automatic?: boolean; autoQuarantine?: () => boolean },
+    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; ffGuard?: (phase: "pre" | "post") => Promise<boolean>; waited?: { current: boolean }; prompted?: { current: boolean }; promptAccepted?: () => void; automatic?: boolean; autoQuarantine?: () => boolean },
     recoveryPaths: string[] = [],
   ): Promise<CleanupFlowResult> => {
     // Leftover-mutation evidence, recorded where the disposal RPC returns
@@ -3686,8 +3696,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (!rawOrigin) return false
             const resolvedOrigin = (await resolvePhysical([rawOrigin.directory])).get(rawOrigin.directory) ?? null
             if (resolvedOrigin === null || !containsPath(rootPhysical, resolvedOrigin)) return false
+            // Scope to the decision's actual occupants: the full listing
+            // contains sessions from every project/worktree, whose busyness
+            // is irrelevant to this tree and must not veto the prompt.
             return idle.occupants
-              .filter((occupant) => occupant.id !== origin.sessionID)
+              .filter((occupant) => idle.otherSessionIDs.includes(occupant.id))
               .every((occupant) => occupant.time.idle !== undefined && (occupant.time.busy === undefined || occupant.time.busy <= occupant.time.idle))
           }
           const promptKey = `${repoKey(pull.repo)}#${pull.number}@${pull.headSha}`
@@ -3713,9 +3726,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (!explicit?.automatic) return
             lastCleanupPromptAt.set(promptKey, Date.now())
             if (lastCleanupPromptAt.size > 256) lastCleanupPromptAt.delete(lastCleanupPromptAt.keys().next().value!)
-            // An accepted automatic dialog arms the guard's bounded idle
-            // wait for later dispatch boundaries in this flow.
-            if (explicit.prompted) explicit.prompted.current = true
           }
           const beforePrompt = await mutationBlocker({ prompt: true })
           if (beforePrompt) return failLeftover(`${args.blocker}; ${beforePrompt}`)
@@ -3752,6 +3762,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
               return failLeftover(`${args.blocker}; worktree removal was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted`, explicit?.automatic ? { needsConfirmation: true } : undefined)
             }
+            explicit?.promptAccepted?.()
             const afterConfirm = await mutationBlocker()
             if (afterConfirm) return failLeftover(`${args.blocker}; ${afterConfirm}`)
             const idleAfter = await idleDecisionNow({ fresh: true })
@@ -3792,6 +3803,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             return failLeftover(`${args.blocker}; leftover files were kept because deletion was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
           }
           // The user's Delete press, or the consented unattended archive.
+          // Acceptance (not display) starts the shared guard wait budget.
+          if (!skippedPrompt) explicit?.promptAccepted?.()
           const action: "delete" | "archive" = skippedPrompt ? "archive" : "delete"
           // Recheck order matters: the (potentially long) re-listing runs
           // first, then consent/session and occupancy are re-read, and the
