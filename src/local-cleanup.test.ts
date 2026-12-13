@@ -1,5 +1,57 @@
 import { describe, expect, test } from "bun:test"
-import { AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, pendingCleanupFields, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+
+describe("armGrantRevoked", () => {
+  const repo = { host: "github.com", owner: "acme", repo: "app" }
+  const record = { repo, number: 42, armID: "arm-a" }
+  const arm = (armID: string) => ({ repo, number: 42, armID })
+  const landed = (armID: string) => ({ repo, number: 42, armID })
+  test("stands when this arm is the live arm or landed the merge", () => {
+    expect(armGrantRevoked(record, [arm("arm-a")], [])).toBe(false)
+    expect(armGrantRevoked(record, [], [landed("arm-a")])).toBe(false)
+  })
+  test("revoked when a different arm is live or landed the merge", () => {
+    expect(armGrantRevoked(record, [arm("arm-b")], [])).toBe(true)
+    expect(armGrantRevoked(record, [], [landed("arm-b")])).toBe(true)
+    expect(armGrantRevoked(record, [arm("arm-a")], [landed("arm-b")])).toBe(true)
+  })
+  test("not revoked on missing evidence alone: dispatch still requires a positive landed match before skipping the prompt", () => {
+    expect(armGrantRevoked(record, [], [])).toBe(false)
+  })
+  test("transition records without an arm are never revoked (they never hold consent)", () => {
+    expect(armGrantRevoked({ repo, number: 42 }, [], [])).toBe(false)
+  })
+  test("evidence for another PR or repo does not count (no evidence for THIS PR: not revoked, dispatch still prompts)", () => {
+    expect(armGrantRevoked(record, [{ repo, number: 43, armID: "arm-b" }], [])).toBe(false)
+    expect(armGrantRevoked(record, [], [{ repo: { ...repo, repo: "other" }, number: 42, armID: "arm-a" }])).toBe(false)
+  })
+})
+
+describe("pendingCleanupFields", () => {
+  test("same-checkout out-of-order reply: an unverified acknowledgement never overwrites a newer grant", () => {
+    // C armed (verified) and recorded its grant for this checkout; B's
+    // reply arrives late and unverified. B's write must leave C intact.
+    const existing = { armID: "arm-c", quarantineConsent: true }
+    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: true, insertOnly: true }))
+      .toEqual({ armID: "arm-c", quarantineConsent: true })
+    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: false, insertOnly: true }))
+      .toEqual({ armID: "arm-c", quarantineConsent: true })
+  })
+  test("insert-only still creates the fallback record when none exists", () => {
+    expect(pendingCleanupFields(undefined, { armID: "arm-b", quarantineConsent: true, insertOnly: true }))
+      .toEqual({ armID: "arm-b", quarantineConsent: true })
+  })
+  test("a verified arm-time write replaces the grant wholesale", () => {
+    const existing = { armID: "arm-c", quarantineConsent: true }
+    expect(pendingCleanupFields(existing, { armID: "arm-b", quarantineConsent: false }))
+      .toEqual({ armID: "arm-b", quarantineConsent: false })
+  })
+  test("a transition write (no armID) preserves the existing grant", () => {
+    const existing = { armID: "arm-c", quarantineConsent: true }
+    expect(pendingCleanupFields(existing, { quarantineConsent: false }))
+      .toEqual({ armID: "arm-c", quarantineConsent: true })
+  })
+})
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -681,9 +733,11 @@ describe("autoCleanupSpendsAttempt", () => {
     expect(autoCleanupSpendsAttempt({ ...base, attempted: true })).toBe(true)
     expect(autoCleanupSpendsAttempt({ ...base, moved: true })).toBe(true)
   })
-  test("structural terminals and an unconfirmed leftover dialog spend it", () => {
+  test("structural terminals spend it", () => {
     expect(autoCleanupSpendsAttempt({ ...base, terminal: true })).toBe(true)
-    expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(true)
+  })
+  test("an unconfirmed dialog does not spend it: the host settles teardown like Cancel, so the attempt refunds and retries after backoff", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(false)
   })
 })
 

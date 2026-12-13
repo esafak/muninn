@@ -340,6 +340,17 @@ interface SafetyInput {
   creation: readonly TieredRef[]
   /** Explicit refresh target (always kind pr). */
   target: { repo: RepoRef; number: number } | undefined
+  /** PRs with a cleanup still owed to this session's checkout (pending
+   * cleanup records: armed by this session, or first observed merged by
+   * it). A merged PR in this list stays in the batch so every refresh
+   * supplies it fresh — the automatic post-merge cleanup's only trigger.
+   * Without it, the first merged sighting is also the last: transcript
+   * discovery freezes, safety excludes merged PRs, and a cleanup that
+   * aborted while the origin session was busy (the usual state when an
+   * async merge lands) is never re-driven. Records are evidence, not the
+   * live branch/head match: a historical merged row on a reopened
+   * checkout has no record and is never promoted. */
+  cleanupTargets?: readonly { repo: RepoRef; number: number }[]
 }
 
 /**
@@ -368,10 +379,16 @@ export const safetyRefs = (input: SafetyInput): TieredRef[] => {
     seen.add(key)
     out.push(ref)
   }
+  // Pending-cleanup targets are synthesized directly, not filtered through
+  // chains: on returning to the origin session after the server arm was
+  // cleared, chains start empty and discovery may never rebuild this PR's
+  // chain — the record itself is the evidence that must re-drive it.
+  for (const target of input.cleanupTargets ?? []) push(target.repo, target.number, "pr")
   const members = (chain: Chain): void => {
     // A merged PR is a permanent fact: keeping it out of the safety batch
-    // stops it being re-hydrated on every 30s poll. A closed PR can reopen,
-    // so it keeps its place in the batch.
+    // stops it being re-hydrated on every 30s poll (pending-cleanup targets
+    // above are the bounded exception). A closed PR can reopen, so it
+    // keeps its place in the batch.
     for (const pull of chain.prs)
       if (pull.state !== "merged") push(pull.repo, pull.number, "pr")
     for (const issue of chain.issues) push(issue.repo, issue.number, "issue")

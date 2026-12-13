@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -163,6 +163,174 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!wasCarried) draft.at[entityKey(entity)] = Date.now()
       }
     })
+  }
+  /**
+   * Pending-cleanup records (definition.ts `pendingCleanups`): bounded,
+   * retention-pruned evidence that a session's checkout still owes a
+   * merged PR its local cleanup. Created at arm time (with the arm
+   * dialog's unattended-quarantine consent) or on an observed
+   * open→merged transition while the PR still owns the live checkout
+   * (no quarantine consent); dropped on branch deletion, decline, or
+   * disarm. The refresh loop's safety batch re-hydrates recorded PRs
+   * every poll, which is what re-drives automatic cleanup after a
+   * busy-origin abort at async-merge landing time.
+   */
+  const notePendingCleanup = (pull: PullEntity, opts: { quarantineConsent: boolean; origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean }): void => {
+    const current = opts.origin ?? session()
+    if (!current) return
+    ctx.stores.pendingCleanups.update((draft) => {
+      const cutoff = Date.now() - retentionMs()
+      const entries = draft.entries.filter((entry) => entry.at >= cutoff)
+      const existing = entries.find((entry) =>
+        entry.sessionID === current.id && entry.directory === current.directory &&
+        entry.number === pull.number && repoKey(entry.repo) === repoKey(pull.repo))
+      if (existing) {
+        // Grant field semantics live in pendingCleanupFields: verified
+        // arm-time writes replace wholesale, transition writes preserve,
+        // and insert-only (unverified) acknowledgements leave an existing
+        // record — e.g. a newer same-checkout grant — completely untouched.
+        if (!opts.insertOnly) {
+          const fields = pendingCleanupFields(existing, opts)
+          existing.headSha = pull.headSha
+          existing.at = Date.now()
+          if (fields.armID !== undefined) existing.armID = fields.armID
+          existing.quarantineConsent = fields.quarantineConsent
+        }
+      } else {
+        entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha, sessionID: current.id, directory: current.directory, quarantineConsent: opts.quarantineConsent, ...(opts.armID !== undefined ? { armID: opts.armID } : {}), at: Date.now() })
+      }
+      draft.entries = entries.slice(-32)
+    })
+  }
+  /** Drops pending records for this pull, scoped to one session when given:
+   * independent checkouts of the same PR keep their own records. (A durable
+   * decline still blocks unattended cleanup globally via
+   * `autoCleanupDeclined`, so a lingering record elsewhere can only poll.) */
+  const dropPendingCleanup = (pull: PullEntity, sessionID?: string): void => {
+    ctx.stores.pendingCleanups.update((draft) => {
+      draft.entries = draft.entries.filter((entry) =>
+        entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo) ||
+        (sessionID !== undefined && entry.sessionID !== sessionID))
+    })
+  }
+  /** Revokes every record granted under one server arm, whichever session
+   * created it: the arm is repo-scoped, so a disarm clicked in another
+   * session must withdraw the creating session's quarantine grant too. */
+  const dropPendingCleanupForArm = (pull: PullEntity, armID: string): void => {
+    ctx.stores.pendingCleanups.update((draft) => {
+      draft.entries = draft.entries.filter((entry) =>
+        entry.armID !== armID || entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo))
+    })
+  }
+  /** The server arm is repo-scoped: arming it again (from any checkout)
+   * supersedes the previous arm, so grants recorded under older arm IDs
+   * for this PR — including other sessions' records — are revoked.
+   * Transition records (no armID, never consent-bearing) are untouched. */
+  const dropSupersededArmGrants = (pull: PullEntity, keepArmID: string): void => {
+    ctx.stores.pendingCleanups.update((draft) => {
+      draft.entries = draft.entries.filter((entry) =>
+        entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo) ||
+        entry.armID === undefined || entry.armID === keepArmID)
+    })
+  }
+  /** Latest landed-arm evidence per repo+PR from the last successful
+   * authoritative arms read (refresh sync or armPull). The quarantine
+   * dispatch requires a POSITIVE match here: a live arm or a missing
+   * tombstone never authorizes skipping the prompt.
+   *
+   * Reconciles pending grants against that evidence (every refresh,
+   * alongside the arms projection sync): a grant positively superseded —
+   * a different live arm, or a different arm landed the merge; its server
+   * write landed even if the replacing arm's GUI reply was lost — is
+   * revoked (`armGrantRevoked`); the record itself stays for
+   * retrigger-with-prompt. Missing evidence alone does not revoke (it may
+   * still arrive), but dispatch still prompts without a positive match. */
+  let landedByKey = new Map<string, string>()
+  const reconcilePendingArmGrants = (
+    arms: readonly { repo: RepoRef; number: number; armID?: string }[],
+    landed: readonly { repo: RepoRef; number: number; armID: string }[],
+  ): void => {
+    landedByKey = new Map(landed.map((entry) => [`${repoKey(entry.repo)}#${entry.number}`, entry.armID] as const))
+    ctx.stores.pendingCleanups.update((draft) => {
+      for (const entry of draft.entries) {
+        if (entry.quarantineConsent && armGrantRevoked(entry, arms, landed)) entry.quarantineConsent = false
+      }
+    })
+  }
+  /** The valid pending-cleanup record for this pull at this checkout:
+   * session+directory match and within retention. Expiry bounds both the
+   * retrigger and any quarantine consent granted with the record. */
+  const pendingFor = (pull: PullEntity, origin: { id: string; directory: string }) =>
+    ctx.stores.pendingCleanups.value.entries.find((entry) =>
+      entry.sessionID === origin.id && entry.directory === origin.directory &&
+      entry.number === pull.number && repoKey(entry.repo) === repoKey(pull.repo) &&
+      entry.at >= Date.now() - retentionMs())
+  /** Call BEFORE merge() lands a hydration batch: a PR this session owns
+   * (live branch + head) whose stored state was KNOWN open/draft just
+   * transitioned to merged — record the pending cleanup (without
+   * quarantine consent; only the arm dialog grants that). A first-ever
+   * sighting (cache miss → merged row) is not transition evidence: an old
+   * historical merge on a coincidentally matching checkout must not
+   * enqueue unattended cleanup.
+   *
+   * `verified` marks pipelines whose meta coordinates were loaded moments
+   * ago (refresh). The message debounce reuses meta from the last refresh,
+   * which may lag a checkout that advanced since: it must not consume a
+   * transition against stale coordinates and then save the merged row
+   * (the next verified refresh would see merged→merged and never enqueue).
+   * Unverified candidates are stashed by entity key and drained against
+   * fresh coordinates at the next refresh. */
+  const unverifiedTransitions = new Set<string>()
+  const stashKeyFor = (current: { id: string; directory: string }, key: string): string => `${current.id}\u0000${current.directory}\u0000${key}`
+  const noteObservedMergeTransitions = (incoming: readonly Entity[], verified: boolean): void => {
+    const current = session()
+    for (const entity of incoming) {
+      if (entity.kind !== "pr" || entity.state !== "merged") continue
+      const previous = entities[entityKey(entity)]
+      if (previous?.kind !== "pr" || (previous.state !== "open" && previous.state !== "draft")) continue
+      const liveMatch = meta.repo !== null && repoKey(entity.repo) === repoKey(meta.repo) &&
+        entity.headBranch === meta.branch && entity.headSha === meta.headSha
+      if (liveMatch) {
+        if (current) unverifiedTransitions.delete(stashKeyFor(current, entityKey(entity)))
+        notePendingCleanup(entity, { quarantineConsent: false })
+      } else if (!verified) {
+        if (current) {
+          unverifiedTransitions.add(stashKeyFor(current, entityKey(entity)))
+          if (unverifiedTransitions.size > 64) unverifiedTransitions.delete(unverifiedTransitions.values().next().value!)
+        }
+      } else if (current) {
+        // Verified coordinates prove THIS checkout does not own the PR;
+        // another session's stash entry for the same PR is not ours to drop.
+        unverifiedTransitions.delete(stashKeyFor(current, entityKey(entity)))
+      }
+    }
+  }
+  /** Drains stashed debounce transitions FOR THE CAPTURED origin session
+   * against the refresh's freshly loaded coordinates (passed in, never
+   * re-read live: a stale refresh resuming after a session switch must
+   * not drain — or discard — another session's evidence with its own
+   * branch). Other sessions' entries stay stashed. Called by refresh
+   * after its currency recheck, before hydration admission, so a drained
+   * record rides the same refresh. */
+  const drainUnverifiedTransitions = (origin: { id: string; directory: string }, repo: RepoRef, branch: string, headSha: string | null | undefined): void => {
+    if (unverifiedTransitions.size === 0 || !branch || !headSha) return
+    const prefix = stashKeyFor(origin, "")
+    for (const composite of [...unverifiedTransitions]) {
+      if (!composite.startsWith(prefix)) continue
+      unverifiedTransitions.delete(composite)
+      const entity = entities[composite.slice(prefix.length)]
+      if (entity?.kind !== "pr" || entity.state !== "merged") continue
+      if (repoKey(entity.repo) !== repoKey(repo)) continue
+      if (entity.headBranch !== branch || entity.headSha !== headSha) continue
+      notePendingCleanup(entity, { quarantineConsent: false, origin })
+    }
+  }
+  /** A stashed transition for the current checkout is itself a reason to
+   * refresh: only a verified-coordinates refresh can drain it. */
+  const hasUnverifiedTransition = (current: { id: string; directory: string }): boolean => {
+    const prefix = stashKeyFor(current, "")
+    for (const composite of unverifiedTransitions) if (composite.startsWith(prefix)) return true
+    return false
   }
   // Branch runs are durable too, keyed by repo+branch (the RPC is branch-scoped).
   const branchRunsKey = (repo: RepoRef, branch: string): string => `${repoKey(repo)}#${branch}`
@@ -822,12 +990,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               armID: entry.armID,
             }))
           })
+          reconcilePendingArmGrants(serverArms.entries, serverArms.landed)
         }
 
         const vcs = await client.vcs.get({ location: { directory: current.directory } }).catch(() => undefined)
+        // A session switch during the await must not let this stale
+        // refresh write coordinates or drain another session's stash.
+        if (!currentRefresh()) return false
         const branch = vcs?.data?.branch?.current
         setMeta("branch", branch ?? "")
         branchLoaded = true
+        // Fresh coordinates known: drain any debounce-stashed merge
+        // transitions for THIS captured session before admission so their
+        // records ride this refresh.
+        drainUnverifiedTransitions(current, repo, branch ?? "", info.headSha)
 
         const found = refs()
         const recoveryTargets: { repo: RepoRef; number: number }[] = []
@@ -903,6 +1079,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           for (const key of freshKeysFor(allEntities)) freshKeys.add(key)
           for (const entity of completed.entities)
             if (entity.kind === "pr" && entity.state === "merged" && repoKey(entity.repo) === repoKey(repo)) freshMergedPulls.push(entity)
+          noteObservedMergeTransitions(allEntities, true)
           merge(allEntities)
         }
         // Diagnostics split attempted/deferred/frozen/unresolved every refresh,
@@ -955,6 +1132,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           }
           branchRunsBranch = branch
           if (resumeInFlightBranch === branch) resumeInFlightBranch = undefined
+          noteObservedMergeTransitions(branchPrs, true)
           merge(branchPrs)
           for (const pull of branchPrs)
             if (pull.state === "merged" && repoKey(pull.repo) === repoKey(repo)) freshMergedPulls.push(pull)
@@ -1184,6 +1362,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         onStale: () => undefined,
       })
       if (!completed) return
+      noteObservedMergeTransitions(completed.entities, false)
       merge(completed.entities)
       setMeta("unresolved", completed.unresolved.length + plan.awaitingRetry)
       // Same policy as refresh: judge before chaining, so the message
@@ -1217,6 +1396,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // Self-rescheduling: each tick re-arms in `.finally` from the current state,
   // so a rejected vcs.get cannot kill polling and cadence tracks run status.
   // The disposed guard stops an in-flight tick from re-arming after cleanup.
+  /** A pending-cleanup record for the current session/checkout is itself a
+   * reason to poll: with no arm, refs, or chains left (the usual state on
+   * returning to the origin session after an async merge landed), only the
+   * record re-drives the cleanup. */
+  const hasPendingCleanup = (current: { id: string; directory: string }): boolean =>
+    ctx.stores.pendingCleanups.value.entries.some((entry) =>
+      entry.sessionID === current.id && entry.directory === current.directory && entry.at >= Date.now() - retentionMs())
+
   const schedulePollAt = (ms: number): void => {
     if (pollDisposed) return
     pollTimer = setTimeout(() => {
@@ -1242,11 +1429,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             else if (branch !== meta.branch && (meta.branch !== "" || branchLoaded)) poll()
             else if (chains().length > 0) poll()
             else if (refs().length > 0) poll()
+            else if (hasPendingCleanup(current)) poll()
+            else if (hasUnverifiedTransition(current)) poll()
           })
           .catch(() => {
             if (current.id !== meta.sessionID) poll()
             else if (chains().length > 0) poll()
             else if (refs().length > 0) poll()
+            else if (hasPendingCleanup(current)) poll()
+            else if (hasUnverifiedTransition(current)) poll()
           })
           // A failed refresh leaves chains intact, so gate the fast cadence on a
           // clean last refresh: an errored forge backs off to the normal tick.
@@ -1314,6 +1505,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       recovery: input.recovery,
       creation: input.creation,
       target: input.target,
+      // Pending-cleanup records for THIS session/checkout keep their merged
+      // PR in the batch: the automatic cleanup's retrigger after a
+      // busy-origin abort at async-merge landing time (see SafetyInput).
+      // Records outlive the server arm (cleared when the merge lands) and
+      // window reloads; historical merged rows have none and never ride.
+      cleanupTargets: session() === undefined ? [] : ctx.stores.pendingCleanups.value.entries
+        .filter((entry) => entry.sessionID === session()!.id && entry.directory === session()!.directory && entry.at >= Date.now() - retentionMs())
+        .map((entry) => ({ repo: entry.repo, number: entry.number })),
     })
   /** Repos whose output-tier run refs ride the live lane (armed PR repos). */
   const armedHydrationRepos = (): Set<string> =>
@@ -1541,7 +1740,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     via: "manual" | "when-ready",
     method?: "merge" | "squash" | "rebase",
     detail?: string,
-  ) =>
+  ): void => {
     ctx.stores.activity.update((draft) => {
       draft.entries.unshift({
         at: Date.now(),
@@ -1554,6 +1753,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       })
       if (draft.entries.length > 200) draft.entries.length = 200
     })
+    // A deleted branch discharges this session's pending cleanup: stop
+    // re-hydrating its merged PR every poll.
+    if (kind === "branch-deleted") dropPendingCleanup(pull, session()?.id)
+  }
 
   type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "in-flight-owned" | "already-handled" | "enqueued" | "attempt-gone" | "transport" | "quota"
 
@@ -2080,6 +2283,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // cleanup for that PR — a decline must outlive the attempt ledger.
       draft.entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha })
     })
+    // A decline also discharges this session's pending-cleanup record.
+    dropPendingCleanup(pull, session()?.id)
   }
   /**
    * Automatic post-merge cleanup under the standing delete-branch
@@ -2100,8 +2305,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * moved, checkout unresolvable/already claimed, origin busy) give the
    * attempt back so a later poll retries; gate failures inside the flows
    * likewise refund it (with backoff, see `autoCleanupRetryAt`) unless the
-   * outcome spent it — deleted, branch delete attempted, session moved,
-   * structurally terminal, or a leftover dialog awaiting confirmation.
+   * outcome spent it — deleted, branch delete attempted, session moved, or
+   * structurally terminal. A dismissed confirmation dialog also refunds:
+   * the host settles teardown and click-outside like Cancel, so spending
+   * the attempt on an unseen dialog would strand the cleanup.
    */
   const autoCleanupMerged = async (
     pull: PullEntity,
@@ -2111,6 +2318,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const claim = mergeKey(pull.repo, pull.number)
     if (mergeInFlight.has(claim)) return
     if (!sessionAttemptCurrent(originSession, session())) return
+    // Unattended cleanup requires pending-cleanup evidence for this exact
+    // session/checkout (arm-time record, or a known open→merged transition
+    // observed here). A merged row appearing without one — a historical
+    // first sighting on a matching checkout — never starts deletion on its
+    // own; the explicit Clean up action remains available for it.
+    const pending = pendingFor(pull, originSession)
+    if (!pending) return
     const attempt = `${claim}@${pull.headSha}`
     const autoEnabled = (): boolean =>
       ctx.stores.settings.value.deleteBranch === true
@@ -2186,15 +2400,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // keeps the directory), so the canonical binding stays id+directory
         // at every phase; only the worktree flow's post-move phase relaxes
         // the directory, where the flows verify the authoritative landing.
-        // The durable decline store is re-read live on every call: a cancel
-        // recorded in another window mid-flight vetoes the next boundary.
+        // The durable decline store and the pending-cleanup record are
+        // re-read live on every call: a cancel or disarm recorded in
+        // another window mid-flight — or the record expiring across a long
+        // idle lookup — vetoes the next boundary instead of riding the
+        // entry-time snapshot.
+        const grantLive = (): boolean => pendingFor(pull, originSession) !== undefined
         if (phase === "post" && flowKind !== "canonical")
-          return autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
-        if (phase === "post") return autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
+          return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
+        if (phase === "post") return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
         if (!(await originIdle(resolved))) return false
-        return autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
+        return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
       }
-      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, automatic: true }
+      // Unattended quarantining rides only on consent recorded at arm time
+      // (pending record with quarantineConsent), re-read live at the
+      // prompt/quarantine boundary rather than the entry snapshot;
+      // observed forge-side merges keep the leftover prompt.
+      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, automatic: true, autoQuarantine: (): boolean => { const live = pendingFor(pull, originSession); return live?.quarantineConsent === true && live.armID === pending.armID && landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`) === live.armID } }
       const fastForward = ctx.stores.settings.value.fastForwardBase === true
       const classifiedKind = await checkoutKindClassified(origin.directory)
       if (classifiedKind === "unavailable") {
@@ -2406,6 +2628,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * auto-merge is never used. Arming confirms once; that consent carries. */
   const armPull = async (pull: PullEntity, enable: boolean): Promise<void> => {
     if (enable) {
+      // Capture the checkout and the consent about to be displayed BEFORE
+      // confirmation: the pending-cleanup record written on arm success
+      // must bind exactly what was shown (quarantine is named only when
+      // delete-branch is on) to the session/checkout that confirmed it —
+      // a session switch while the arm RPC is pending must not attach the
+      // consent to a different session.
+      const armSession = session()
+      const armBranch = meta.branch
+      const armHeadSha = meta.headSha
+      const shownQuarantineConsent = ctx.stores.settings.value.deleteBranch === true
       const dialogPolicy = armPolicy()
       const method = dialogPolicy.mergeMethod
       const reviewNotice = pendingReviewNotice(pull, dialogPolicy.requireApproval)
@@ -2416,7 +2648,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // pill/history row's Clean up action remains available.
       const sentences = [`Muninn watches "${pull.title}" and merges into ${pull.baseBranch} with ${method} once checks pass and merge requirements are satisfied.`]
       sentences.push(ctx.stores.settings.value.deleteBranch
-        ? "After the merge, Muninn deletes the clean local tree and branch automatically; if the tree has leftover files, Muninn will ask you to confirm quarantining them first."
+        ? "After the merge, Muninn deletes the clean local tree and branch automatically; if the tree has leftover files, Muninn moves them into a recoverable quarantine folder first."
         : "After the merge, clean up the local branch from the history panel.")
       if (reviewNotice) sentences.push(`${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — Muninn will wait for an approval before merging.`)
       sentences.push("You can cancel any time.")
@@ -2465,6 +2697,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             description: "Could not confirm whether this PR was armed; check its current state before retrying.",
             variant: "error",
           })
+          // The arm may have committed server-side despite the lost reply:
+          // refresh to the authoritative arm list (which also reconciles
+          // pending grants) instead of leaving projections to chance.
+          void refresh({ full: true })
           return
         }
         // An explicit rejection: read-only reconciliation acknowledges the
@@ -2479,10 +2715,60 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       // Arm replies do not update the publisher's acknowledgement: a delayed
       // reply must never replace a newer confirmed policy.
-      ctx.stores.armed.update((draft) => {
-        if (!draft.entries.some((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number))
-          draft.entries.push({ repo: pull.repo, number: pull.number, method, armID: result.armID ?? crypto.randomUUID() })
-      })
+      const newArmID = result.armID ?? crypto.randomUUID()
+      let armStillCurrent = false
+      if (client) {
+        // Project from the authoritative arms read, then trust this reply
+        // only if the server's current arm for the PR is still ours. The
+        // local projection alone proves nothing either way: it may still
+        // show the predecessor this arm just replaced (insert-only entry
+        // would then wrongly reject a good grant), or be empty after a
+        // newer arm already landed and cleared (insert-then-self-check
+        // would wrongly accept a dead one). A failed read confirms
+        // nothing; the record below is still preserved prompt-only, and
+        // the refresh reconciles authoritatively.
+        const authoritative = await client.rpc(Muninn).arms({}).catch(() => undefined)
+        if (authoritative) {
+          ctx.stores.armed.update((draft) => {
+            draft.entries = authoritative.entries.map((entry) => ({ repo: entry.repo, number: entry.number, method: entry.method, armID: entry.armID }))
+          })
+          reconcilePendingArmGrants(authoritative.entries, authoritative.landed)
+          // A fast merge may already have landed and cleared this arm
+          // before the read: a matching landed tombstone qualifies the
+          // reply just as a live arm does, or the captured checkout's
+          // cleanup record would never be written at all.
+          armStillCurrent = authoritative.entries.find((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number)?.armID === newArmID ||
+            authoritative.landed.find((entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number)?.armID === newArmID
+        }
+      }
+      // The arm confirmation granted unattended cleanup: record the
+      // pending cleanup against the session/checkout captured at
+      // confirmation, only if that session is still current (a switch
+      // during the RPC must not attach consent elsewhere), the PR owned
+      // that checkout when shown, and the dialog actually named
+      // quarantining (delete-branch was on). Consent follows the arm to
+      // its final merged head (PR-level confirmation), bounded by record
+      // retention at dispatch. Without a record the arm still works; a
+      // later observed transition records cleanup without quarantine
+      // consent, and the prompt applies.
+      const stillCurrent = armSession !== undefined && session()?.id === armSession.id && session()?.directory === armSession.directory
+      // The record is preserved on every acknowledged arm success (session
+      // still current, PR owned the captured checkout): authoritative
+      // evidence is required only to SKIP the quarantine prompt at
+      // dispatch, never to remember that cleanup is owed. If this read
+      // failed or a newer arm already superseded ours, the record is
+      // prompt-only in effect — dispatch needs a positive landed match
+      // for this armID, and refresh reconciliation revokes on positive
+      // contradiction. Only the superseded-grant revocation is gated on
+      // authoritative confirmation, so a delayed reply cannot revoke a
+      // newer arm's grants.
+      if (stillCurrent && armBranch !== "" && armBranch === pull.headBranch && armHeadSha !== null && armHeadSha === pull.headSha) {
+        if (armStillCurrent) dropSupersededArmGrants(pull, newArmID)
+        // Unverified acknowledgements (authoritative read failed or showed
+        // a newer arm) are insert-only for this checkout: they preserve a
+        // fallback record but never overwrite a newer same-checkout grant.
+        notePendingCleanup(pull, { quarantineConsent: shownQuarantineConsent, origin: armSession, armID: newArmID, insertOnly: !armStillCurrent })
+      }
       void refresh({ full: true })
       return
     }
@@ -2501,6 +2787,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
     }
     removeArmsForPR(pull.repo, pull.number)
+    // Disarming withdraws the merge-when-ready cleanup consent with the
+    // arm: the grant tied to that armID in ANY session, plus this
+    // session's own record (e.g. a transition record).
+    if (armID !== undefined) dropPendingCleanupForArm(pull, armID)
+    dropPendingCleanup(pull, disarmSession?.id ?? session()?.id)
     const current = session()
     const client = ctx.client
     if (pull.autoMerge && current && client)
@@ -3024,7 +3315,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const cleanupTreeAndBranch = async (
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
-    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean },
+    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean; autoQuarantine?: () => boolean },
     recoveryPaths: string[] = [],
   ): Promise<CleanupFlowResult> => {
     const client = ctx.client
@@ -3160,12 +3451,25 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const otherWarning = idle.otherSessions
             ? " Another idle session also uses this worktree; removing it will leave that session without this directory."
             : ""
-          const ok = await ctx.dialogs.confirm({
-            title: `Quarantine leftover files for PR #${pull.number}?`,
-            description: `PR #${pull.number} is merged, but the worktree still contains untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Move those paths into a recoverable Muninn quarantine folder beside the worktree, then remove the worktree and delete the local branch ${pull.headBranch}? Nothing is permanently deleted: restore by moving the folder's contents back.`,
-            confirm: "Quarantine files and clean up",
-            danger: true,
-          })
+          // Automatic cleanup whose arm confirmation granted unattended
+          // quarantining does not ask again: quarantining only MOVES
+          // leftover paths into a recoverable folder (nothing is deleted),
+          // so an ignored build cache must not strand a merge-when-ready
+          // cleanup behind a modal nobody may be watching. The prompt
+          // remains for manual cleanup, for merges with no such consent on
+          // record (forge-side landings), and whenever another idle session
+          // shares the tree — that consent is about the other session, not
+          // the files. Every post-confirm recheck below (exact listing,
+          // guards, occupancy) still runs before the quarantine dispatch.
+          const skippedPrompt = explicit?.automatic === true && explicit.autoQuarantine?.() === true && !idle.otherSessions
+          const ok = skippedPrompt
+            ? true
+            : await ctx.dialogs.confirm({
+                title: `Quarantine leftover files for PR #${pull.number}?`,
+                description: `PR #${pull.number} is merged, but the worktree still contains untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Move those paths into a recoverable Muninn quarantine folder beside the worktree, then remove the worktree and delete the local branch ${pull.headBranch}? Nothing is permanently deleted: restore by moving the folder's contents back.`,
+                confirm: "Quarantine files and clean up",
+                danger: true,
+              })
           if (!ok) {
             if (!explicit?.automatic) declineAutoCleanup(pull)
             return failLeftover(`${args.blocker}; leftover files were kept because quarantine was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
@@ -3190,6 +3494,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
           const finalGuard = await mutationBlocker()
           if (finalGuard) return failLeftover(`${args.blocker}; ${finalGuard}`)
+          // The prompt was skipped on the strength of the arm's quarantine
+          // grant: re-read that SAME grant synchronously before dispatch.
+          // The mutation guard above proves only that some pending record
+          // still exists — a replacement record without consent (or under
+          // a different arm) must not inherit the skip.
+          if (skippedPrompt && explicit?.autoQuarantine?.() !== true)
+            return failLeftover(`${args.blocker}; quarantine consent changed while confirming, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true })
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) }).catch(() => undefined)
           // A rejected quarantine RPC is not a pre-mutation read failure:
           // paths may already have moved. Spend the attempt (terminal for

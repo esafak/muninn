@@ -12,6 +12,7 @@ import {
   commitArmRequirements,
   commitArmRequirementsLocked,
   disarmArm,
+  recordLandedArm,
   hasPolicy,
   needsRequirementRepair,
   withArmLock,
@@ -44,6 +45,18 @@ interface Discovery {
   complete: boolean
   unavailable?: UnavailableResult
 }
+
+/** Attribution for landed evidence: only a COMPLETED merge of our own
+ * retained submission counts. Queue admission (enqueued) is not a
+ * landing — the entry may be removed and the PR merged otherwise,
+ * which a stale tombstone would then wrongly authorize — and
+ * alreadyHandled proves only that someone merged it. */
+export const pollOutcomeAttributable = (result: MergeResult): boolean => result.merged
+
+/** A direct submit outcome attributes only when it is a completed merge
+ * carrying this dispatch's attempt identity. */
+export const submitOutcomeAttributable = (result: MergeResult, attemptId: string): boolean =>
+  result.merged && result.attemptId === attemptId
 
 export const createArmedScheduler = (
   ctx: Plugin.Context,
@@ -106,6 +119,13 @@ export const createArmedScheduler = (
         // Enqueued hands the PR to the forge's merge queue, which owns the
         // outcome now; retrying would only re-report the same queue entry.
         if (result.merged || result.alreadyHandled || result.enqueued) {
+          // Landed evidence only for outcomes attributable to THIS arm's
+          // own submission: a known (our retained UUID) poll outcome.
+          // alreadyHandled and external observations prove a merge
+          // happened, not that this arm did it — recording them could
+          // authorize the wrong session's quarantine grant.
+          if (known && pollOutcomeAttributable(result))
+            await recordLandedArm(ctx, arm).catch(() => undefined)
           await disarmArm(ctx, arm.repo, arm.number, arm.armID).catch(() => false)
           return
         }
@@ -161,6 +181,10 @@ export const createArmedScheduler = (
           if (!probe.headSha || !probe.state) continue
           const pull = { headSha: probe.headSha, state: probe.state }
           if (pull.state === "merged" || pull.state === "closed") {
+            // Observation is not attribution: a probe seeing the PR merged
+            // proves nothing about which arm (or human) merged it, so no
+            // landed evidence is recorded here — the GUI prompts instead of
+            // skipping its quarantine confirmation on a guess.
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }
@@ -241,6 +265,12 @@ export const createArmedScheduler = (
           // Enqueued hands the PR to the forge's merge queue, which owns the
           // outcome now; retrying would only re-report the same queue entry.
           if (result.merged || result.alreadyHandled || result.enqueued) {
+            // Only a terminal outcome carrying THIS dispatch's attempt
+            // identity attributes the landing to this arm. alreadyHandled
+            // (coordinator dedupe / merged-before-request) and external
+            // queue entries are observations, never attribution.
+            if (submitOutcomeAttributable(result, dispatchAttemptId))
+              await recordLandedArm(ctx, arm).catch(() => undefined)
             await disarmArm(ctx, arm.repo, arm.number, arm.armID)
             continue
           }

@@ -28,7 +28,7 @@ import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
 import { createArmedScheduler } from "./armed-scheduler"
-import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicyLocked } from "./armed-store"
+import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readLandedArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
@@ -1014,12 +1014,20 @@ export default Plugin.define({
           })
           return { stored: true, rev: committed.rev, conflict: false }
         }),
-      arms: async () => ({ entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
-        repo: entry.repo,
-        number: entry.number,
-        method: entry.method,
-        armID: entry.armID,
-      })) }),
+      arms: async () => ({
+        entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
+          repo: entry.repo,
+          number: entry.number,
+          method: entry.method,
+          armID: entry.armID,
+        })),
+        landed: (await readLandedArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readLandedArms>>)).map((entry) => ({
+          repo: entry.repo,
+          number: entry.number,
+          armID: entry.armID,
+          at: entry.at,
+        })),
+      }),
       merge: async (input) => traced(input.trace, "merge", async () => {
         const repo = await readRemote(input.directory)
         if (!repo) return { merged: false, message: "no repository resolved for this directory" }

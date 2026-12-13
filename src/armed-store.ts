@@ -43,7 +43,25 @@ const armKey = (repo: RepoRef, number: number): string =>
   `arms/${repo.host}/${repo.owner}/${repo.repo}/${number}`
 const requiredKey = (repo: RepoRef, number: number): string =>
   `arms/required/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+const landedKey = (repo: RepoRef, number: number): string =>
+  `arms/landed/${repo.host}/${repo.owner}/${repo.repo}/${number}`
 const POLICY_KEY = "arms/policy"
+
+/** Durable evidence of which arm landed a merge, written before the arm
+ * is cleared — only for outcomes attributable to that arm's own completed
+ * merge (never queue admission, observation, or another attempt's
+ * outcome). Without it, after the arm is gone no reader can tell the
+ * landing arm from a superseded one — the GUI uses it to keep/revoke
+ * quarantine consent recorded under an arm ID. One record per PR (latest
+ * attributable landing wins), retention-bounded on read. */
+export interface LandedArm {
+  armID: string
+  repo: RepoRef
+  number: number
+  at: number
+}
+
+export const LANDED_ARM_RETENTION_MS = 30 * 24 * 60 * 60_000
 
 type JsonValue = Parameters<Plugin.Context["storage"]["set"]>[1]
 
@@ -89,10 +107,35 @@ export const readArms = async (ctx: Plugin.Context): Promise<ArmRecord[]> => {
   const page = await ctx.storage.scan({ prefix: "arms/", limit: 1_000 })
   const arms: ArmRecord[] = []
   for (const entry of page.entries) {
-    if (entry.key === POLICY_KEY || entry.key.startsWith("arms/required/")) continue
+    if (entry.key === POLICY_KEY || entry.key.startsWith("arms/required/") || entry.key.startsWith("arms/landed/")) continue
     if (isArm(entry.value)) arms.push(entry.value)
   }
   return arms
+}
+
+const isLandedArm = (value: unknown): value is LandedArm => {
+  if (!value || typeof value !== "object") return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.armID === "string" && candidate.armID !== "" && isRepoRef(candidate.repo) &&
+    typeof candidate.number === "number" && typeof candidate.at === "number"
+}
+
+/** Records which arm landed this PR's merge, under the arm lock, before
+ * the caller clears the arm. Failures are the caller's to tolerate: the
+ * arm is cleared regardless, and missing evidence only costs the GUI its
+ * unattended-quarantine shortcut (it prompts instead). */
+export const recordLandedArm = async (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
+  withArmLock(arm.repo, arm.number, () =>
+    ctx.storage.set(landedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() })))
+
+export const readLandedArms = async (ctx: Plugin.Context, now: number = Date.now()): Promise<LandedArm[]> => {
+  const page = await ctx.storage.scan({ prefix: "arms/landed/", limit: 1_000 })
+  const cutoff = now - LANDED_ARM_RETENTION_MS
+  const landed: LandedArm[] = []
+  for (const entry of page.entries) {
+    if (isLandedArm(entry.value) && entry.value.at >= cutoff) landed.push(entry.value)
+  }
+  return landed
 }
 
 export const readArm = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<ArmRecord | undefined> => {
