@@ -1,0 +1,23 @@
+src/gui/window.tsx
+  s_f8be551b1d77db::t_8068fcf2e06f1b 3466-3476,3490,3777-3795,3973-3977,3988-3994
+src/index.ts
+  s_f8be551b1d77db::t_7287af65ed897f 947,953-962,1377
+src/rpc.ts
+  s_f8be551b1d77db::t_1ab2fcbeb5434e 310
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "55e284de8b3447774fe638ff294ada4439f68451",
+  "prompts": {},
+  "sessions": {
+    "s_f8be551b1d77db": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8f58f998ffe4qd5KxnKg6FRVo",
+        "model": "muse-spark-1.3-contributor"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
