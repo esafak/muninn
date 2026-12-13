@@ -28,7 +28,7 @@ export const worktreeOccupancyDecision = (
   originSessionID: string,
   directory: string,
   originMoved: boolean,
-): { safe: boolean; message?: string } => {
+): { safe: boolean; message?: string; otherSessionIDs?: string[] } => {
   const occupants = sessions.filter((session) => {
     if (!containsPath(directory, session.directory)) return false
     // Completed agent children remain in session.list after their work is done.
@@ -41,14 +41,18 @@ export const worktreeOccupancyDecision = (
       session.time.busy <= session.time.idle
     return !finishedChild
   })
+  // Sorted IDs of the non-origin occupants behind a refusal, so the cited
+  // session can be found and archived/closed. Absent on the missing-origin
+  // refusal below, which is a different failure than blockers.
+  const otherSessionIDs = occupants.filter((session) => session.id !== originSessionID).map((session) => session.id).sort()
   if (originMoved) {
     // The caller confirms the move through session.get; session.list can lag behind it.
     if (occupants.every((session) => session.id === originSessionID)) return { safe: true }
-    return { safe: false, message: "another session still uses the old worktree; left it intact" }
+    return { safe: false, message: "another session still uses the old worktree; left it intact", otherSessionIDs }
   }
   if (occupants.length === 1 && occupants[0]!.id === originSessionID) return { safe: true }
-  if (occupants.some((session) => session.id !== originSessionID))
-    return { safe: false, message: "another session uses the worktree; left it intact" }
+  if (otherSessionIDs.length)
+    return { safe: false, message: "another session uses the worktree; left it intact", otherSessionIDs }
   return { safe: false, message: "origin session is not confirmed as the sole worktree user; left it intact" }
 }
 
@@ -463,6 +467,17 @@ export const gitOutputLine = (output: string): string =>
 export const parseWorktreeList = (output: string): string[] =>
   output.split("\0").filter((part) => part.startsWith("worktree ")).map((part) => part.slice("worktree ".length))
 
+/** Git-identity worktree kind for a checkout directory: "main" when its
+ * git-dir IS the shared common dir (the main working tree), "linked" when
+ * it has a per-worktree git dir under the shared store, "unavailable" when
+ * either read failed. Authoritative over host project/tree listings, which
+ * can carry stale sibling registrations claiming the main worktree as a
+ * tree (every worktree listing includes it). */
+export type GitWorktreeKind = "main" | "linked" | "unavailable"
+
+export const worktreeKindOf = (gitDir: string, commonDir: string): GitWorktreeKind =>
+  !gitDir || !commonDir ? "unavailable" : gitDir === commonDir ? "main" : "linked"
+
 /** Route decision for unattended cleanup, where a misread can strand a
  * valid cleanup as structurally terminal. A worktree match counts only
  * when the origin and a registered tree resolve to the same physical path
@@ -476,7 +491,17 @@ export const classifiedCheckoutKind = (args: {
   degraded: boolean
   directory: string
   resolved: ReadonlyMap<string, string | null>
+  /** Git-identity kind of the directory (see worktreeKindOf). When given
+   * it is authoritative over host listings: a verified main worktree is
+   * canonical even when a sibling project's tree list claims it, a
+   * verified linked worktree is never canonical just because its host
+   * project calls it canonical, and a failed Git read stays unavailable
+   * instead of falling back to listing order. */
+  gitKind?: GitWorktreeKind
 }): CheckoutKind | "unavailable" => {
+  if (args.gitKind === "main") return "canonical"
+  if (args.gitKind === "linked") return "worktree"
+  if (args.gitKind === "unavailable") return "unavailable"
   const resolvedPath = (path: string): string | null => args.resolved.get(path) ?? null
   const directoryPhysical = resolvedPath(args.directory)
   // A tree claim counts only when the tree is NOT that project's own
@@ -511,7 +536,14 @@ export const classifiedCheckoutKind = (args: {
 export const locateCheckout = (
   projects: readonly { canonical: string; trees: readonly string[] }[],
   directory: string,
+  gitKind?: GitWorktreeKind,
 ): CheckoutKind => {
+  // Git identity outranks listings (see classifiedCheckoutKind); an
+  // unavailable read keeps the listing route here because manual callers
+  // have no retry-unavailable state — their flows fail closed on their
+  // own gates. The automatic path uses classifiedCheckoutKind instead.
+  if (gitKind === "main") return "canonical"
+  if (gitKind === "linked") return "worktree"
   // Registered-tree claims beat canonical claims across projects (the
   // same precedence as locateCleanupProject): a directory claimed as one
   // project's tree and another's canonical decides as worktree. But a
@@ -537,7 +569,22 @@ export const locateCleanupProject = (
   projects: readonly { id: string; canonical: string; trees: readonly string[] | undefined }[],
   directory: string,
   sessionCanonical: string | undefined,
+  gitKind?: GitWorktreeKind,
 ): { id: string; canonical: string; registered: boolean } | { unknownRegistration: true } | undefined => {
+  // Git identity first (see classifiedCheckoutKind): a verified main
+  // worktree is its own project's canonical checkout — a sibling project's
+  // tree claim on it (every worktree listing includes the main worktree)
+  // must not select that sibling as the base. A verified linked worktree
+  // keeps the registered-owner selection below; a failed Git read is
+  // unknown registration, never a guessed base.
+  if (gitKind === "main") {
+    const canonicalOwner = projects.find((project) => project.canonical === directory)
+    if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }
+    if (projects.some((project) => project.trees === undefined)) return { unknownRegistration: true }
+    const own = sessionCanonical ? projects.find((project) => project.canonical === sessionCanonical) : undefined
+    return own && own.canonical === directory ? { id: own.id, canonical: own.canonical, registered: false } : undefined
+  }
+  if (gitKind === "unavailable") return { unknownRegistration: true }
   // Same-project canonical-in-trees exclusion as locateCheckout: a project
   // listing its own canonical checkout among its trees must not claim it
   // as a registered tree of itself.
