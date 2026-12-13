@@ -605,6 +605,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       disposed: false,
       quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       remaining,
+      archived: archivedPaths.length ? [...archivedPaths] : undefined,
       message: `${partialNote()}${archivedNote()}${message}`,
     })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
@@ -756,15 +757,18 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         }
       } else {
         // Delete via staging, never a recursive rm on the live tree:
-        // rename the verified target into an owner-only staging folder,
-        // revalidate the staged tree's identity (dev+ino captured during
-        // collection) and manifest, then delete only verified entries
-        // bottom-up — files unlinked, directories rmdir'd non-recursively
-        // so an unexpected child stops deletion instead of being swept.
-        // A staged mismatch restores the rename when the original path is
-        // free, else reports the staging folder as the recovery point
+        // rename the verified LEAF target into the owner-only staging
+        // root as an IMMEDIATE CHILD under a unique generated name — no
+        // intermediate directories exist below the private root, so the
+        // ancestor chain at mutation time is exactly that root (identity
+        // captured at creation) and cannot be swapped underneath the
+        // unlink. Revalidate the staged leaf's identity (dev+ino) and
+        // manifest against the original collection, then unlink just it.
+        // The original path is kept separately for reporting/recovery.
+        // A staged mismatch restores files/symlinks via atomic link(),
+        // else reports the staging folder as the recovery point
         // (partial deletion is reported explicitly, never silently).
-        const staged = join(deleteStagingRoot, ...segments)
+        const staged = join(deleteStagingRoot, randomUUID())
         try {
           if (!deleteStagingCreated) {
             await mkdir(deleteStagingRoot, { mode: 0o700 })
@@ -773,26 +777,10 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
             deleteStagingRootIdentity = { dev: rootStat.dev, ino: rootStat.ino }
             deleteStagingCreated = true
           }
-          await mkdir(dirname(staged), { recursive: true })
         } catch (error) {
           return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
         }
-        // Identities of the staging-created parents (e.g. `src/` for a
-        // confirmed `src/scratch.txt`): the per-node ancestor walk needs
-        // them or nested paths can never verify containment.
         const stagingParents: { target: string; dev: number; ino: number }[] = []
-        {
-          const chain: string[] = []
-          let parent = dirname(staged)
-          while (parent !== deleteStagingRoot && parent.startsWith(`${deleteStagingRoot}${sep}`)) {
-            chain.push(parent)
-            parent = dirname(parent)
-          }
-          for (const parentPath of chain.reverse()) {
-            const s = lstatSync(parentPath)
-            stagingParents.push({ target: parentPath, dev: s.dev, ino: s.ino })
-          }
-        }
         removedInEntry = []
         try {
           await rename(target, staged)
