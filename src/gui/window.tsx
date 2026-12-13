@@ -40,7 +40,7 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision, type CleanupFlowOutcome } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
@@ -206,11 +206,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * independent checkouts of the same PR keep their own records. (A durable
    * decline still blocks unattended cleanup globally via
    * `autoCleanupDeclined`, so a lingering record elsewhere can only poll.) */
-  const dropPendingCleanup = (pull: PullEntity, sessionID?: string): void => {
+  const dropPendingCleanup = (pull: PullEntity, origin: { id: string; directory: string }): void => {
     ctx.stores.pendingCleanups.update((draft) => {
       draft.entries = draft.entries.filter((entry) =>
         entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo) ||
-        (sessionID !== undefined && entry.sessionID !== sessionID))
+        entry.sessionID !== origin.id || entry.directory !== origin.directory)
     })
   }
   /** Revokes every record granted under one server arm, whichever session
@@ -1753,9 +1753,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       })
       if (draft.entries.length > 200) draft.entries.length = 200
     })
-    // A deleted branch discharges this session's pending cleanup: stop
-    // re-hydrating its merged PR every poll.
-    if (kind === "branch-deleted") dropPendingCleanup(pull, session()?.id)
+    // Pending-cleanup discharge is explicit at the deletion sites (with
+    // the originating session+directory in hand), not here: the live
+    // session at record time may be a different session the user switched
+    // to while cleanup was in flight.
   }
 
   type MergeOutcome = "merged" | "failed" | "head-changed" | "in-flight" | "in-flight-owned" | "already-handled" | "enqueued" | "attempt-gone" | "transport" | "quota"
@@ -1902,7 +1903,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // only — never recorded as Muninn's own action. A decline recorded
         // at confirmation time stands: when the queue lands the merge, the
         // refresh loop's automatic cleanup must not override it.
-        if (!deleteBranch) declineAutoCleanup(pull)
+        if (!deleteBranch) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
         if (!result.external) record(pull, "merge-enqueued", via, method, result.message)
         if (via === "manual")
           ctx.toast.show({
@@ -1963,6 +1964,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const cleanup = { ...raw, fastForwardAttempted: "fastForwardAttempted" in raw ? raw.fastForwardAttempted : false }
       if (cleanup.deleted) {
         record(pull, "branch-deleted", via, method, cleanup.message)
+        dropPendingCleanup(pull, { id: origin.sessionID, directory: origin.directory })
         description += ` · ${cleanup.message}`
       } else {
         const detail = `${cleanup.message}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
@@ -2205,7 +2207,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // Declining cleanup in this dialog is a durable decline: however the
     // merge lands (queued, resumed after reload, on the forge), the
     // refresh loop's automatic cleanup must not override it.
-    if (!deleteBranch) declineAutoCleanup(pull)
+    if (!deleteBranch) declineAutoCleanup(pull, { id: current.id, directory: current.directory })
     // One identity for this confirmation: transport retries below reuse
     // it, any later click gets a fresh one and can only observe.
     const outcome = await fireMerge(pull, method, "manual", scope.numbers, crypto.randomUUID(), false, {
@@ -2274,7 +2276,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const autoCleanupDeclined = (pull: PullEntity): boolean =>
     ctx.stores.declinedCleanups.value.entries.some((entry) =>
       entry.number === pull.number && entry.headSha === pull.headSha && repoKey(entry.repo) === repoKey(pull.repo))
-  const declineAutoCleanup = (pull: PullEntity): void => {
+  const declineAutoCleanup = (pull: PullEntity, origin: { id: string; directory: string }): void => {
     ctx.stores.declinedCleanups.update((draft) => {
       const known = draft.entries.some((entry) =>
         entry.number === pull.number && entry.headSha === pull.headSha && repoKey(entry.repo) === repoKey(pull.repo))
@@ -2283,8 +2285,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // cleanup for that PR — a decline must outlive the attempt ledger.
       draft.entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha })
     })
-    // A decline also discharges this session's pending-cleanup record.
-    dropPendingCleanup(pull, session()?.id)
+    // A decline also discharges the originating checkout's pending record.
+    dropPendingCleanup(pull, origin)
   }
   /**
    * Automatic post-merge cleanup under the standing delete-branch
@@ -2416,7 +2418,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // (pending record with quarantineConsent), re-read live at the
       // prompt/quarantine boundary rather than the entry snapshot;
       // observed forge-side merges keep the leftover prompt.
-      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, automatic: true, autoQuarantine: (): boolean => { const live = pendingFor(pull, originSession); return live?.quarantineConsent === true && live.armID === pending.armID && landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`) === live.armID } }
+      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, automatic: true, autoQuarantine: (): boolean => quarantineSkipAllowed(pendingFor(pull, originSession), pending.armID, landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`)) }
       const fastForward = ctx.stores.settings.value.fastForwardBase === true
       const classifiedKind = await checkoutKindClassified(origin.directory)
       if (classifiedKind === "unavailable") {
@@ -2468,6 +2470,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Every non-deletion outcome is recorded (cleanup-failed deduped against the latest outcome).
       if (cleanup.deleted) {
         record(pull, "branch-deleted", "manual", undefined, message)
+        dropPendingCleanup(pull, originSession)
       } else if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length) {
         // Recovery locations must persist even if deletion was never reached.
         record(pull, "branch-delete-failed", "manual", undefined, message)
@@ -2556,7 +2559,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         })
         // Cancelling is a decline: the next refresh poll must not perform
         // the very action the user just refused.
-        if (!ok) { declineAutoCleanup(pull); return }
+        if (!ok) { declineAutoCleanup(pull, { id: current.id, directory }); return }
         // Revalidate everything the consent was bound to: session, spelling,
         // physical identity, and repository. Branch and head are left to the
         // final git gate, which is the only thing that can verify them.
@@ -2595,6 +2598,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           : await cleanupTreeAndBranch(origin, pull, explicit, recoveryPaths)
         if (raw.deleted) {
           record(pull, "branch-deleted", "manual", undefined, raw.message)
+          dropPendingCleanup(pull, { id: current.id, directory })
           ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: raw.message, variant: "success" })
         } else {
           // Record real branch-deletion failures, plus any outcome that
@@ -2791,7 +2795,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // arm: the grant tied to that armID in ANY session, plus this
     // session's own record (e.g. a transition record).
     if (armID !== undefined) dropPendingCleanupForArm(pull, armID)
-    dropPendingCleanup(pull, disarmSession?.id ?? session()?.id)
+    if (disarmSession) dropPendingCleanup(pull, disarmSession)
     const current = session()
     const client = ctx.client
     if (pull.autoMerge && current && client)
@@ -3436,7 +3440,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               // as `false`, indistinguishable from Cancel) is not a refusal:
               // no durable decline, just needs-confirmation. A manual click
               // that reaches this prompt keeps the decline semantics.
-              if (!explicit?.automatic) declineAutoCleanup(pull)
+              if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
               return failLeftover(`${args.blocker}; worktree removal was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted`, explicit?.automatic ? { needsConfirmation: true } : undefined)
             }
             const afterConfirm = await mutationBlocker()
@@ -3471,7 +3475,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
                 danger: true,
               })
           if (!ok) {
-            if (!explicit?.automatic) declineAutoCleanup(pull)
+            if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
             return failLeftover(`${args.blocker}; leftover files were kept because quarantine was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
           }
           // Recheck order matters: the (potentially long) re-listing runs

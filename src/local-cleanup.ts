@@ -116,6 +116,22 @@ export const latestCleanupOutcome = (
   return latest
 }
 
+/** Whether unattended quarantining may skip its confirmation at dispatch:
+ * the live record consents, is bound to a non-empty arm ID, is still the
+ * SAME arm captured at cleanup entry, and positive landed evidence names
+ * that arm. The non-empty check matters: persisted records could in
+ * principle carry consent with no armID, and `undefined === undefined`
+ * against a missing tombstone must never authorize the skip. */
+export const quarantineSkipAllowed = (
+  live: { quarantineConsent: boolean; armID?: string } | undefined,
+  entryArmID: string | undefined,
+  landedArmID: string | undefined,
+): boolean =>
+  live?.quarantineConsent === true &&
+  typeof live.armID === "string" && live.armID !== "" &&
+  live.armID === entryArmID &&
+  landedArmID === live.armID
+
 /** The grant fields a pending-cleanup write produces for an existing
  * record. Arm-time writes replace the grant wholesale (a replacement arm
  * confirmed without quarantining must not inherit its predecessor's

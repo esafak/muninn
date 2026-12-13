@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, pendingCleanupFields, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+
+describe("quarantineSkipAllowed", () => {
+  test("allows only consent + same non-empty arm + matching landed evidence", () => {
+    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-a", "arm-a")).toBe(true)
+    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-a", "arm-b")).toBe(false)
+    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "arm-a" }, "arm-b", "arm-a")).toBe(false)
+    expect(quarantineSkipAllowed({ quarantineConsent: false, armID: "arm-a" }, "arm-a", "arm-a")).toBe(false)
+    expect(quarantineSkipAllowed(undefined, "arm-a", "arm-a")).toBe(false)
+  })
+  test("regression: consent with a missing armID and no tombstone never skips (undefined === undefined hole)", () => {
+    expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, undefined)).toBe(false)
+    expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "" }, "", "")).toBe(false)
+    expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, "arm-a")).toBe(false)
+  })
+})
 
 describe("armGrantRevoked", () => {
   const repo = { host: "github.com", owner: "acme", repo: "app" }

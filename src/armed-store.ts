@@ -44,7 +44,10 @@ const armKey = (repo: RepoRef, number: number): string =>
 const requiredKey = (repo: RepoRef, number: number): string =>
   `arms/required/${repo.host}/${repo.owner}/${repo.repo}/${number}`
 const landedKey = (repo: RepoRef, number: number): string =>
-  `arms/landed/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+  // Top-level prefix, NOT under arms/: tombstones accumulate unboundedly
+  // over years and must never crowd live arm records out of readArms'
+  // single scan page.
+  `landed/${repo.host}/${repo.owner}/${repo.repo}/${number}`
 const POLICY_KEY = "arms/policy"
 
 /** Durable evidence of which arm landed a merge, written before the arm
@@ -107,7 +110,7 @@ export const readArms = async (ctx: Plugin.Context): Promise<ArmRecord[]> => {
   const page = await ctx.storage.scan({ prefix: "arms/", limit: 1_000 })
   const arms: ArmRecord[] = []
   for (const entry of page.entries) {
-    if (entry.key === POLICY_KEY || entry.key.startsWith("arms/required/") || entry.key.startsWith("arms/landed/")) continue
+    if (entry.key === POLICY_KEY || entry.key.startsWith("arms/required/")) continue
     if (isArm(entry.value)) arms.push(entry.value)
   }
   return arms
@@ -129,11 +132,31 @@ export const recordLandedArm = async (ctx: Plugin.Context, arm: ArmRecord): Prom
     ctx.storage.set(landedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() })))
 
 export const readLandedArms = async (ctx: Plugin.Context, now: number = Date.now()): Promise<LandedArm[]> => {
-  const page = await ctx.storage.scan({ prefix: "arms/landed/", limit: 1_000 })
   const cutoff = now - LANDED_ARM_RETENTION_MS
   const landed: LandedArm[] = []
-  for (const entry of page.entries) {
-    if (isLandedArm(entry.value) && entry.value.at >= cutoff) landed.push(entry.value)
+  const seen = new Set<string>()
+  let after: string | undefined
+  for (;;) {
+    const page = await ctx.storage.scan({ prefix: "landed/", limit: 1_000, ...(after !== undefined ? { after } : {}) })
+    for (const entry of page.entries) {
+      if (!isLandedArm(entry.value)) continue
+      if (entry.value.at >= cutoff) {
+        landed.push(entry.value)
+        continue
+      }
+      // Prune expired tombstones so they cannot crowd fresh records out
+      // of later scan pages. Best-effort: a failed delete leaves the key
+      // for a later read and never suppresses valid evidence. Expiry is
+      // rechecked under the arm lock so a tombstone rewritten since the
+      // scan was taken is never deleted.
+      await withArmLock(entry.value.repo, entry.value.number, async () => {
+        const current = await ctx.storage.get(entry.key)
+        if (isLandedArm(current) && current.at < cutoff) await ctx.storage.remove(entry.key)
+      }).catch(() => undefined)
+    }
+    if (!page.next || seen.has(page.next)) break
+    seen.add(page.next)
+    after = page.next
   }
   return landed
 }
