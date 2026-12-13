@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
+import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -77,9 +77,13 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
     // be followed by the push — the probe eliminates pre-existing
     // symbolic refs, which is the realistic case; it cannot atomically
     // bind the mutation to the probed ref kind.
-    const probe = await exec("git", ["-C", directory, "symbolic-ref", "--no-recurse", "-q", `refs/heads/${branch}`], { timeout: 5_000 })
+    // No --no-recurse: that flag needs Git ≥2.39 and older releases exit
+    // 129 (unknown option), which would abort every deletion. Default
+    // recursion preserves the classification on all versions (symbolic
+    // targets print and exit 0; cycles exit 128 → unknown → abort).
+    const probe = await exec("git", ["-C", directory, "symbolic-ref", "-q", `refs/heads/${branch}`], { timeout: 5_000 })
       .then((result) => ({ stdout: result.stdout, exitCode: 0 }))
-      .catch((error: unknown) => ({ stdout: undefined, exitCode: typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : undefined }))
+      .catch((error: unknown) => ({ stdout: undefined, exitCode: symbolicProbeExitCode(error) }))
     const probeOutcome = symbolicProbeOutcome(probe)
     if (probeOutcome.kind === "symbolic")
       return { deleted: false, message: "local branch is a symbolic ref; left it intact" }

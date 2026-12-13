@@ -274,6 +274,18 @@ export const symbolicProbeOutcome = (probe: { stdout?: string; exitCode?: number
   return { kind: "unknown" }
 }
 
+/** Exit code trusted from a failed execFile probe, or undefined when the
+ * failure shape can't prove the child exited on its own: timeout kills
+ * set `killed` (and Windows TerminateProcess / a SIGTERM-trapping child
+ * exiting 1 produce `code: 1` with `signal: null`), which would otherwise
+ * masquerade as git's documented exit 1 ("not a symbolic ref") and let a
+ * symbolic ref through. Only a clean, un-signalled numeric exit counts. */
+export const symbolicProbeExitCode = (error: unknown): number | undefined => {
+  if (!error || typeof error !== "object") return undefined
+  const err = error as { code?: unknown; killed?: unknown; signal?: unknown }
+  return !err.killed && !err.signal && typeof err.code === "number" ? err.code : undefined
+}
+
 /** Whether a pending record's quarantine grant (recorded under `armID` at
  * arm time) must be REVOKED on positive evidence from the authoritative
  * arm list:

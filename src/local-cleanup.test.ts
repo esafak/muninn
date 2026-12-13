@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -104,6 +104,25 @@ describe("symbolicProbeOutcome", () => {
     expect(symbolicProbeOutcome({ exitCode: undefined })).toEqual({ kind: "unknown" })
     expect(symbolicProbeOutcome({ stdout: "", exitCode: 0 })).toEqual({ kind: "unknown" })
     expect(symbolicProbeOutcome({})).toEqual({ kind: "unknown" })
+  })
+})
+
+describe("symbolicProbeExitCode", () => {
+  test("a clean exit keeps its numeric code", () => {
+    expect(symbolicProbeExitCode({ code: 1, killed: false, signal: null })).toBe(1)
+    expect(symbolicProbeExitCode({ code: 128, killed: false, signal: null })).toBe(128)
+  })
+  test("regression: a timeout-killed child reporting code 1 is NOT trusted as exit 1", () => {
+    // Bun/macOS verified shape: { code: 1, signal: null, killed: true } from a
+    // SIGTERM-trapping child; Windows TerminateProcess produces the same shape.
+    expect(symbolicProbeExitCode({ code: 1, signal: null, killed: true })).toBeUndefined()
+    expect(symbolicProbeOutcome({ exitCode: symbolicProbeExitCode({ code: 1, signal: null, killed: true }) })).toEqual({ kind: "unknown" })
+  })
+  test("signalled and non-object failures yield undefined", () => {
+    expect(symbolicProbeExitCode({ code: 1, signal: "SIGTERM" })).toBeUndefined()
+    expect(symbolicProbeExitCode({ code: "1" })).toBeUndefined()
+    expect(symbolicProbeExitCode(undefined)).toBeUndefined()
+    expect(symbolicProbeExitCode("boom")).toBeUndefined()
   })
 })
 
