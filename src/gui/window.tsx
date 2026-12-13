@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createResource, createSignal, onCleanup, untrack, For, Show } from "solid-js"
 import type { JSX } from "solid-js"
 import { createStore } from "solid-js/store"
-import { Command, ComposerPill, MenuItem, Panel, SettingsPage, createKeyed, usePlugin, type ComposerPillMenuProps, type IconName, type Plugin } from "@opencode/plugin/gui"
+import { Command, ComposerPill, MenuItem, Panel, SettingsPage, createKeyed, usePlugin, type ComposerPillMenuProps, type IconName, type Plugin, type ToastOptions } from "@opencode/plugin/gui"
 import { associate } from "../associate"
 import { messageBuckets, WIRE_REF_CAP, wireRefs } from "../extract"
 import type { TieredRef } from "../extract"
@@ -82,11 +82,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     run: async () => {
       const snapshot = await ctx.client.rpc(Muninn).telemetry({}).catch(() => undefined)
       if (!snapshot) {
-        ctx.toast.show({ title: "API telemetry unavailable", description: "The server could not be reached.", variant: "error" })
+        toast({ title: "API telemetry unavailable", description: "The server could not be reached.", variant: "error" })
         return
       }
       await ctx.system.copy(JSON.stringify(snapshot, null, 2)).catch(() => undefined)
-      ctx.toast.show({
+      toast({
         title: "API telemetry copied",
         description: `${snapshot.counters.reduce((sum, row) => sum + row.count, 0)} calls · ${snapshot.detail.length} rows · ${snapshot.partial ? "partial sample" : "complete"}`,
         variant: "success",
@@ -500,7 +500,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         missingRunTicks.set(noticeKey, ticks)
         if (ticks >= 5 && !missingRunNotified.has(noticeKey)) {
           missingRunNotified.add(noticeKey)
-          ctx.toast.show({
+          toast({
             title: `PR #${arm.number} merge-when-ready is waiting on a check`,
             description: "Muninn can't confirm a check on this head. Turn the toggle off and on to retry.",
             variant: "default",
@@ -1897,14 +1897,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (!result.merged) {
       if (result.attemptGone) {
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge no longer retained`, description: result.message, variant: "default" })
+          toast({ title: `PR #${pull.number} merge no longer retained`, description: result.message, variant: "default" })
         return "attempt-gone"
       }
       if (result.unavailable) {
         // Temporary forge unavailability: never a merge failure, never an arm
         // removal. The server scheduler schedules the recovery retry.
         if (via === "manual")
-          ctx.toast.show({
+          toast({
             title: `PR #${pull.number} merge unavailable`,
             description: result.attempted
               ? "The merge was submitted, but the forge quota was exhausted while checking its result. After the quota resets, resume checking from the pull request to check its result."
@@ -1918,7 +1918,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // committed revision (read-only reconcile) so the next attempt
         // binds to it, and never record a merge-failed entry for it.
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} not merged`, description: result.message ?? "Gate settings changed; retry merging.", variant: "error" })
+          toast({ title: `PR #${pull.number} not merged`, description: result.message ?? "Gate settings changed; retry merging.", variant: "error" })
         await reconcilePolicy()
         return "failed"
       }
@@ -1931,7 +1931,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // in progress.
         const justSubmitted = result.pending === true && result.inFlight !== true && result.attemptId === attemptId && !resumeOnly
         if (via === "manual" && !suppressInFlightToast)
-          ctx.toast.show(justSubmitted
+          toast(justSubmitted
             ? { title: `PR #${pull.number} merge submitted`, description: result.message ?? "GitHub is processing this pull request; Muninn will keep checking.", variant: "default" as const }
             : { title: `PR #${pull.number} merge already in progress`, description: result.message ?? "GitHub is merging this pull request in the background; Muninn will keep checking.", variant: "default" as const })
         // Owned only when THIS response confirms it (attemptId carried):
@@ -1941,11 +1941,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       if (result.alreadyHandled) {
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} was already merged`, variant: "default" })
+          toast({ title: `PR #${pull.number} was already merged`, variant: "default" })
         return "already-handled"
       }
       if (result.headChanged) {
-        ctx.toast.show({
+        toast({
           title: `PR #${pull.number} head changed`,
           description: via === "when-ready"
             ? "Refreshing the latest head; Muninn will retry only after its checks and reviews are ready."
@@ -1963,7 +1963,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!deleteBranch) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
         if (!result.external) record(pull, "merge-enqueued", via, method, result.message)
         if (via === "manual")
-          ctx.toast.show({
+          toast({
             title: result.external ? `PR #${pull.number} already in the merge queue` : `PR #${pull.number} added to the merge queue`,
             description: result.message ?? "GitHub will merge it once the queue processes it.",
             variant: "success",
@@ -1974,18 +1974,18 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // The forge lost the status record without confirming an outcome:
         // unknown is not a failure, so nothing is recorded against the PR.
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number} merge outcome unknown`, description: result.message, variant: "default" })
+          toast({ title: `PR #${pull.number} merge outcome unknown`, description: result.message, variant: "default" })
         return "failed"
       }
       if (result.external) {
         // Someone else's pending merge request failed: observed, but not
         // Muninn's attempt — no merge-failed ledger entry.
         if (via === "manual")
-          ctx.toast.show({ title: `PR #${pull.number}'s pending merge request failed`, description: result.message, variant: "default" })
+          toast({ title: `PR #${pull.number}'s pending merge request failed`, description: result.message, variant: "default" })
         return "failed"
       }
       record(pull, "merge-failed", via, method, result.message)
-      ctx.toast.show({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })
+      toast({ title: `PR #${pull.number} merge failed`, description: result.message, variant: "error" })
       return "failed"
     }
     // Claimable only by the confirmed attempt that submitted it: a resumed
@@ -1994,7 +1994,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // up here.
     if (result.attemptId !== attemptId || (result.via && result.via !== "manual") || (result.method && result.method !== method)) {
       if (via === "manual")
-        ctx.toast.show({ title: `PR #${pull.number} was already merged`, variant: "default" })
+        toast({ title: `PR #${pull.number} was already merged`, variant: "default" })
       return "already-handled"
     }
     mergedAwaitingRefresh.set(mergeKey(pull.repo, pull.number), Date.now())
@@ -2040,7 +2040,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const update = await fastForwardLocalBase(origin, pull)
       description += ` · ${update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged")}`
     }
-    ctx.toast.show({ title: `PR #${pull.number} merged`, description, variant: "success" })
+    toast({ title: `PR #${pull.number} merged`, description, variant: "success" })
     return "merged"
   }
 
@@ -2086,7 +2086,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (mergeInFlight.has(loopKey)) {
       // The click already confirmed its dialog; acknowledge it so the
       // coalesced flow doesn't look silently dropped.
-      if (via === "manual") ctx.toast.show({ title: `PR #${pull.number} merge is already being checked in this window`, variant: "default" })
+      if (via === "manual") toast({ title: `PR #${pull.number} merge is already being checked in this window`, variant: "default" })
       return "in-flight"
     }
     mergeInFlight.add(loopKey)
@@ -2128,7 +2128,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             // Bound exit (session still current) tells the user once that
             // automatic checking stopped; a session-switch exit stays quiet.
             if (via === "manual" && sessionCurrent() && autoResumeWaits >= MAX_AUTO_RESUME_WAITS)
-              ctx.toast.show({ title: `PR #${pull.number} still merging on GitHub`, description: "Automatic checking stopped. Use Resume checking on the pull request to continue.", variant: "default" })
+              toast({ title: `PR #${pull.number} still merging on GitHub`, description: "Automatic checking stopped. Use Resume checking on the pull request to continue.", variant: "default" })
             return "in-flight"
           }
           autoResumeWaits++
@@ -2155,7 +2155,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const mergePull = async (pull: PullEntity): Promise<void> => {
     const finish = (outcome: MergeOutcome): void => {
       if (outcome === "transport") {
-        ctx.toast.show({
+        toast({
           title: `PR #${pull.number} merge unavailable`,
           description: "Muninn couldn't confirm the merge outcome while its forge connection was reloading. Check the PR before retrying.",
           variant: "default",
@@ -2177,7 +2177,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       : undefined
     if (stored && !resumable) pendingMergeAttempts.delete(pendingKey)
     const sessionChangedAbort = (): void => {
-      ctx.toast.show({
+      toast({
         title: `PR #${pull.number} merge not dispatched`,
         description: "The session changed while confirming. Review the pull request and try again.",
         variant: "default",
@@ -2217,7 +2217,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const dialogPolicy = armPolicy()
     if (publishedPolicy === "" || publishedPolicy !== JSON.stringify(dialogPolicy) || policyWrite || policyRetry) {
       publishArmPolicy()
-      ctx.toast.show({ title: `PR #${pull.number} not merged`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
+      toast({ title: `PR #${pull.number} not merged`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
       return
     }
     const method = ctx.stores.settings.value.mergeMethod
@@ -2258,7 +2258,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       return
     }
     if (JSON.stringify(armPolicy()) !== JSON.stringify(dialogPolicy)) {
-      ctx.toast.show({ title: `PR #${pull.number} not merged`, description: "Gate settings changed while confirming; review and merge again.", variant: "error" })
+      toast({ title: `PR #${pull.number} not merged`, description: "Gate settings changed while confirming; review and merge again.", variant: "error" })
       return
     }
     // Declining cleanup in this dialog is a durable decline: however the
@@ -2575,9 +2575,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         recordCleanupOutcomeOnce(pull, message)
       if (session()?.id !== originSession.id) return
       if (cleanup.deleted) {
-        ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: message, variant: "success" })
+        toast({ title: `PR #${pull.number} cleaned up`, description: message, variant: "success" })
       } else if (outcomeRecorded) {
-        ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: message, variant: "default" })
+        toast({ title: `PR #${pull.number} local cleanup did not complete`, description: message, variant: "default" })
       }
       if (cleanup.deleted || cleanup.moved) void refresh({ full: true })
     } catch (error) {
@@ -2588,7 +2588,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const detail = `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`
         const recorded = recordCleanupOutcomeOnce(pull, detail)
         if (recorded && session()?.id === originSession.id)
-          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
+          toast({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
       }
     } finally {
       mergeInFlight.delete(claim)
@@ -2603,11 +2603,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const directory = current?.directory
     const repo = meta.repo
     if (!current || !directory || !repo) {
-      ctx.toast.show({ title: `PR #${pull.number} cleanup unavailable`, description: "No session checkout to clean up.", variant: "default" })
+      toast({ title: `PR #${pull.number} cleanup unavailable`, description: "No session checkout to clean up.", variant: "default" })
       return
     }
     if (cleanupPending.has(directory) || cleanupInFlight.has(directory)) {
-      ctx.toast.show({ title: `PR #${pull.number} cleanup already in progress`, description: "Wait for it to finish.", variant: "default" })
+      toast({ title: `PR #${pull.number} cleanup already in progress`, description: "Wait for it to finish.", variant: "default" })
       return
     }
     // Recheck eligibility in the handler: the rendered button may be stale.
@@ -2617,7 +2617,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       inFlight: false,
     })
     if (!eligible.available) {
-      ctx.toast.show({ title: `PR #${pull.number} cleanup unavailable`, description: eligible.reason ?? "Local checkout left intact.", variant: "default" })
+      toast({ title: `PR #${pull.number} cleanup unavailable`, description: eligible.reason ?? "Local checkout left intact.", variant: "default" })
       return
     }
     cleanupPending.add(directory)
@@ -2626,11 +2626,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // resolve to a different tree of the same kind.
       const physical = (await resolvePhysical([directory])).get(directory) ?? null
       if (!physical) {
-        ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: "Local checkout could not be resolved; left it intact.", variant: "default" })
+        toast({ title: `PR #${pull.number} cleanup skipped`, description: "Local checkout could not be resolved; left it intact.", variant: "default" })
         return
       }
       if (cleanupInFlight.has(physical)) {
-        ctx.toast.show({ title: `PR #${pull.number} cleanup already in progress`, description: "Wait for it to finish.", variant: "default" })
+        toast({ title: `PR #${pull.number} cleanup already in progress`, description: "Wait for it to finish.", variant: "default" })
         return
       }
       cleanupInFlight.add(physical)
@@ -2670,11 +2670,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           },
         })
         if (!rechecked.fresh) {
-          ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: rechecked.message ?? "Checkout changed; left it intact.", variant: "default" })
+          toast({ title: `PR #${pull.number} cleanup skipped`, description: rechecked.message ?? "Checkout changed; left it intact.", variant: "default" })
           return
         }
         if (await checkoutKind(directory) !== kind) {
-          ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: "Checkout layout changed; left it intact.", variant: "default" })
+          toast({ title: `PR #${pull.number} cleanup skipped`, description: "Checkout layout changed; left it intact.", variant: "default" })
           return
         }
         // Strict cleanliness and live identity are enforced at each flow's
@@ -2692,7 +2692,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (raw.deleted) {
           record(pull, "branch-deleted", "manual", undefined, raw.message)
           dropPendingCleanup(pull, { id: current.id, directory })
-          ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: raw.message, variant: "success" })
+          toast({ title: `PR #${pull.number} cleaned up`, description: raw.message, variant: "success" })
         } else {
           // Record real branch-deletion failures, plus any outcome that
           // already moved files: recovery locations must persist in the
@@ -2702,7 +2702,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const detail = `${raw.message ?? "Local checkout left intact."}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
           if (shouldRecordCleanupFailure(raw.attempted, raw.deleted) || recoveryPaths.length || raw.leftoversChanged)
             record(pull, "branch-delete-failed", "manual", undefined, detail)
-          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
+          toast({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
         }
         // Refresh after a confirmed mutation: a successful cleanup, or a
         // switch/move the flow reports. Gate failures never reach the flow,
@@ -2714,7 +2714,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     } catch (error) {
       // Pre-confirm reads and the confirm dialog itself can reject (transport
       // loss, torn-down host): never let that escape the click handler.
-      ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
+      toast({ title: `PR #${pull.number} local cleanup did not complete`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
     } finally {
       cleanupPending.delete(directory)
     }
@@ -2756,7 +2756,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       })
       if (!ok) return
       if (JSON.stringify(armPolicy()) !== JSON.stringify(dialogPolicy)) {
-        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings changed while confirming; review and arm again.", variant: "error" })
+        toast({ title: `PR #${pull.number} not armed`, description: "Gate settings changed while confirming; review and arm again.", variant: "error" })
         return
       }
       const current = session()
@@ -2767,7 +2767,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const confirmed = publishedPolicy !== "" && publishedPolicy === JSON.stringify(desired) && !policyWrite && !policyRetry
       if (!confirmed) {
         publishArmPolicy()
-        ctx.toast.show({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
+        toast({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
         return
       }
       const result: {
@@ -2789,7 +2789,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         : { armed: false, ambiguous: true }
       if (!result.armed) {
         if (result.ambiguous) {
-          ctx.toast.show({
+          toast({
             title: `PR #${pull.number} arm unconfirmed`,
             description: "Could not confirm whether this PR was armed; check its current state before retrying.",
             variant: "error",
@@ -2803,7 +2803,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // An explicit rejection: read-only reconciliation acknowledges the
         // server's policy and blocks writes if it differs from local settings.
         await reconcilePolicy()
-        ctx.toast.show({
+        toast({
           title: `PR #${pull.number} could not be armed`,
           description: result.message ?? "Gate settings are unconfirmed; retry once they settle.",
           variant: "error",
@@ -2879,7 +2879,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         .disarm({ directory: disarmSession.directory, repo: pull.repo, number: pull.number, armID })
         .catch(() => ({ removed: false }))
       if (!removed.removed) {
-        ctx.toast.show({ title: `PR #${pull.number} is still armed`, description: "The server could not confirm the cancellation; the arm was kept.", variant: "error" })
+        toast({ title: `PR #${pull.number} is still armed`, description: "The server could not confirm the cancellation; the arm was kept.", variant: "error" })
         return
       }
     }
@@ -2972,7 +2972,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // This ends the failure streak; a later unblocked streak starts at 1s.
       policyAttempts = 0
       policyBlocked = true
-      ctx.toast.show({
+      toast({
         title: "Gate settings changed elsewhere",
         description: "Review the settings to publish your version; nothing was overwritten.",
         variant: "default",
@@ -3045,7 +3045,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // One toast per failure streak; the footer carries the persistent
           // unconfirmed marker while retries continue.
           if (policyAttempts === 0)
-            ctx.toast.show({
+            toast({
               title: "Gate settings not confirmed",
               description: "Muninn will retry; existing arms use the last confirmed server policy.",
               variant: "default",
@@ -3152,6 +3152,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     event.stopPropagation()
     void ctx.system.copy(url).catch(() => undefined)
   }
+
+  /** Every Muninn toast carries a Copy action (title + description as plain
+   * text): host toasts are not text-selectable, so failure details — the
+   * usual reason to copy a toast — were otherwise unrecoverable once the
+   * toast timed out. */
+  const toast = (options: ToastOptions) =>
+    ctx.toast.show({
+      ...options,
+      actions: [
+        ...(options.actions ?? []),
+        { label: "Copy", run: () => { void ctx.system.copy(`${options.title}${options.description ? `\n${options.description}` : ""}`).catch(() => undefined) } },
+      ],
+    })
 
   const sessionsAtWorktree = async (directory: string) => {
     const projects = await ctx.client.project.list()
