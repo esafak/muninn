@@ -1,5 +1,27 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+
+describe("shouldResumePendingCleanup", () => {
+  const now = 1_000_000_000_000
+  const base = { priorArmed: false, serverArmPresent: false, landedPresent: false, pullMerged: true, liveMatch: true, cacheStamp: now, now }
+  test("a landed tombstone resumes even without a prior GUI arm", () => {
+    expect(shouldResumePendingCleanup({ ...base, landedPresent: true, cacheStamp: undefined })).toBe(true)
+  })
+  test("a prior arm plus a recent cache stamp resumes (arm confirmed under a previous plugin version)", () => {
+    expect(shouldResumePendingCleanup({ ...base, priorArmed: true })).toBe(true)
+    expect(shouldResumePendingCleanup({ ...base, priorArmed: true, cacheStamp: now - PENDING_RESUME_WINDOW_MS })).toBe(true)
+  })
+  test("historical merges never resume: stale stamp, no tombstone, no prior arm", () => {
+    expect(shouldResumePendingCleanup({ ...base, priorArmed: true, cacheStamp: now - PENDING_RESUME_WINDOW_MS - 1 })).toBe(false)
+    expect(shouldResumePendingCleanup({ ...base, cacheStamp: now })).toBe(false)
+    expect(shouldResumePendingCleanup({ ...base, priorArmed: true, cacheStamp: undefined })).toBe(false)
+  })
+  test("a live server arm or a non-owned/unmerged pull never resumes", () => {
+    expect(shouldResumePendingCleanup({ ...base, landedPresent: true, serverArmPresent: true })).toBe(false)
+    expect(shouldResumePendingCleanup({ ...base, landedPresent: true, liveMatch: false })).toBe(false)
+    expect(shouldResumePendingCleanup({ ...base, landedPresent: true, pullMerged: false })).toBe(false)
+  })
+})
 
 describe("quarantineSkipAllowed", () => {
   test("allows only consent + same non-empty arm + matching landed evidence", () => {

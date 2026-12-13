@@ -116,6 +116,35 @@ export const latestCleanupOutcome = (
   return latest
 }
 
+/** Recency bound for resuming a pending cleanup from cache evidence
+ * alone (see shouldResumePendingCleanup): a merged row hydrated within
+ * this window before an upgrade/reload is recent landing evidence; older
+ * rows are historical. */
+export const PENDING_RESUME_WINDOW_MS = 24 * 60 * 60_000
+
+/** Whether a merged PR that currently has NO pending-cleanup record
+ * should gain one (prompt-only, never quarantine consent) because its
+ * landing is already evidenced: the merge is recent and owned by this
+ * checkout, no live arm remains for it, and either a landed tombstone
+ * exists (an arm merged it — possibly confirmed under a previous plugin
+ * version that wrote no record) or the pre-sync GUI arm projection held
+ * it with a cache stamp inside the resume window (arm confirmed, merge
+ * landed, and the app reloaded before any poll could observe the
+ * transition). Unrelated historical merges — old cache stamps, no
+ * tombstone, no prior arm — never resume. */
+export const shouldResumePendingCleanup = (args: {
+  priorArmed: boolean
+  serverArmPresent: boolean
+  landedPresent: boolean
+  pullMerged: boolean
+  liveMatch: boolean
+  cacheStamp: number | undefined
+  now: number
+}): boolean =>
+  args.pullMerged && args.liveMatch && !args.serverArmPresent &&
+  (args.landedPresent ||
+    (args.priorArmed && args.cacheStamp !== undefined && args.cacheStamp >= args.now - PENDING_RESUME_WINDOW_MS))
+
 /** Whether unattended quarantining may skip its confirmation at dispatch:
  * the live record consents, is bound to a non-empty arm ID, is still the
  * SAME arm captured at cleanup entry, and positive landed evidence names

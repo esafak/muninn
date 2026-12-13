@@ -21,7 +21,7 @@ import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
-import { chmod, mkdir, readdir, rename, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
@@ -543,35 +543,38 @@ const listLocalLeftovers = async (directory: string) => {
     return { entries: [], message: error instanceof Error ? error.message : String(error) }
   }
 }
-/** Move confirmed leftover paths from a worktree into a recoverable Muninn
- * quarantine folder beside it; nothing is permanently deleted. The directory
+/** Dispose of confirmed leftover paths from a worktree: archive moves them
+ * into a recoverable Muninn quarantine folder beside it (nothing permanently
+ * deleted); delete removes them permanently — only ever on an explicit
+ * user choice in the cleanup dialog, never unattended. The directory
  * must be the exact root of the worktree linked to the canonical checkout
- * the caller gated. Each path is verified immediately before its own move:
+ * the caller gated. Each path is verified immediately before its own disposal:
  * PR branch/head and tracked cleanliness rechecked, safe relative path, no
  * symlink segment crossed, non-symlink target resolving inside the root, no
  * tracked files beneath it (literal pathspecs), currently untracked or
  * ignored, no embedded or bare repository beneath it, and the filesystem
- * plan about to be moved hashing exactly to the confirmed manifest. The move
- * is a single rename per top-level path after an ancestor revalidation, so
- * nothing enters the moved scope after validation. A path that vanished
- * since the confirmation is already gone and is skipped. */
-const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
+ * plan about to be disposed hashing exactly to the confirmed manifest. The
+ * disposal is a single rename (archive) or recursive remove (delete, after
+ * a target symlink recheck) per top-level path after an ancestor
+ * revalidation, so nothing enters the disposed scope after validation. A
+ * path that vanished since the confirmation is already gone and is skipped. */
+const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete") => {
   if (!safeBranch(branch))
-    return { quarantined: false, message: "local branch name is not safe to clean up" }
+    return { disposed: false, message: "local branch name is not safe to clean up" }
   let quarantineRoot = ""
-  let movedAny = false
+  let disposedAny = false
   let quarantineRootCreated = false
   try {
     const root = await toplevelOf(directory).catch(() => "")
     if (!root || root !== directory)
-      return { quarantined: false, message: "local tree is not the exact worktree root; leftover files kept" }
+      return { disposed: false, message: "local tree is not the exact worktree root; leftover files kept" }
     const linked = await localWorktreeInfo(directory, canonicalDirectory)
     if (!linked.linked || linked.root !== directory)
-      return { quarantined: false, message: "local tree is not the verified linked worktree of the base checkout; leftover files kept" }
+      return { disposed: false, message: "local tree is not the verified linked worktree of the base checkout; leftover files kept" }
     const rootPhysical = resolveOnePath(root)
-    if (!rootPhysical) return { quarantined: false, message: "local tree root could not be resolved; leftover files kept" }
+    if (!rootPhysical) return { disposed: false, message: "local tree root could not be resolved; leftover files kept" }
     quarantineRoot = join(dirname(root), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
-    const fail = (message: string) => ({ quarantined: false, quarantine: movedAny ? quarantineRoot : undefined, message })
+    const fail = (message: string) => ({ disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, message })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
     const gitStateBlocker = async (): Promise<string | undefined> => {
@@ -657,18 +660,20 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
       if (planManifest(plan) !== entry.manifest)
         return fail(`leftover path ${path} changed since confirmation; kept`)
       const destination = join(quarantineRoot, ...segments)
-      try {
-        // Owner-only root, created lazily at the first actual move (never
-        // reported as a recovery location until something lands in it) and
-        // fully prepared before the last ancestor check below.
-        if (!quarantineRootCreated) {
-          await mkdir(quarantineRoot, { mode: 0o700 })
-          await chmod(quarantineRoot, 0o700)
-          quarantineRootCreated = true
+      if (mode === "archive") {
+        try {
+          // Owner-only root, created lazily at the first actual move (never
+          // reported as a recovery location until something lands in it) and
+          // fully prepared before the last ancestor check below.
+          if (!quarantineRootCreated) {
+            await mkdir(quarantineRoot, { mode: 0o700 })
+            await chmod(quarantineRoot, 0o700)
+            quarantineRootCreated = true
+          }
+          await mkdir(dirname(destination), { recursive: true })
+        } catch (error) {
+          return fail(`quarantine folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
         }
-        await mkdir(dirname(destination), { recursive: true })
-      } catch (error) {
-        return fail(`quarantine folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
       }
       // Ancestor revalidation immediately before the single rename: a
       // directory swapped for a symlink after collection stops the move
@@ -691,19 +696,53 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
           return fail(`leftover path ${path} changed during quarantine; stopped`)
       }
       if (ancestorGone) continue
-      try {
-        await rename(target, destination)
-        movedAny = true
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        if (errorCode(error) === "ENOENT") continue
-        return fail(`leftover files could not be moved to quarantine: ${detail}`)
+      if (mode === "archive") {
+        try {
+          await rename(target, destination)
+          disposedAny = true
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          if (errorCode(error) === "ENOENT") continue
+          return fail(`leftover files could not be moved to quarantine: ${detail}`)
+        }
+      } else {
+        // Delete: re-verify the target itself immediately before removal —
+        // a path swapped for a symlink after collection must never redirect
+        // the recursive delete outside the confirmed scope.
+        let targetStat
+        try {
+          targetStat = lstatSync(target)
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          if (errorCode(error) === "ENOENT") continue
+          return fail(`leftover path ${path} could not be inspected; kept: ${detail}`)
+        }
+        if (targetStat.isSymbolicLink())
+          return fail(`leftover path ${path} became a symlink; kept`)
+        try {
+          await rm(target, { recursive: true })
+          disposedAny = true
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          if (errorCode(error) === "ENOENT") continue
+          return fail(`leftover files could not be deleted: ${detail}`)
+        }
       }
     }
-    return { quarantined: true, quarantine: movedAny ? quarantineRoot : undefined }
+    return { disposed: true, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined }
   } catch (error) {
-    return { quarantined: false, quarantine: movedAny ? quarantineRoot : undefined, message: error instanceof Error ? error.message : String(error) }
+    return { disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, message: error instanceof Error ? error.message : String(error) }
   }
+}
+
+const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
+  const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "archive")
+  return { quarantined: result.disposed, quarantine: result.quarantine, message: result.message }
+}
+
+const deleteLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
+  const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "delete")
+  return { deleted: result.disposed, message: result.message }
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
@@ -1124,6 +1163,7 @@ export default Plugin.define({
       removeLocalWorktree: async (input) => removeLocalWorktree(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha),
       listLocalLeftovers: async (input) => listLocalLeftovers(input.directory),
       quarantineLocalLeftovers: async (input) => quarantineLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
+      deleteLocalLeftovers: async (input) => deleteLocalLeftovers(input.directory, input.canonicalDirectory, input.branch, input.expectedHeadSha, input.entries),
       checkoutBase: async (input) => switchToBase(input.directory, input.baseBranch, input.noOverwriteIgnored ?? false),
       checkClean: async (input) => checkClean(input.directory),
       fastForwardBase: async (input) => {
