@@ -425,11 +425,17 @@ export const classifiedCheckoutKind = (args: {
   // canonical checkout (worktree listings include the main worktree):
   // a canonical dir listed among its own project's trees must not
   // misroute canonical cleanup into the linked-worktree flow.
+  // The claiming project must have a RESOLVED canonical distinct from the
+  // directory: an unresolved canonical (null) must not satisfy
+  // `!== directoryPhysical` and fabricate a verified tree claim — that
+  // case falls through to the unresolved-path "unavailable" guard below.
   const verifiedTree =
     directoryPhysical !== null &&
-    args.projects.some((project) =>
-      resolvedPath(project.canonical) !== directoryPhysical &&
-      project.trees.some((tree) => resolvedPath(tree) === directoryPhysical))
+    args.projects.some((project) => {
+      const canonicalPhysical = resolvedPath(project.canonical)
+      return canonicalPhysical !== null && canonicalPhysical !== directoryPhysical &&
+        project.trees.some((tree) => resolvedPath(tree) === directoryPhysical)
+    })
   if (verifiedTree) return "worktree"
   if (args.degraded) return "unavailable"
   if (
