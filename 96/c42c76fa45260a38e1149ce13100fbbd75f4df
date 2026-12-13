@@ -1,0 +1,19 @@
+src/local-cleanup.ts
+  s_d4a0a256a7a4b1::t_ec65d187e6df51 768-775
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "96c42c76fa45260a38e1149ce13100fbbd75f4df",
+  "prompts": {},
+  "sessions": {
+    "s_d4a0a256a7a4b1": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d921d3e70ffe68HrVofTXQoM8J",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
