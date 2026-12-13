@@ -21,7 +21,7 @@ import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
-import { chmod, mkdir, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises"
+import { chmod, link, mkdir, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
@@ -498,6 +498,7 @@ const listLocalLeftovers = async (directory: string) => {
         return { embeddedRepo: false, nodes: [{ path: normalized, directory: false }] }
       }
       if (!isDir) return { embeddedRepo: false, nodes: [{ path: normalized, directory: false }] }
+      const rootDev = lstatSync(target).dev
       const nodes = [{ path: normalized, directory: true }]
       const stack = [target]
       let visited = 0
@@ -516,6 +517,9 @@ const listLocalLeftovers = async (directory: string) => {
           return { embeddedRepo: true, nodes }
         for (const dirent of dirents) {
           const child = join(dir, dirent.name)
+          // Never descend across a filesystem boundary: a nested mount is
+          // treated like an embedded repository (refused at confirmation).
+          if (dirent.isDirectory() && lstatSync(child).dev !== rootDev) return { embeddedRepo: true, nodes }
           nodes.push({ path: relative(root, child).split(sep).join("/"), directory: dirent.isDirectory() })
           if (dirent.isDirectory()) stack.push(child)
         }
@@ -566,6 +570,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
   let quarantineRoot = ""
   let deleteStagingRoot = ""
   let disposedAny = false
+  const deletedPaths: string[] = []
   let quarantineRootCreated = false
   let deleteStagingCreated = false
   try {
@@ -579,7 +584,14 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     if (!rootPhysical) return { disposed: false, message: "local tree root could not be resolved; leftover files kept" }
     quarantineRoot = join(dirname(root), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
     deleteStagingRoot = join(dirname(root), `.muninn-delete-staging-${process.pid}-${randomUUID()}`)
-    const fail = (message: string, remaining?: string) => ({ disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, remaining, message })
+    const fail = (message: string, remaining?: string) => ({
+      disposed: false,
+      quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
+      remaining,
+      // Partial deletions across earlier entries are reported explicitly:
+      // files already permanently deleted are named, never silently implied.
+      message: mode === "delete" && deletedPaths.length ? `Deleted already: ${deletedPaths.join(", ")}. ${message}` : message,
+    })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
     const gitStateBlocker = async (): Promise<string | undefined> => {
@@ -594,15 +606,19 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     type PlanNode = { target: string; directory: boolean }
     const planManifest = (plan: readonly PlanNode[]): string =>
       createHash("sha256").update(leftoverManifestEncoding(plan.map((node) => ({ path: relative(root, node.target).split(sep).join("/"), directory: node.directory })))).digest("hex")
-    const collect = async (target: string, displayPath: string): Promise<PlanNode[]> => {
+    const collect = async (target: string, displayPath: string, rootDev?: number): Promise<PlanNode[]> => {
       const stat = lstatSync(target)
       if (!stat.isDirectory()) return [{ target, directory: false }]
+      // Never descend across a filesystem boundary: a nested mount inside
+      // the confirmed scope would put outside files in the disposal plan.
+      if (rootDev !== undefined && stat.dev !== rootDev)
+        throw new Error(`leftover path ${displayPath} crosses a filesystem mount; kept`)
       const names = await readdir(target)
       if (names.includes(".git") || (names.includes("HEAD") && names.includes("objects") && names.includes("refs")))
         throw new Error(`leftover path ${displayPath} contains a repository; kept`)
       const plan: PlanNode[] = []
       for (const name of names)
-        plan.push(...await collect(join(target, name), displayPath))
+        plan.push(...await collect(join(target, name), displayPath, rootDev ?? stat.dev))
       plan.push({ target, directory: true })
       return plan
     }
@@ -743,9 +759,22 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           return fail(`leftover files could not be staged for deletion: ${detail}`)
         }
         disposedAny = true
+        // No-clobber restore: a plain rename back could overwrite a file
+        // recreated at the original path while the staged tree was being
+        // checked. Directories restore via an atomic mkdir (EEXIST when
+        // occupied) plus per-child renames into the fresh directory;
+        // files/symlinks via link()+unlink (link fails EEXIST atomically).
         const restoreOrFail = async (message: string) => {
           try {
-            await rename(staged, target)
+            const current = lstatSync(staged)
+            if (current.isDirectory()) {
+              await mkdir(target)
+              for (const name of await readdir(staged)) await rename(join(staged, name), join(target, name))
+              await rmdir(staged)
+            } else {
+              await link(staged, target)
+              await unlink(staged)
+            }
             return fail(message)
           } catch {
             return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
@@ -773,20 +802,44 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         if (stagedManifest !== entry.manifest)
           return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
         for (const node of stagedPlan) {
+          // Containment per node: the ancestor chain from the staging root
+          // must still be real directories on the staged filesystem, and
+          // the node itself must live on that filesystem — a swapped
+          // symlink ancestor or nested mount after collection stops the
+          // deletion instead of redirecting it outside the staged tree.
+          let contained = true
+          try {
+            let cur = dirname(node.target)
+            for (;;) {
+              const s = lstatSync(cur)
+              if (s.isSymbolicLink() || !s.isDirectory() || s.dev !== stagedStat.dev) { contained = false; break }
+              if (cur === deleteStagingRoot) break
+              cur = dirname(cur)
+            }
+            if (contained && lstatSync(node.target).dev !== stagedStat.dev) contained = false
+          } catch (error) {
+            if (errorCode(error) === "ENOENT") continue
+            contained = false
+          }
+          if (!contained)
+            return fail(`leftover deletion stopped: staged path ${path} changed during deletion; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
           try {
             if (node.directory) await rmdir(node.target)
             else await unlink(node.target)
           } catch (error) {
             const detail = error instanceof Error ? error.message : String(error)
             if (errorCode(error) === "ENOENT") continue
-            return fail(`leftover deletion stopped partway; some confirmed files were deleted and the remaining files are held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
+            return fail(`leftover deletion stopped partway; remaining files held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
           }
         }
+        deletedPaths.push(path)
         // Staging parents for this entry are empty now; remove best-effort.
+        // The staging root itself stays private (0o700) for the whole batch
+        // and is removed once at the end — never recreated with default
+        // permissions between entries.
         let parent = dirname(staged)
-        while (parent.startsWith(deleteStagingRoot) && parent !== dirname(deleteStagingRoot)) {
+        while (parent !== deleteStagingRoot && parent.startsWith(`${deleteStagingRoot}${sep}`)) {
           await rmdir(parent).catch(() => undefined)
-          if (parent === deleteStagingRoot) break
           parent = dirname(parent)
         }
       }
@@ -1121,20 +1174,25 @@ export default Plugin.define({
           })
           return { stored: true, rev: committed.rev, conflict: false }
         }),
-      arms: async () => ({
-        entries: (await readArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readArms>>)).map((entry) => ({
+      arms: async () => {
+        // A failed storage read is explicit unavailable state, never an
+        // authoritative empty list: the GUI must not sync projections,
+        // reconcile grants, or resume cleanups against unknown evidence.
+        let unavailable = false
+        const entries = await readArms(ctx).then((arms) => arms.map((entry) => ({
           repo: entry.repo,
           number: entry.number,
           method: entry.method,
           armID: entry.armID,
-        })),
-        landed: (await readLandedArms(ctx).catch(() => [] as Awaited<ReturnType<typeof readLandedArms>>)).map((entry) => ({
+        }))).catch(() => { unavailable = true; return [] as { repo: RepoRef; number: number; method: "merge" | "squash" | "rebase"; armID: string }[] })
+        const landed = await readLandedArms(ctx).then((arms) => arms.map((entry) => ({
           repo: entry.repo,
           number: entry.number,
           armID: entry.armID,
           at: entry.at,
-        })),
-      }),
+        }))).catch(() => { unavailable = true; return [] as { repo: RepoRef; number: number; armID: string; at: number }[] })
+        return { entries, landed, ...(unavailable ? { unavailable: true } : {}) }
+      },
       merge: async (input) => traced(input.trace, "merge", async () => {
         const repo = await readRemote(input.directory)
         if (!repo) return { merged: false, message: "no repository resolved for this directory" }

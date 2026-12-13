@@ -1021,7 +1021,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // an upgrade (see resumeStalePendingCleanups).
         const priorArmedKeys = new Set(ctx.stores.armed.value.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`))
         const serverArms = await client.rpc(Muninn).arms({}).catch(() => undefined)
-        if (serverArms && currentRefresh()) {
+        // An unavailable read is not an empty arm list: keep the prior
+        // projection and landed evidence untouched rather than syncing
+        // against unknown state.
+        if (serverArms && !serverArms.unavailable && currentRefresh()) {
           ctx.stores.armed.update((draft) => {
             // Replace, never merge: the server arm ID is authoritative.
             draft.entries = serverArms.entries.map((entry) => ({
@@ -1051,7 +1054,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           branch: branch ?? "",
           headSha: info.headSha,
           priorArmedKeys,
-          serverArmKeys: serverArms ? new Set(serverArms.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`)) : undefined,
+          serverArmKeys: serverArms && !serverArms.unavailable ? new Set(serverArms.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`)) : undefined,
         })
 
         const found = refs()
@@ -2801,7 +2804,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // nothing; the record below is still preserved prompt-only, and
         // the refresh reconciles authoritatively.
         const authoritative = await client.rpc(Muninn).arms({}).catch(() => undefined)
-        if (authoritative) {
+        if (authoritative && !authoritative.unavailable) {
           ctx.stores.armed.update((draft) => {
             draft.entries = authoritative.entries.map((entry) => ({ repo: entry.repo, number: entry.number, method: entry.method, armID: entry.armID }))
           })

@@ -428,6 +428,12 @@ export const Muninn = Rpc.define({
           armID: z.string(),
           at: z.number(),
         })),
+        /** True when the arm/landed storage could not be read: entries and
+         * landed are empty placeholders, NOT proof that no arm exists.
+         * Callers must treat the whole read as unavailable (no projection
+         * sync, no grant reconciliation, no resume) rather than as an
+         * authoritative empty list. */
+        unavailable: z.boolean().optional(),
       }),
     },
     gatePolicy: {
