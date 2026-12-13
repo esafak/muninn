@@ -1,0 +1,39 @@
+src/gui/definition.ts
+  s_e202a5a06ec147::t_2dfdcd4cec6cf4 161
+src/gui/window.tsx
+  s_c33b484f5a6400::t_48b07763fab44c 43,1540,2045-2050,2052-2068,2102-2104,2121-2124,2129,2139-2140,2146-2150,2155-2159,2162-2163,2166-2172,2197,2199-2205,2213-2223,2232-2235,2241-2246,2250,2253-2257,2261,2266-2274,2419,2851-2874,2877-2879,2909,2914-2915,2922-2924,2926,2933,2984,2986-2987,3012-3019,3027,3029,3036-3038,3045,3064-3065,3067,3074-3075,3080,3082,3143-3149,3170-3171,3193-3198,3227,3233,3237,3332,3344,3504,3507-3509
+src/gui/history.test.ts
+  s_1c820a9c6446dc::t_8341dc04e52959 43-78
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "a9071cd339b2856ea302ac8ff2ccb0d3d8782c16",
+  "prompts": {},
+  "sessions": {
+    "s_1c820a9c6446dc": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d927fc968ffeTncchWcXSkzlej",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    },
+    "s_c33b484f5a6400": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d931629c7ffeIQL1uOq7ttesAD",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    },
+    "s_e202a5a06ec147": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d939c1d51ffebiBunL9QgEHMKn",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
