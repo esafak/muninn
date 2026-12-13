@@ -40,6 +40,42 @@ describe("auditTitle", () => {
     expect(
       auditTitle([base, { ...base, kind: "branch-delete-failed" as const }], pull({ number: 1, state: "merged" })),
     ).toMatch(new RegExp(`^squash merged by Muninn ${clock} · branch deletion failed$`))
+    expect(
+      auditTitle([base, { ...base, kind: "cleanup-failed" as const, detail: "canonical checkout has changes" }], pull({ number: 1, state: "merged" })),
+    ).toMatch(new RegExp(`^squash merged by Muninn ${clock} · local cleanup failed ${clock} — canonical checkout has changes$`))
+  })
+
+  test("the latest cleanup outcome wins over an older block", () => {
+    const base = { at: 1_794_192_637_000, repo: repo("octo", "repo"), number: 1, kind: "merged" as const, via: "manual" as const }
+    const blocked = { ...base, at: base.at + 60_000, kind: "cleanup-failed" as const, detail: "worktree is dirty" }
+    const deleted = { ...base, at: base.at + 120_000, kind: "branch-deleted" as const }
+    expect(auditTitle([base, blocked, deleted], pull({ number: 1, state: "merged" }))).toMatch(
+      new RegExp(`^squash merged by Muninn ${clock} · branch deleted$`),
+    )
+  })
+
+  test("a deletion failure with recovery detail renders the detail", () => {
+    const base = { at: 1_794_192_637_000, repo: repo("octo", "repo"), number: 1, kind: "merged" as const, via: "manual" as const }
+    const failed = { ...base, at: base.at + 60_000, kind: "branch-delete-failed" as const, detail: "recovery: files held at /trees/.muninn-quarantine-x" }
+    expect(auditTitle([base, failed], pull({ number: 1, state: "merged" }))).toMatch(
+      new RegExp(`^squash merged by Muninn ${clock} · local cleanup failed ${clock} — recovery: files held at /trees/.muninn-quarantine-x$`),
+    )
+  })
+
+  test("an enqueue with no merged entry does not hide a cleanup block on a merged PR", () => {
+    const enqueued = { at: 1_794_192_637_000, repo: repo("octo", "repo"), number: 1, kind: "merge-enqueued" as const, via: "when-ready" as const }
+    const blocked = { ...enqueued, at: enqueued.at + 60_000, kind: "cleanup-failed" as const, via: "manual" as const, detail: "worktree is dirty" }
+    expect(auditTitle([enqueued, blocked], pull({ number: 1, state: "merged" }))).toMatch(
+      new RegExp(`^merged on the forge — not by Muninn · local cleanup failed ${clock} — worktree is dirty$`),
+    )
+  })
+
+  test("a forge-side merge with a recorded cleanup block names the block", () => {
+    const blocked = { at: 1_794_192_637_000, repo: repo("octo", "repo"), number: 1, kind: "cleanup-failed" as const, via: "manual" as const, detail: "worktree is dirty" }
+    expect(auditTitle([blocked], pull({ number: 1, state: "merged" }))).toMatch(
+      new RegExp(`^merged on the forge — not by Muninn · local cleanup failed ${clock} — worktree is dirty$`),
+    )
+    expect(auditTitle([blocked], pull({ number: 1, state: "open" }))).toBeUndefined()
   })
 
   test("failures stay visible with their detail, even once closed", () => {

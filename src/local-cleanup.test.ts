@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -209,6 +209,42 @@ describe("locateCheckout", () => {
       { canonical: "/other", trees: ["/shared"] },
     ]
     expect(locateCheckout(conflicting, "/shared")).toBe("worktree")
+  })
+})
+
+describe("classifiedCheckoutKind", () => {
+  const resolved = (entries: Record<string, string | null>) => new Map(Object.entries(entries))
+  test("a verified physical worktree match is conclusive even with a failed project list", () => {
+    const projects = [
+      { canonical: "/repo-a", trees: ["/trees/a"] },
+      { canonical: "/repo-b", trees: [] as string[] },
+    ]
+    expect(
+      classifiedCheckoutKind({
+        projects,
+        degraded: true,
+        directory: "/trees/a",
+        resolved: resolved({ "/trees/a": "/real/trees/a", "/repo-a": "/real/repo-a", "/repo-b": "/real/repo-b" }),
+      }),
+    ).toBe("worktree")
+  })
+  test("a canonical match with an unresolved tree path is unavailable", () => {
+    const projects = [{ canonical: "/repo-a", trees: ["/trees/mystery"] }]
+    expect(
+      classifiedCheckoutKind({
+        projects,
+        degraded: false,
+        directory: "/repo-a",
+        resolved: resolved({ "/repo-a": "/real/repo-a", "/trees/mystery": null }),
+      }),
+    ).toBe("unavailable")
+  })
+  test("fully resolved reads classify normally, degraded canonical reads retry", () => {
+    const projects = [{ canonical: "/repo-a", trees: ["/trees/a"] }]
+    const all = resolved({ "/repo-a": "/real/repo-a", "/trees/a": "/real/trees/a" })
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all })).toBe("canonical")
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/elsewhere", resolved: new Map([...all, ["/elsewhere", "/elsewhere"]]) })).toBe("unmanaged")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/repo-a", resolved: all })).toBe("unavailable")
   })
 })
 
@@ -631,6 +667,46 @@ describe("autoCleanupCandidate", () => {
     expect(autoCleanupCandidate({ ...base, session: { ...session, branch: "main" } })).toBe(false)
     expect(autoCleanupCandidate({ ...base, session: { ...session, headSha: "def456" } })).toBe(false)
     expect(autoCleanupCandidate({ ...base, session: undefined })).toBe(false)
+  })
+})
+
+describe("autoCleanupSpendsAttempt", () => {
+  const base = { deleted: false, attempted: false }
+  test("a pre-mutation block that never mutated is retryable", () => {
+    expect(autoCleanupSpendsAttempt(base)).toBe(false)
+    expect(autoCleanupSpendsAttempt({ ...base, moved: false })).toBe(false)
+  })
+  test("deletion, a branch-delete attempt, or a session move spends it", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, deleted: true })).toBe(true)
+    expect(autoCleanupSpendsAttempt({ ...base, attempted: true })).toBe(true)
+    expect(autoCleanupSpendsAttempt({ ...base, moved: true })).toBe(true)
+  })
+  test("structural terminals and an unconfirmed leftover dialog spend it", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, terminal: true })).toBe(true)
+    expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(true)
+  })
+})
+
+describe("autoCleanupRetryDue", () => {
+  test("is due immediately without a scheduled retry, and at the deadline", () => {
+    expect(autoCleanupRetryDue(undefined, 1_000)).toBe(true)
+    expect(autoCleanupRetryDue(2_000, 2_000)).toBe(true)
+    expect(autoCleanupRetryDue(2_000, 3_000)).toBe(true)
+  })
+  test("waits out the backoff window", () => {
+    expect(autoCleanupRetryDue(1_000 + AUTO_CLEANUP_RETRY_MS, 1_000)).toBe(false)
+  })
+})
+
+describe("cleanupOutcomeRecorded", () => {
+  const repo = { host: "github.com", owner: "acme", repo: "app" }
+  const entries = [{ repo, number: 42, kind: "cleanup-failed", detail: "canonical checkout has changes; worktree left intact" }]
+  test("matches the same PR, kind, and detail only", () => {
+    expect(cleanupOutcomeRecorded(entries, repo, 42, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(true)
+    expect(cleanupOutcomeRecorded(entries, repo, 42, "cleanup-failed", "another reason")).toBe(false)
+    expect(cleanupOutcomeRecorded(entries, repo, 43, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
+    expect(cleanupOutcomeRecorded(entries, repo, 42, "branch-delete-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
+    expect(cleanupOutcomeRecorded(entries, { ...repo, owner: "other" }, 42, "cleanup-failed", "canonical checkout has changes; worktree left intact")).toBe(false)
   })
 })
 

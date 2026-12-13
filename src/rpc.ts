@@ -278,7 +278,7 @@ export const Muninn = Rpc.define({
     /** List the topmost untracked and ignored paths still present in a local worktree, with expanded file counts for directory entries. These are the paths a cleanup confirmation names before anything is deleted; tracked changes are never listed here. */
     listLocalLeftovers: {
       input: z.object({ directory: z.string() }),
-      output: z.object({ entries: z.array(z.object({ path: z.string(), kind: z.enum(["untracked", "ignored"]), files: z.number(), embeddedRepo: z.boolean().optional(), manifest: z.string().optional() })), message: z.string().optional() }),
+      output: z.object({ entries: z.array(z.object({ path: z.string(), kind: z.enum(["untracked", "ignored"]), files: z.number(), embeddedRepo: z.boolean().optional(), manifest: z.string().optional() })), message: z.string().optional(), tooMany: z.boolean().optional() }),
     },
     /** Move confirmed untracked/ignored leftover paths from a local worktree into a recoverable Muninn quarantine folder beside the worktree (nothing is permanently deleted). The directory must be the exact root of the worktree linked to `canonicalDirectory`. The server re-verifies per path, immediately before that path's move: the exact PR branch at the expected head SHA, tracked cleanliness (tracked changes are never moved), the path's filesystem-plan manifest still equals the confirmed hash, each path is relative without traversal or `.git`, resolves inside the worktree without crossing a symlink segment, contains no tracked files and no embedded/bare repository, and is currently untracked or ignored. Moves are sequential renames and stop at the first refusal; the quarantine path is returned for the outcome message. */
     quarantineLocalLeftovers: {
@@ -290,20 +290,20 @@ export const Muninn = Rpc.define({
       input: z.object({ directories: z.array(z.string()).max(8192) }),
       output: z.object({ paths: z.array(z.string().nullable()) }),
     },
-    /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. For linked trees, `identityVerified` additionally binds the tree's `.git` pointer and the admin entry's backlink to each other (resolved relative to their containing files, covering `--relative-paths` worktrees), so callers can fail before side effects. */
+    /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. For linked trees, `identityVerified` additionally binds the tree's `.git` pointer and the admin entry's backlink to each other (resolved relative to their containing files, covering `--relative-paths` worktrees), so callers can fail before side effects. `unavailable` marks failed git/metadata reads: neither `linked: false` nor `identityVerified: false` is then a proven mismatch. */
     localWorktreeInfo: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string().optional() }),
-      output: z.object({ root: z.string().nullable(), linked: z.boolean(), identityVerified: z.boolean().optional() }),
+      output: z.object({ root: z.string().nullable(), linked: z.boolean(), identityVerified: z.boolean().optional(), unavailable: z.boolean().optional() }),
     },
     /** Remove a linked git worktree after its session moved out, holding the tree recoverably instead of purging it. The server re-verifies: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout whose own root is neither this tree nor nested inside it, listed worktree membership, the expected branch at the expected head SHA, and strict cleanliness including ignored files. It then renames the tree into an owner-only holding folder, re-verifies cleanliness inside the held tree (late arrivals roll back), and unregisters the worktree by removing only its admin entry — the held tree's contents stay recoverable at the returned `holding` path. */
     removeLocalWorktree: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string() }),
       output: z.object({ removed: z.boolean(), holding: z.string().optional(), message: z.string().optional() }),
     },
-    /** Switch a clean canonical checkout to its base branch after a merge. `noOverwriteIgnored` aborts instead of clobbering colliding ignored files; manual callers omit it. */
+    /** Switch a clean canonical checkout to its base branch after a merge. `noOverwriteIgnored` aborts instead of clobbering colliding ignored files; manual callers omit it. `unconfirmed` marks a dispatched switch whose landing could not be verified — the checkout may already be on the base branch. */
     checkoutBase: {
       input: z.object({ directory: z.string(), baseBranch: z.string(), noOverwriteIgnored: z.boolean().optional() }),
-      output: z.object({ switched: z.boolean(), previous: z.string().optional(), message: z.string().optional() }),
+      output: z.object({ switched: z.boolean(), previous: z.string().optional(), message: z.string().optional(), unconfirmed: z.boolean().optional() }),
     },
     /** Tracked-only cleanliness of a canonical checkout for the worktree-flow gate. Untracked files never count; failure is fail-closed (clean false). */
     checkClean: {

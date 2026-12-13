@@ -54,6 +54,53 @@ export const worktreeOccupancyDecision = (
 
 export const shouldRecordCleanupFailure = (branchDeleteAttempted: boolean, deleted: boolean): boolean => branchDeleteAttempted && !deleted
 
+/** Backoff before the automatic cleanup loop retries a cleanup whose last
+ * outcome was a retryable pre-mutation block (busy origin, dirty canonical
+ * checkout, transient lookup failure). Poll cadence alone would otherwise
+ * re-run the flow — and its toasts/records — on every fast poll. */
+export const AUTO_CLEANUP_RETRY_MS = 5 * 60_000
+
+export const autoCleanupRetryDue = (retryAt: number | undefined, now: number): boolean =>
+  retryAt === undefined || retryAt <= now
+
+/** Shape of a cleanup flow's outcome, as the automatic path needs it to
+ * decide whether the one automatic attempt is spent. `terminal` marks
+ * structural blocks unattended retries cannot clear (embedded repository,
+ * verified identity/linkage mismatch, too many leftovers);
+ * `needsConfirmation` marks a dismissed leftover/quarantine dialog, which
+ * spends this window's attempt (no modal every poll) without recording a
+ * durable decline. Anything else that never mutated — not deleted, branch
+ * delete never attempted, session never moved — is retryable: the caller
+ * refunds the attempt and retries after the backoff above. */
+export interface CleanupFlowOutcome {
+  deleted: boolean
+  attempted: boolean
+  moved?: boolean
+  terminal?: boolean
+  needsConfirmation?: boolean
+}
+
+export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =>
+  outcome.deleted ||
+  outcome.attempted ||
+  outcome.moved === true ||
+  outcome.terminal === true ||
+  outcome.needsConfirmation === true
+
+/** Whether a cleanup outcome with this exact detail is already in the
+ * ledger, so a retryable block re-polled every cycle records (and toasts)
+ * once instead of flooding the bounded activity history. */
+export const cleanupOutcomeRecorded = (
+  entries: readonly { repo: { host: string; owner: string; repo: string }; number: number; kind: string; detail?: string }[],
+  repo: { host: string; owner: string; repo: string },
+  number: number,
+  kind: string,
+  detail: string,
+): boolean =>
+  entries.some(
+    (entry) => entry.kind === kind && entry.number === number && entry.detail === detail && isSameRepo(entry.repo, repo),
+  )
+
 /** Bound on automatic resume-only rechecks of a still-pending manual merge
  * whose server poll budget expired: each recheck polls server-side again
  * (~110s), so 20 waits cover ~37 minutes of forge-side merging (stacks)
@@ -164,6 +211,39 @@ export const gitOutputLine = (output: string): string =>
  * records, no quoting or escaping, so paths keep their exact bytes. */
 export const parseWorktreeList = (output: string): string[] =>
   output.split("\0").filter((part) => part.startsWith("worktree ")).map((part) => part.slice("worktree ".length))
+
+/** Route decision for unattended cleanup, where a misread can strand a
+ * valid cleanup as structurally terminal. A worktree match counts only
+ * when the origin and a registered tree resolve to the same physical path
+ * (raw-spelling fallback on unresolved paths can fabricate a match or hide
+ * a higher-priority registration); that verified match is conclusive even
+ * when another project's list failed, since registered-tree claims outrank
+ * canonical ones. Any other degraded read, or any unresolved path that
+ * could change the route, is "unavailable" so the caller retries. */
+export const classifiedCheckoutKind = (args: {
+  projects: readonly { canonical: string; trees: readonly string[] }[]
+  degraded: boolean
+  directory: string
+  resolved: ReadonlyMap<string, string | null>
+}): CheckoutKind | "unavailable" => {
+  const resolvedPath = (path: string): string | null => args.resolved.get(path) ?? null
+  const directoryPhysical = resolvedPath(args.directory)
+  const verifiedTree =
+    directoryPhysical !== null &&
+    args.projects.some((project) => project.trees.some((tree) => resolvedPath(tree) === directoryPhysical))
+  if (verifiedTree) return "worktree"
+  if (args.degraded) return "unavailable"
+  if (
+    directoryPhysical === null ||
+    args.projects.some((project) => resolvedPath(project.canonical) === null || project.trees.some((tree) => resolvedPath(tree) === null))
+  )
+    return "unavailable"
+  const physical = (path: string): string => resolvedPath(path) ?? path
+  return locateCheckout(
+    args.projects.map((project) => ({ canonical: physical(project.canonical), trees: project.trees.map(physical) })),
+    physical(args.directory),
+  )
+}
 
 export const locateCheckout = (
   projects: readonly { canonical: string; trees: readonly string[] }[],
