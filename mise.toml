@@ -2,7 +2,12 @@
 dead-code = "aqua:fallow-rs/fallow"
 
 [tools]
-dead-code = "3.56.0"
+# 3.58.0 resolves fallow-rs/fallow#6247: it warns (`build-output-entry-unmapped`)
+# when a package.json build-output entry (here `./gui-experimental` ->
+# `./dist/gui-experimental.cjs`) maps to no source file. The `entry` hint for
+# `src/gui.tsx` in .fallowrc.json remains the fix for this repo's
+# plugin-synthesized Vite entry; findings/exit codes are unchanged by the warning.
+dead-code = "3.58.0"
 
 [tasks."dead-code.fix-dry-run"]
 description = "Preview safe fallow fixes without modifying files"
