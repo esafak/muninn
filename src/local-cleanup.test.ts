@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -856,6 +856,18 @@ describe("decorateLeftoversChanged", () => {
     expect(decorated.message).not.toContain("already deleted")
     expect(decorated.message).not.toContain("left it intact")
     expect(decorated.message).toContain("local worktree has leftover files")
+  })
+  test("regression: the unconfirmed branch-delete catch message makes no branch-kept claim after decoration", () => {
+    const unconfirmed = treeRemovedBranchUnconfirmedMessage("branch deletion failed or could not be confirmed: connection lost", true)
+    expect(unconfirmed).not.toContain("branch kept")
+    const decorated = decorateLeftoversChanged(
+      { deleted: false, attempted: true, moved: true, message: unconfirmed },
+      { mutated: true, deletedPaths: ["x.txt"] },
+    )
+    expect(decorated.message).toContain("Leftover files already deleted (x.txt).")
+    expect(decorated.message).toContain("could not be confirmed")
+    expect(decorated.message).not.toContain("branch kept")
+    expect(decorated.message).not.toContain("left it intact")
   })
   test("successful cleanups are never decorated", () => {
     const done = { deleted: true, attempted: true, moved: true, message: "local tree and branch deleted" }

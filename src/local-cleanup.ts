@@ -765,3 +765,11 @@ export const cleanupResultMessage = (treeRemoved: boolean, branchDeleted: boolea
   if (sessionMoved) return `${moved}old worktree left intact${detail ? `: ${detail}` : ""}`
   return detail ?? "local cleanup was skipped; tree and branch left intact"
 }
+
+/** Message for the tree-removed catch path where the branch-delete RPC's
+ * result was lost: the session move and worktree removal are verified
+ * facts, but whether the branch still exists is NOT — so no kept/deleted
+ * branch claim is made (cleanupResultMessage's "local branch kept" is
+ * only for confirmed branch-delete refusals). */
+export const treeRemovedBranchUnconfirmedMessage = (detail: string, sessionMoved = false): string =>
+  `${sessionMoved ? "session switched to the base checkout; " : ""}worktree removed: ${detail}`
