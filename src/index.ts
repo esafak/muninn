@@ -569,7 +569,7 @@ const listLocalLeftovers = async (directory: string) => {
  * directories are never restored over a recreated path — they stay held
  * recoverably; files/symlinks restore via atomic link). A path that
  * vanished since the confirmation is already gone and is skipped. */
-const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; archived?: string[]; message?: string }> => {
+const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; archived?: string[]; deletedPaths?: string[]; message?: string }> => {
   if (!safeBranch(branch))
     return { disposed: false, message: "local branch name is not safe to clean up" }
   let quarantineRoot = ""
@@ -606,6 +606,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       remaining,
       archived: archivedPaths.length ? [...archivedPaths] : undefined,
+      deletedPaths: [...deletedPaths, ...removedInEntry].length ? [...deletedPaths, ...removedInEntry] : undefined,
       message: `${partialNote()}${archivedNote()}${message}`,
     })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
@@ -889,6 +890,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           }
         }
         deletedPaths.push(path)
+        removedInEntry = []
         // Staging parents for this entry are empty now; remove best-effort.
         // The staging root itself stays private (0o700) for the whole batch
         // and is removed once at the end — never recreated with default
@@ -905,6 +907,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       disposed: true,
       quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       archived: archivedPaths.length ? [...archivedPaths] : undefined,
+      deletedPaths: deletedPaths.length ? [...deletedPaths] : undefined,
       message: archivedPaths.length ? `Archived folders instead of deleting: ${archivedPaths.join(", ")}` : undefined,
     }
   } catch (error) {
@@ -913,6 +916,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       remaining: mode === "delete" && deleteStagingCreated ? deleteStagingRoot : undefined,
       archived: archivedPaths.length ? [...archivedPaths] : undefined,
+      deletedPaths: [...deletedPaths, ...removedInEntry].length ? [...deletedPaths, ...removedInEntry] : undefined,
       message: `${partialNote()}${archivedNote()}${error instanceof Error ? error.message : String(error)}`,
     }
   }
@@ -925,7 +929,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
 
 const deleteLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
   const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "delete")
-  return { deleted: result.disposed, remaining: result.remaining, archived: result.archived, quarantine: result.quarantine, message: result.message }
+  return { deleted: result.disposed, remaining: result.remaining, archived: result.archived, deletedPaths: result.deletedPaths, quarantine: result.quarantine, message: result.message }
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the

@@ -80,6 +80,11 @@ export interface CleanupFlowOutcome {
   moved?: boolean
   terminal?: boolean
   needsConfirmation?: boolean
+  /** Leftover paths were permanently deleted or archived (tree mutated)
+   * even though branch deletion was not reached: manual/merge callers
+   * persist a branch-delete-failed ledger entry on this alone, since no
+   * recovery folder may exist to trigger recording via recoveryPaths. */
+  leftoversChanged?: boolean
 }
 
 export const autoCleanupSpendsAttempt = (outcome: CleanupFlowOutcome): boolean =>
