@@ -841,6 +841,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         if (!stagedIdentityOk)
           return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
         const identityByTarget = buildStagedIdentityMap(stagedPlan, stagingParents)
+        let leafUnlinked = false
         for (const node of stagedPlan) {
           // Identity binding per node (stagedNodeContained): the node's
           // own dev+inode AND every ancestor's dev+inode (collected plan
@@ -881,6 +882,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           try {
             if (node.directory) await rmdir(node.target)
             else await unlink(node.target)
+            leafUnlinked = true
             const rel = relative(staged, node.target).split(sep).join("/")
             removedInEntry.push(rel ? `${path}/${rel}` : path)
           } catch (error) {
@@ -889,8 +891,14 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
             return fail(`leftover deletion stopped partway; remaining files held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
           }
         }
-        deletedPaths.push(path)
-        removedInEntry = []
+        // Only an actually-unlinked leaf counts as deleted by Muninn: a
+        // leaf that vanished on its own (ENOENT skip above) is already
+        // gone, but reporting it as our deletion would falsely turn a
+        // later failure into a terminal mutation outcome.
+        if (leafUnlinked) {
+          deletedPaths.push(path)
+          removedInEntry = []
+        }
         // Staging parents for this entry are empty now; remove best-effort.
         // The staging root itself stays private (0o700) for the whole batch
         // and is removed once at the end — never recreated with default

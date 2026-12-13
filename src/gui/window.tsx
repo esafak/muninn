@@ -2464,7 +2464,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // another window mid-flight — or the record expiring across a long
         // idle lookup — vetoes the next boundary instead of riding the
         // entry-time snapshot.
-        const grantLive = (): boolean => pendingFor(pull, originSession) !== undefined
+        const grantLive = (): boolean => { const live = pendingFor(pull, originSession); return live !== undefined && !live.confirmationRequired }
         if (phase === "post" && flowKind !== "canonical")
           return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
         if (phase === "post") return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
@@ -2509,6 +2509,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           danger: true,
         })
         if (!confirmed) { declineAutoCleanup(pull, originSession); return }
+        // The record may have been replaced while the dialog was open:
+        // proceed only if the SAME record (by timestamp) is still live.
+        // A replacement record's own confirmation requirement must be
+        // honored by a later attempt — abort and refund instead.
+        const stillSame = pendingFor(pull, originSession)
+        if (!stillSame || stillSame.at !== livePending.at) { abort(); return }
         ctx.stores.pendingCleanups.update((draft) => {
           const entry = draft.entries.find((candidate) =>
             candidate.sessionID === originSession.id && candidate.directory === originSession.directory &&
