@@ -80,6 +80,13 @@ export interface CleanupFlowOutcome {
   moved?: boolean
   terminal?: boolean
   needsConfirmation?: boolean
+  /** An automatic confirmation was suppressed because the origin session
+   * is KNOWN busy (positive busy evidence, not merely unverifiable): the
+   * user already answered once, so the retry must defer silently and
+   * re-prompt when idle is observed — never record a "not confirmed"
+   * outcome or park on the confirmation backoff. Like `needsConfirmation`
+   * it never spends the attempt. */
+  busySuppressed?: boolean
   /** Leftover paths were permanently deleted or archived (tree mutated)
    * even though branch deletion was not reached: manual/merge callers
    * persist a branch-delete-failed ledger entry on this alone, since no

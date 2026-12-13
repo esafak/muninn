@@ -843,6 +843,9 @@ describe("autoCleanupSpendsAttempt", () => {
   test("an unconfirmed dialog does not spend it: the host settles teardown like Cancel, so the attempt refunds and retries after backoff", () => {
     expect(autoCleanupSpendsAttempt({ ...base, needsConfirmation: true })).toBe(false)
   })
+  test("a busy-suppressed prompt does not spend it: the user already answered, so the attempt refunds silently and re-prompts when idle", () => {
+    expect(autoCleanupSpendsAttempt({ ...base, busySuppressed: true })).toBe(false)
+  })
   test("leftovers already deleted or archived spend it: the tree was mutated", () => {
     expect(autoCleanupSpendsAttempt({ ...base, leftoversChanged: true })).toBe(true)
   })

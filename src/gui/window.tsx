@@ -1476,6 +1476,19 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (entry.sessionID !== current.id || entry.directory !== current.directory || entry.at < now - retentionMs()) return false
       const entity = Object.values(entities).find((candidate): candidate is PullEntity => candidate.kind === "pr" && candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo))
       if (!entity || entity.state !== "merged") return false
+      // Fast cadence also requires the LOADED meta coordinates to still
+      // match the merged PR — the same cleanupActionAvailable check the
+      // flow's candidate gate uses. If the user switched the checkout off
+      // the branch or committed locally, autoCleanupMerged exits at that
+      // gate and never spends the attempt, so without this the record
+      // would poll hot for the whole retention window. Unknown
+      // coordinates (meta not loaded for this session, repo/branch/head
+      // not yet known) are ineligible: normal-cadence polling via
+      // hasPendingCleanup still drives discovery. This is a cadence
+      // predicate over loaded meta, not a live authorization check — the
+      // tick may lag one refresh, and the flows re-verify live.
+      if (current.id !== meta.sessionID || meta.repo === null) return false
+      if (!cleanupActionAvailable({ pull: entity, session: { repo: meta.repo, branch: meta.branch, headSha: meta.headSha }, inFlight: false }).available) return false
       if (ctx.stores.declinedCleanups.value.entries.some((declined) =>
         declined.number === entry.number && declined.headSha === entity.headSha && repoKey(declined.repo) === repoKey(entry.repo))) return false
       const attemptKey = `${repoKey(entry.repo)}#${entry.number}@${entity.headSha}`
@@ -2666,7 +2679,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // real mutation (deleted/attempted/moved/terminal/leftoversChanged)
       // records normally, as does a successful fast-forward (its result
       // lives only in this message, so discarding it would lose reporting).
-      if (originBusyAbort && !fastForwarded && !autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) { abort(); return }
+      // A suppressed retry (user already answered, origin known busy) is
+      // the same deferral: silent refund, re-prompt when idle is observed.
+      const busyDeferred = originBusyAbort || cleanup.busySuppressed === true
+      if (busyDeferred && !fastForwarded && !autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) { abort(); return }
       // Settle retry state before reporting (below). Quarantined files spend
       // the attempt (tree already modified); a healthy-busy abort refunds
       // immediately (next poll retries — busy clears on its own, so the
@@ -2674,7 +2690,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // retryable blocks refund with backoff. The ledger is global; toasts
       // stay with the origin.
       if (!autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) {
-        if (originBusyAbort) abort()
+        if (busyDeferred) abort()
         else scheduleAutoCleanupRetry(attempt)
       }
       outcomeSettled = true
@@ -3619,10 +3635,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // non-origin sessions are named in it.
       type LeftoverPromptResult =
         | { proceed: true; entries: LeftoverEntry[]; occupancyConfirmed?: boolean; occupancyConfirmedFor?: string[]; quarantine?: string }
-        | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; terminal?: boolean; needsConfirmation?: boolean; leftoversChanged?: boolean; message: string } }
-      const failLeftover = (message: string, flags?: { terminal?: boolean; needsConfirmation?: boolean; leftoversChanged?: boolean }): LeftoverPromptResult => ({
+        | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; terminal?: boolean; needsConfirmation?: boolean; busySuppressed?: boolean; leftoversChanged?: boolean; message: string } }
+      const failLeftover = (message: string, flags?: { terminal?: boolean; needsConfirmation?: boolean; busySuppressed?: boolean; leftoversChanged?: boolean }): LeftoverPromptResult => ({
         proceed: false,
-        result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, ...(flags?.terminal ? { terminal: true as const } : {}), ...(flags?.needsConfirmation ? { needsConfirmation: true as const } : {}), ...(flags?.leftoversChanged ? { leftoversChanged: true as const } : {}), message },
+        result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, ...(flags?.terminal ? { terminal: true as const } : {}), ...(flags?.needsConfirmation ? { needsConfirmation: true as const } : {}), ...(flags?.busySuppressed ? { busySuppressed: true as const } : {}), ...(flags?.leftoversChanged ? { leftoversChanged: true as const } : {}), message },
       })
       const coveredBy = (ids: readonly string[], consented: readonly string[]): boolean =>
         ids.every((id) => consented.includes(id))
@@ -3712,13 +3728,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // Suppression lifts ONLY on a fresh positive idle observation:
           // a missing origin entry, a failed listing, or a cached idle
           // snapshot all keep it suppressed — never re-prompt on no evidence.
-          const promptSuppressedWhileBusy = async (): Promise<boolean> => {
-            if (!explicit?.automatic) return false
-            if (!lastCleanupPromptAt.has(promptKey)) return false
+          // Tri-state: "clear" (prompt allowed — never prompted, manual, or
+          // fresh idle observed), "busy" (origin KNOWN busy from positive
+          // busy evidence — suppress and defer silently with busySuppressed,
+          // no "not confirmed" record/backoff; the user already answered),
+          // "unknown" (listing failed, origin missing, or no timing
+          // evidence — suppress fail-closed but keep the evidence-failure
+          // settlement, never the silent busy refund).
+          type PromptSuppression = "clear" | "busy" | "unknown"
+          const promptSuppression = async (): Promise<PromptSuppression> => {
+            if (!explicit?.automatic) return "clear"
+            if (!lastCleanupPromptAt.has(promptKey)) return "clear"
             const sessions = await sessionsAtWorktree(root, { fresh: true }).catch(() => undefined)
             const originEntry = sessions?.find((candidate) => candidate.id === origin.sessionID)
-            const idleObserved = originEntry !== undefined && originEntry.time.idle !== undefined && (originEntry.time.busy === undefined || originEntry.time.busy <= originEntry.time.idle)
-            return !idleObserved
+            if (!originEntry) return "unknown"
+            if (originEntry.time.idle !== undefined && (originEntry.time.busy === undefined || originEntry.time.busy <= originEntry.time.idle)) return "clear"
+            return originEntry.time.busy !== undefined ? "busy" : "unknown"
           }
           // Only AUTOMATIC prompts mark suppression history: a manual
           // prompt must not suppress the first automatic prompt later.
@@ -3744,8 +3769,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (!idle.otherSessions) return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: [] }
             if (args.consentedOccupants && coveredBy(idle.otherSessionIDs, args.consentedOccupants))
               return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: [...args.consentedOccupants] }
-            if (await promptSuppressedWhileBusy())
-              return failLeftover(`${args.blocker}; worktree removal was not confirmed, so the local branch was not deleted`, { needsConfirmation: true })
+            const occupancySuppression = await promptSuppression()
+            if (occupancySuppression === "busy")
+              return failLeftover(`${args.blocker}; cleanup deferred while the session is busy, so the local branch was not deleted`, { needsConfirmation: true, busySuppressed: true })
+            if (occupancySuppression === "unknown")
+              return failLeftover(`${args.blocker}; session state could not be verified, so worktree removal was not confirmed and the local branch was not deleted`, { needsConfirmation: true })
             markPromptShown()
             const ok = await ctx.dialogs.confirm({
               title: `Remove worktree for PR #${pull.number}?`,
@@ -3787,8 +3815,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // files. Every post-confirm recheck below (exact listing,
           // guards, occupancy) still runs before either dispatch.
           const skippedPrompt = explicit?.automatic === true && explicit.autoQuarantine?.() === true && !idle.otherSessions
-          if (!skippedPrompt && (await promptSuppressedWhileBusy()))
-            return failLeftover(`${args.blocker}; leftover files were kept because deletion was not confirmed, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true })
+          const leftoverSuppression = skippedPrompt ? "clear" as const : await promptSuppression()
+          if (leftoverSuppression === "busy")
+            return failLeftover(`${args.blocker}; cleanup deferred while the session is busy, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true, busySuppressed: true })
+          if (leftoverSuppression === "unknown")
+            return failLeftover(`${args.blocker}; leftover files were kept because session state could not be verified, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true })
           if (!skippedPrompt) markPromptShown()
           const ok = skippedPrompt
             ? true
