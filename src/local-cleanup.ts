@@ -579,10 +579,7 @@ export const locateCleanupProject = (
   // unknown registration, never a guessed base.
   if (gitKind === "main") {
     const canonicalOwner = projects.find((project) => project.canonical === directory)
-    if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }
-    if (projects.some((project) => project.trees === undefined)) return { unknownRegistration: true }
-    const own = sessionCanonical ? projects.find((project) => project.canonical === sessionCanonical) : undefined
-    return own && own.canonical === directory ? { id: own.id, canonical: own.canonical, registered: false } : undefined
+    return canonicalOwner ? { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false } : undefined
   }
   if (gitKind === "unavailable") return { unknownRegistration: true }
   // Same-project canonical-in-trees exclusion as locateCheckout: a project

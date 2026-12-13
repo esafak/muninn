@@ -562,6 +562,9 @@ describe("locateCleanupProject", () => {
     ]
     expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a")).toEqual({ id: "project-linked", canonical: "/trees/a", registered: true })
     expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a", "main")).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+    // Verified main with no owning project listed: undefined (callers
+    // refuse), never gated on unrelated projects' tree listings.
+    expect(locateCleanupProject([{ id: "project-x", canonical: "/elsewhere", trees: undefined }], "/repo-a", "/repo-a", "main")).toBeUndefined()
     expect(locateCleanupProject(siblingClaim, "/trees/a", "/repo-a", "linked")).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
     expect(locateCleanupProject(siblingClaim, "/repo-a", "/repo-a", "unavailable")).toEqual({ unknownRegistration: true })
   })

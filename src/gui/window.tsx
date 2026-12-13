@@ -3491,7 +3491,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // `directory`. Only a fresh positive mainWorktree result authorizes
       // canonical cleanup; an unverifiable or changed identity fails
       // closed like an unresolvable checkout.
-      const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory }).catch(() => null)
+      const rootInfo = await client.rpc(Muninn).localWorktreeInfo({ directory: checkout }).catch(() => null)
       const verifiedRoot = rootInfo?.root ? (await resolvePhysical([rootInfo.root])).get(rootInfo.root) ?? null : null
       if (!verifiedRoot || rootInfo?.mainWorktree !== true) return fail("local checkout could not be resolved; left it intact")
       const sessions = await physicalSessions(await sessionsAtWorktree(verifiedRoot, { fresh: true }), verifiedRoot)
@@ -3770,7 +3770,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (beforePrompt) return failLeftover(`${args.blocker}; ${beforePrompt}`)
           const idle = await idleDecisionNow()
           if (!idle.safe && !(await promptEligible(idle)))
-            return failLeftover(idle.message ?? args.blocker)
+            return failLeftover(occupancyRefusalMessage(idle, args.blocker))
           if (!listed.entries.length) {
             // No files to delete, but an idle non-origin session still blocks
             // removal (e.g. a retry after an earlier confirmed file deletion
@@ -3809,7 +3809,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (afterConfirm) return failLeftover(`${args.blocker}; ${afterConfirm}`)
             const idleAfter = await idleDecisionNow({ fresh: true })
             if (!idleAfter.safe)
-              return failLeftover(idleAfter.message ?? args.blocker)
+              return failLeftover(occupancyRefusalMessage(idleAfter, args.blocker))
             if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
               return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
             return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
@@ -3871,7 +3871,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (afterConfirm) return failLeftover(`${args.blocker}; ${afterConfirm}`)
           const idleAfter = await idleDecisionNow({ fresh: true })
           if (!idleAfter.safe)
-            return failLeftover(idleAfter.message ?? args.blocker)
+            return failLeftover(occupancyRefusalMessage(idleAfter, args.blocker))
           if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
             return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
           if (args.phase === "pre" && explicit) {
@@ -3962,7 +3962,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const rootGitKind: GitWorktreeKind = rootInfo.mainWorktree === undefined ? "unavailable" : rootInfo.mainWorktree ? "main" : "linked"
       const located = locateCleanupProject(projects, rootPhysical, sessionCanonical, rootGitKind)
       if (!located)
-        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: rootGitKind === "main" ? "local checkout is the main worktree, not a linked worktree; left it intact" : cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
       if ("unknownRegistration" in located)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "worktree registration could not be confirmed; local tree left intact" }
       const canonical = located.canonical
@@ -4126,6 +4126,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       sessionsCache = undefined
       const afterSessions = await physicalSessions(await sessionsAtWorktree(root, { fresh: true }), rootPhysical)
       const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
+      const afterOccupancyMessage = occupancyRefusalMessage(afterOccupancy, "another session still uses the old worktree; left it intact")
       if (!afterOccupancy.safe) {
         // Same rule as before the move: a confirmed pre-move prompt with all
         // occupants still idle bypasses; otherwise the leftover prompt gets
@@ -4133,11 +4134,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // since settled idle), and no-paths keeps the occupancy refusal.
         const idleAfter = leftoverCleanupOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
         if (!(confirmedLeftoverCleanup && idleAfter.safe)) {
-          const attempt = await confirmLeftoverDeletion({ phase: "post", blocker: afterOccupancy.message ?? "another session still uses the old worktree; left it intact", authoritativeDirectory: canonical, canonicalDirectory: canonical, askOccupancy: true, consentedOccupants })
+          const attempt = await confirmLeftoverDeletion({ phase: "post", blocker: afterOccupancyMessage, authoritativeDirectory: canonical, canonicalDirectory: canonical, askOccupancy: true, consentedOccupants })
           if (!attempt.proceed)
             return { ...attempt.result, message: cleanupResultMessage(false, false, attempt.result.message, sessionMoved) }
           if (!attempt.entries.length && !attempt.occupancyConfirmed)
-            return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
+            return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, afterOccupancyMessage, sessionMoved) }
           if (attempt.occupancyConfirmedFor) consentedOccupants = attempt.occupancyConfirmedFor
           if (attempt.quarantine && !recoveryPaths.includes(attempt.quarantine)) recoveryPaths.push(attempt.quarantine)
           confirmedLeftoverCleanup = true
