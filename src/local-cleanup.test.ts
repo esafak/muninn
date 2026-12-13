@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
+import { armGrantRevoked, AUTO_CLEANUP_RETRY_MS, autoCleanupCandidate, autoCleanupRetryDue, autoCleanupSpendsAttempt, baseCheckoutDecision, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, quarantineSkipAllowed, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, shouldResumePendingCleanup, stagedNodeContained, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeOccupancyDecision, decorateLeftoversChanged, type CleanupFlowOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -80,6 +80,30 @@ describe("quarantineSkipAllowed", () => {
     expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, undefined)).toBe(false)
     expect(quarantineSkipAllowed({ quarantineConsent: true, armID: "" }, "", "")).toBe(false)
     expect(quarantineSkipAllowed({ quarantineConsent: true }, undefined, "arm-a")).toBe(false)
+  })
+})
+
+describe("isSymbolicBranchRef", () => {
+  test("a symbolic-ref target means deletion would hit the target branch, not the alias", () => {
+    expect(isSymbolicBranchRef("refs/heads/main")).toBe(true)
+  })
+  test("a plain branch ref (no symbolic target) is not symbolic", () => {
+    expect(isSymbolicBranchRef(undefined)).toBe(false)
+    expect(isSymbolicBranchRef("")).toBe(false)
+    expect(isSymbolicBranchRef("  ")).toBe(false)
+  })
+})
+
+describe("symbolicProbeOutcome", () => {
+  test("exit 0 with a target is symbolic; documented exit 1 is direct", () => {
+    expect(symbolicProbeOutcome({ stdout: "refs/heads/main\n", exitCode: 0 })).toEqual({ kind: "symbolic", target: "refs/heads/main" })
+    expect(symbolicProbeOutcome({ exitCode: 1 })).toEqual({ kind: "direct" })
+  })
+  test("every other outcome is unknown (fail closed): fatal exits, timeouts, empty success output", () => {
+    expect(symbolicProbeOutcome({ exitCode: 128 })).toEqual({ kind: "unknown" })
+    expect(symbolicProbeOutcome({ exitCode: undefined })).toEqual({ kind: "unknown" })
+    expect(symbolicProbeOutcome({ stdout: "", exitCode: 0 })).toEqual({ kind: "unknown" })
+    expect(symbolicProbeOutcome({})).toEqual({ kind: "unknown" })
   })
 })
 

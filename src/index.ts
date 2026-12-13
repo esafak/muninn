@@ -12,7 +12,7 @@ import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKe
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn } from "./rpc"
-import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, untrackedFilesArg } from "./local-cleanup"
+import { buildStagedIdentityMap, collapseLeftoverEntries, fastForwardDecision, gitOutputLine, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeOutcome, untrackedFilesArg } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -66,6 +66,25 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
   if (!safeBranch(branch))
     return { deleted: false, message: "local branch name is not safe to delete" }
   try {
+    // A symbolic branch ref (alias → another branch) must never reach a
+    // deletion dispatch: push-style deletes follow it and remove the
+    // TARGET branch, leaving the alias dangling (verified empirically).
+    // Fail closed: only git's documented exit 1 (not a symbolic ref)
+    // proceeds; any other probe failure (timeout, spawn error, fatal)
+    // aborts deletion. Residual race, documented honestly: a ref
+    // converted direct→symbolic between this probe and the push (with
+    // the same target SHA, so the lease cannot distinguish) could still
+    // be followed by the push — the probe eliminates pre-existing
+    // symbolic refs, which is the realistic case; it cannot atomically
+    // bind the mutation to the probed ref kind.
+    const probe = await exec("git", ["-C", directory, "symbolic-ref", "--no-recurse", "-q", `refs/heads/${branch}`], { timeout: 5_000 })
+      .then((result) => ({ stdout: result.stdout, exitCode: 0 }))
+      .catch((error: unknown) => ({ stdout: undefined, exitCode: typeof (error as { code?: unknown }).code === "number" ? (error as { code: number }).code : undefined }))
+    const probeOutcome = symbolicProbeOutcome(probe)
+    if (probeOutcome.kind === "symbolic")
+      return { deleted: false, message: "local branch is a symbolic ref; left it intact" }
+    if (probeOutcome.kind === "unknown")
+      return { deleted: false, message: "local branch could not be verified; left it intact" }
     const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
     if (head !== expectedHeadSha)
       return { deleted: false, message: "local branch has commits newer or different from the merged PR" }
@@ -73,12 +92,18 @@ const deleteLocalBranch = async (directory: string, branch: string, expectedHead
     if (trees.split("\n").some((line) => line === `branch refs/heads/${branch}`))
       return { deleted: false, message: "local branch is still checked out in another worktree" }
     if (force) {
-      // Atomic expected-SHA deletion: the lease rejects a tip that advanced
-      // after validation, and the push refuses a checked-out branch. Plain
-      // `git branch -D` and `update-ref -d` offer neither guarantee.
+      // Expected-SHA deletion via lease push to the local repo itself:
+      // the expected-SHA check is part of the ref transaction (atomic
+      // CAS at mutation time); the checked-out-branch refusal is a
+      // separate receive-side check before commit, not an atomicity
+      // guarantee (and it is configurable). --no-verify skips pre-push
+      // hooks for this internal deletion push only: no code is being
+      // published, and hooks here are pure failure surface (full test
+      // suites, and tooling like hk that may be unresolvable in the
+      // desktop server's PATH).
       await exec(
         "git",
-        ["-C", directory, "push", `--force-with-lease=refs/heads/${branch}:${expectedHeadSha}`, directory, `:refs/heads/${branch}`],
+        ["-C", directory, "push", "--no-verify", `--force-with-lease=refs/heads/${branch}:${expectedHeadSha}`, directory, `:refs/heads/${branch}`],
         { timeout: 5_000 },
       )
     } else {
