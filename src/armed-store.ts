@@ -7,6 +7,7 @@
 import type { Plugin } from "@opencode/plugin"
 import type { MergeMethod } from "./providers/types"
 import type { RepoRef } from "./model"
+import { disarmStatusFor, submissionSettlement, type ArmSubmissionOutcome, type DisarmStatus } from "./local-cleanup"
 
 export interface ArmRecord {
   armID: string
@@ -48,6 +49,22 @@ const landedKey = (repo: RepoRef, number: number): string =>
   // over years and must never crowd live arm records out of readArms'
   // single scan page.
   `landed/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+const submittedKey = (repo: RepoRef, number: number): string =>
+  // Top-level prefix for the same reason as landedKey: the in-flight
+  // submission marker must never crowd live arm records out of readArms.
+  `submitted/${repo.host}/${repo.owner}/${repo.repo}/${number}`
+
+/** Exact-arm evidence that this arm's merge request was submitted to the
+ * forge and has not settled yet. Written (under the per-PR lock) before the
+ * lock is released at dispatch, and settled (cleared) under the same lock
+ * for every completion outcome, so `disarm` can never get stuck reporting
+ * an in-flight submission that already finished. */
+interface SubmittedArm {
+  armID: string
+  repo: RepoRef
+  number: number
+  at: number
+}
 const POLICY_KEY = "arms/policy"
 
 /** Durable evidence of which arm landed a merge, written before the arm
@@ -123,13 +140,63 @@ const isLandedArm = (value: unknown): value is LandedArm => {
     typeof candidate.number === "number" && typeof candidate.at === "number"
 }
 
-/** Records which arm landed this PR's merge, under the arm lock, before
- * the caller clears the arm. Failures are the caller's to tolerate: the
- * arm is cleared regardless, and missing evidence only costs the GUI its
- * unattended-quarantine shortcut (it prompts instead). */
-export const recordLandedArm = async (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
-  withArmLock(arm.repo, arm.number, () =>
-    ctx.storage.set(landedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() })))
+/** Writes the landed tombstone. Caller must already hold the arm lock. */
+const writeLandedTombstoneLocked = (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
+  ctx.storage.set(landedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() }))
+
+const isSubmittedArm = (value: unknown): value is SubmittedArm => {
+  if (!value || typeof value !== "object") return false
+  const candidate = value as Record<string, unknown>
+  return typeof candidate.armID === "string" && candidate.armID !== "" && isRepoRef(candidate.repo) &&
+    typeof candidate.number === "number" && typeof candidate.at === "number"
+}
+
+/** Caller must already hold the arm lock. */
+const clearSubmittedArmLocked = async (ctx: Plugin.Context, repo: RepoRef, number: number, armID: string): Promise<void> => {
+  const value = await ctx.storage.get(submittedKey(repo, number))
+  if (isSubmittedArm(value) && value.armID === armID) await ctx.storage.remove(submittedKey(repo, number))
+}
+
+/** Records the exact arm's submission evidence while the per-PR lock is
+ * still held at dispatch, so a concurrent `disarm` either lands entirely
+ * before the submission (removed — the dispatch re-checks the arm under
+ * the lock) or observes the marker afterwards (`submitted`). Only the
+ * still-live arm may be marked. Caller must already hold the arm lock. */
+export const markArmSubmittedLocked = async (ctx: Plugin.Context, arm: Pick<ArmRecord, "repo" | "number" | "armID">): Promise<void> => {
+  const value = await ctx.storage.get(armKey(arm.repo, arm.number))
+  if (!isArm(value) || value.armID !== arm.armID) return
+  await ctx.storage.set(submittedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() }))
+}
+
+/** Settles the exact arm's submission marker under the per-PR lock for one
+ * completion outcome (see submissionSettlement): landed writes the tombstone
+ * and removes the matching active arm; queued/unattributed remove the
+ * matching arm without a tombstone; failed only clears the marker and keeps
+ * the arm for retry. A replacement arm (different `armID`) is never removed
+ * or tombstoned over. Caller must already hold the arm lock. */
+export const settleArmSubmissionLocked = async (
+  ctx: Plugin.Context,
+  arm: Pick<ArmRecord, "repo" | "number" | "armID">,
+  outcome: Exclude<ArmSubmissionOutcome, "submitted">,
+): Promise<void> => {
+  const settlement = submissionSettlement(outcome)
+  await clearSubmittedArmLocked(ctx, arm.repo, arm.number, arm.armID)
+  if (!settlement.removeArm) return
+  const value = await ctx.storage.get(armKey(arm.repo, arm.number))
+  if (!isArm(value) || value.armID !== arm.armID) return
+  if (settlement.writeTombstone) await writeLandedTombstoneLocked(ctx, value)
+  await ctx.storage.remove(armKey(arm.repo, arm.number))
+  await ctx.storage.remove(requiredKey(arm.repo, arm.number))
+}
+
+/** Locking wrapper for settleArmSubmissionLocked, for completion paths that
+ * run outside the dispatch lock (background result polls). */
+export const settleArmSubmission = (
+  ctx: Plugin.Context,
+  arm: Pick<ArmRecord, "repo" | "number" | "armID">,
+  outcome: Exclude<ArmSubmissionOutcome, "submitted">,
+): Promise<void> =>
+  withArmLock(arm.repo, arm.number, () => settleArmSubmissionLocked(ctx, arm, outcome))
 
 export const readLandedArms = async (ctx: Plugin.Context, now: number = Date.now()): Promise<LandedArm[]> => {
   const cutoff = now - LANDED_ARM_RETENTION_MS
@@ -169,14 +236,28 @@ export const readArm = async (ctx: Plugin.Context, repo: RepoRef, number: number
 export const writeArm = async (ctx: Plugin.Context, arm: ArmRecord): Promise<void> =>
   withArmLock(arm.repo, arm.number, () => ctx.storage.set(armKey(arm.repo, arm.number), compact(arm)))
 
-/** Atomic disarm: the arm-ID check and deletion share one mutation boundary. */
-export const disarmArm = async (ctx: Plugin.Context, repo: RepoRef, number: number, armID: string): Promise<boolean> =>
+/** Atomic, idempotent disarm under the per-PR lock, checked in order: an
+ * active unsubmitted arm for this `armID` is removed; an in-flight submitted
+ * arm for this `armID` is kept (`submitted`); a landed tombstone for this
+ * `armID` proves the merge already landed (`already-landed` — the arm is
+ * already gone, so there is nothing to remove and no error to report);
+ * anything else is `not-found` (stale client projection or a replacement
+ * arm this disarm must never wipe). */
+export const disarmArm = async (ctx: Plugin.Context, repo: RepoRef, number: number, armID: string): Promise<DisarmStatus> =>
   withArmLock(repo, number, async () => {
-    const value = await ctx.storage.get(armKey(repo, number))
-    if (!isArm(value) || value.armID !== armID) return false
+    const active = await ctx.storage.get(armKey(repo, number))
+    const submitted = await ctx.storage.get(submittedKey(repo, number))
+    const landed = await ctx.storage.get(landedKey(repo, number))
+    const status = disarmStatusFor({
+      activeArmID: isArm(active) ? active.armID : undefined,
+      submittedArmID: isSubmittedArm(submitted) ? submitted.armID : undefined,
+      landedArmID: isLandedArm(landed) ? landed.armID : undefined,
+      requestedArmID: armID,
+    })
+    if (status !== "removed") return status
     await ctx.storage.remove(armKey(repo, number))
     await ctx.storage.remove(requiredKey(repo, number))
-    return true
+    return status
   })
 
 export const readPolicy = async (ctx: Plugin.Context): Promise<ArmPolicy> => {

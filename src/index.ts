@@ -8,11 +8,11 @@
 import { Credential, Plugin } from "@opencode/plugin"
 import { github, RateLimitError, unavailable } from "./providers/github"
 import type { PullEntity, Ref, RepoRef, RunEntity } from "./model"
-import { jsonReady, mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKey } from "./model"
+import { mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKey } from "./model"
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
-import { Muninn } from "./rpc"
-import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, deleteLeftoversReply, fastForwardDecision, gitOutputLine, heldPlanMatches, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, rebasedLeftoverPath, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf, type HeldPlanNode } from "./local-cleanup"
+import { Muninn, type MuninnHandlers } from "./rpc"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, deleteLeftoversReply, fastForwardDecision, gitOutputLine, heldPlanMatches, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, rebasedLeftoverPath, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf, wrapRpcMethods, type HeldPlanNode } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -44,22 +44,38 @@ const ignoredStatus = async (directory: string, prefix: readonly string[] = ["-C
   (await exec("git", [...prefix, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
     .split("\n").filter((line) => line.startsWith("!!")).join("\n")
 const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false, includeIgnored = false) => {
-  if (!safeBranch(branch)) return { eligible: false, message: "local branch name is not safe to remove" }
+  // Ref-existence evidence independent of the checked-out branch: callers
+  // reconciling a lost branch deletion need to prove the ref is gone even
+  // though the base checkout is (correctly) on another branch by then.
+  // Exit 1 (documented -q "not found") proves absence; anything else
+  // inconclusive (spawn failure, timeout kill) omits the field.
+  let branchExists: boolean | undefined
+  if (safeBranch(branch)) {
+    const probe = await exec("git", ["-C", directory, "rev-parse", "--verify", "-q", `refs/heads/${branch}`], { timeout: 5_000 })
+      .then(() => true as const)
+      .catch((error: unknown) => {
+        const code = symbolicProbeExitCode(error)
+        return code === 1 ? false as const : undefined
+      })
+    branchExists = probe
+  }
+  const existsField = branchExists !== undefined ? { branchExists } : {}
+  if (!safeBranch(branch)) return { eligible: false, ...existsField, message: "local branch name is not safe to remove" }
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
-    if (current !== branch) return { eligible: false, message: "local worktree is not on the PR branch; left it intact" }
+    if (current !== branch) return { eligible: false, ...existsField, message: "local worktree is not on the PR branch; left it intact" }
     const head = (await exec("git", ["-C", directory, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
-    if (head !== expectedHeadSha) return { eligible: false, message: "local branch differs from the merged PR head; left it intact" }
+    if (head !== expectedHeadSha) return { eligible: false, ...existsField, message: "local branch differs from the merged PR head; left it intact" }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(trackedOnly)], { timeout: 5_000 })).stdout
-    if (!isCleanStatus(status)) return { eligible: false, message: "local worktree has changes; left it intact" }
+    if (!isCleanStatus(status)) return { eligible: false, ...existsField, message: "local worktree has changes; left it intact" }
     // Manual-tree removal (plain `worktree remove`) would silently delete
     // ignored files, so the pre-move gate sees them too; the removal RPC
     // re-checks immediately before deleting.
     if (includeIgnored && !isCleanStatus(await ignoredStatus(directory)))
-      return { eligible: false, message: "local worktree has ignored files; left it intact" }
-    return { eligible: true }
+      return { eligible: false, ...existsField, message: "local worktree has ignored files; left it intact" }
+    return { eligible: true, ...existsField }
   } catch (error) {
-    return { eligible: false, message: error instanceof Error ? error.message : String(error) }
+    return { eligible: false, ...existsField, message: error instanceof Error ? error.message : String(error) }
   }
 }
 const deleteLocalBranch = async (directory: string, branch: string, expectedHeadSha: string, force = false, skipHooks = true) => {
@@ -277,7 +293,35 @@ const resolveGitMetadataPath = (containingFile: string, value: string): string |
  * physical root before any linkage claim is consulted. */
 const localWorktreeInfo = async (directory: string, canonicalDirectory?: string) => {
   const root = await toplevelOf(directory).catch(() => "")
-  if (!root) return { root: null, linked: false, unavailable: true }
+  if (!root) {
+    // Distinguish proven absence from a failed probe: ONLY an ENOENT lstat
+    // on the directory itself proves it is gone (`root: null`, NOT
+    // unavailable). Every other error (permission, I/O) is unknown —
+    // absence of a pathname alone never proves a removal transaction
+    // completed (it may be mid-flight inside a holding rename).
+    let absent = false
+    try {
+      lstatSync(directory)
+    } catch (error) {
+      absent = errorCode(error) === "ENOENT"
+      if (!absent) return { root: null, linked: false, unavailable: true }
+    }
+    if (!absent) return { root: null, linked: false, unavailable: true }
+    if (!canonicalDirectory) return { root: null, linked: false }
+    // Authoritative completion evidence for a removal: the tree must also
+    // be unregistered in git (admin entry gone from `worktree list`) with
+    // no `.muninn-holding-*` sibling still holding the renamed tree.
+    // Either read failing stays unavailable.
+    try {
+      const canonicalCommonDir = await commonDirOf(canonicalDirectory)
+      if (!canonicalCommonDir) return { root: null, linked: false, unavailable: true }
+      const registered = (await listedWorktrees(canonicalCommonDir)).includes(directory)
+      const holding = readdirSync(dirname(directory)).some((name) => name.startsWith(".muninn-holding-"))
+      return { root: null, linked: false, registered, holding }
+    } catch {
+      return { root: null, linked: false, unavailable: true }
+    }
+  }
   // Git identity of this directory, computed for every caller: main when
   // its git-dir IS the common dir. Routing callers use it to override
   // host project/tree listings, which can carry stale sibling claims.
@@ -1090,15 +1134,18 @@ const fastForwardBase = async (
   worktreeDirectory?: string,
   noOverwriteIgnored = false,
 ) => {
-  if (!safeBranch(branch)) return { fastForwarded: false, message: "base branch name is invalid" }
+  if (!safeBranch(branch)) return { fastForwarded: false, outcome: "refused" as const, message: "base branch name is invalid" }
   const fetchedRef = `refs/muninn/fast-forward/${process.pid}-${randomUUID()}`
+  // Once the ff-only merge itself is dispatched a failure is unconfirmed
+  // (it may have landed); failures before that dispatch are retryable.
+  let mergeDispatched = false
   try {
     // A same-remote clone shares the forge remote but not the git store:
     // never fast-forward one clone's canonical for another clone's tree.
     if (worktreeDirectory) {
       const [commonDir, worktreeCommonDir] = await Promise.all([commonDirOf(directory), commonDirOf(worktreeDirectory)])
       if (!commonDir || commonDir !== worktreeCommonDir)
-        return { fastForwarded: false, message: "local tree is not linked to the base checkout; left it unchanged" }
+        return { fastForwarded: false, outcome: "refused" as const, message: "local tree is not linked to the base checkout; left it unchanged" }
     }
     const remotes = (await exec("git", ["-C", directory, "remote"], { timeout: 5_000 })).stdout.trim().split(/\s+/).filter(Boolean)
     const candidates = await Promise.all(
@@ -1126,22 +1173,22 @@ const fastForwardBase = async (
       }
       matchingRemote = selectCanonicalRemote(candidates, expectedRepo, canonicalByName)
     }
-    if (!matchingRemote) return { fastForwarded: false, message: "no configured remote matches the PR base repository" }
+    if (!matchingRemote) return { fastForwarded: false, outcome: "refused" as const, message: "no configured remote matches the PR base repository" }
     await exec("git", ["-C", directory, "check-ref-format", "--branch", branch], { timeout: 5_000 })
     const currentBranch = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
-    if (currentBranch !== branch) return { fastForwarded: false, message: `local checkout is not on ${branch}` }
+    if (currentBranch !== branch) return { fastForwarded: false, outcome: "refused" as const, message: `local checkout is not on ${branch}` }
     // Tracked dirt only: untracked files never block a fast-forward (`merge
     // --ff-only` below refuses safely on its own), so plan files and the like
     // must not veto the base update. Worktree removal keeps the strict check.
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", "--untracked-files=no"], { timeout: 5_000 })).stdout
-    if (status.trim()) return { fastForwarded: false, message: "local base checkout has changes" }
+    if (status.trim()) return { fastForwarded: false, outcome: "refused" as const, message: "local base checkout has changes" }
     await exec("git", ["-C", directory, "fetch", "--no-tags", matchingRemote, `refs/heads/${branch}:${fetchedRef}`], { timeout: 30_000 })
     const target = (await exec("git", ["-C", directory, "rev-parse", `${fetchedRef}^{commit}`], { timeout: 5_000 })).stdout.trim()
     const before = (await exec("git", ["-C", directory, "rev-parse", "HEAD"], { timeout: 5_000 })).stdout.trim()
     const counts = (await exec("git", ["-C", directory, "rev-list", "--left-right", "--count", `${before}...${target}`], { timeout: 5_000 }))
       .stdout.trim().split(/\s+/).map(Number)
     if (counts.length !== 2 || counts.some((count) => !Number.isInteger(count)))
-      return { fastForwarded: false, message: "could not compare local and forge base history" }
+      return { fastForwarded: false, outcome: "unknown" as const, message: "could not compare local and forge base history" }
     const decision = fastForwardDecision({
       enabled: true,
       merged: true,
@@ -1150,17 +1197,19 @@ const fastForwardBase = async (
       localOnly: counts[0]!,
       remoteOnly: counts[1]!,
     })
-    if (!decision.advance) return { fastForwarded: false, message: decision.message }
+    if (!decision.advance)
+      return { fastForwarded: false, outcome: counts[1] === 0 ? "already-current" as const : "refused" as const, message: decision.message }
 
     const recheckBranch = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
     const recheckStatus = (await exec("git", ["-C", directory, "status", "--porcelain", "--untracked-files=no"], { timeout: 5_000 })).stdout
     const recheckHead = (await exec("git", ["-C", directory, "rev-parse", "HEAD"], { timeout: 5_000 })).stdout.trim()
     if (recheckBranch !== branch || recheckStatus.trim() || recheckHead !== before)
-      return { fastForwarded: false, message: "local base changed during fetch; left it unchanged" }
+      return { fastForwarded: false, outcome: "retryable" as const, message: "local base changed during fetch; left it unchanged" }
+    mergeDispatched = true
     await exec("git", ["-C", directory, "merge", "--ff-only", ...(noOverwriteIgnored ? ["--no-overwrite-ignore"] : []), target], { timeout: 10_000 })
-    return { fastForwarded: true }
+    return { fastForwarded: true, outcome: "fast-forwarded" as const }
   } catch (error) {
-    return { fastForwarded: false, message: error instanceof Error ? error.message : String(error) }
+    return { fastForwarded: false, outcome: mergeDispatched ? "unknown" as const : "retryable" as const, message: error instanceof Error ? error.message : String(error) }
   } finally {
     await exec("git", ["-C", directory, "update-ref", "-d", fetchedRef], { timeout: 5_000 }).catch(() => undefined)
   }
@@ -1207,7 +1256,7 @@ export default Plugin.define({
     const scheduler = createArmedScheduler(ctx, github, () => github.auth(ctx))
     scheduler.start()
 
-    await ctx.rpc.register(Muninn, {
+    const handlers: MuninnHandlers = {
       repo: async (input) => traced(input.trace, "repo", async () => {
         const remote = await readRemote(input.directory)
         if (!remote) return { provider: null, repo: null, authenticated: false, headSha: null, merge: null }
@@ -1265,10 +1314,11 @@ export default Plugin.define({
         )
         const error = results.map((result) => result.error).find((candidate) => candidate !== undefined)
         const quotaUnavailable = results.find((result) => result.unavailable !== undefined)?.unavailable
+        // The registration wrapper strips any `undefined` keys/elements at
+        // the boundary; entity shaping here stays plain.
         return {
-          entities: results.flatMap((result) => result.entities).map(jsonReady),
-          unresolved: results.flatMap((result) => result.unresolved).map(jsonReady),
-          // Omit the key when absent: the RPC encoder rejects `undefined` values.
+          entities: results.flatMap((result) => result.entities),
+          unresolved: results.flatMap((result) => result.unresolved),
           ...(error !== undefined ? { error } : {}),
           ...(quotaUnavailable !== undefined ? { unavailable: quotaUnavailable } : {}),
         }
@@ -1283,10 +1333,9 @@ export default Plugin.define({
             console.warn("[muninn] branchRuns failed", cause)
             return { runs: [], prs: [] }
           })
-        // Entity-carrying like hydrate: the strict-JSON boundary applies here too.
         return {
-          runs: result.runs.map((run) => jsonReady(run)),
-          prs: result.prs.map((pull) => jsonReady(pull)),
+          runs: result.runs,
+          prs: result.prs,
           ...(result.unavailable !== undefined ? { unavailable: result.unavailable } : {}),
         }
       }),
@@ -1324,7 +1373,7 @@ export default Plugin.define({
           }
         })
       },
-      disarm: async (input) => ({ removed: await disarmArm(ctx, input.repo, input.number, input.armID) }),
+      disarm: async (input) => ({ status: await disarmArm(ctx, input.repo, input.number, input.armID) }),
       gatePolicy: async () => {
         const policy = await readPolicy(ctx)
         return {
@@ -1657,7 +1706,8 @@ export default Plugin.define({
             return { status, canonical: id, message: `Empty uses the provider default (${id}).` }
         }
       },
-    })
+    }
+    await ctx.rpc.register(Muninn, wrapRpcMethods(handlers))
 
     return () => {
       scheduler.stop()

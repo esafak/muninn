@@ -10,8 +10,9 @@ import { mergeEvidenceSufficient, mergeReadyEvidence } from "./model"
 import {
   commitArmRequirements,
   commitArmRequirementsLocked,
-  disarmArm,
-  recordLandedArm,
+  markArmSubmittedLocked,
+  settleArmSubmission,
+  settleArmSubmissionLocked,
   hasPolicy,
   needsRequirementRepair,
   withArmLock,
@@ -22,6 +23,7 @@ import {
   readRequiredRuns,
   type ArmRecord,
 } from "./armed-store"
+import { armSubmissionOutcome, pollSubmissionOutcome } from "./local-cleanup"
 import { coordinateMerge } from "./merge-coordinator"
 import type { SourceProvider, Auth, MergeResult, UnavailableResult } from "./providers/types"
 import { withTelemetry } from "./telemetry"
@@ -44,18 +46,6 @@ interface Discovery {
   complete: boolean
   unavailable?: UnavailableResult
 }
-
-/** Attribution for landed evidence: only a COMPLETED merge of our own
- * retained submission counts. Queue admission (enqueued) is not a
- * landing — the entry may be removed and the PR merged otherwise,
- * which a stale tombstone would then wrongly authorize — and
- * alreadyHandled proves only that someone merged it. */
-export const pollOutcomeAttributable = (result: MergeResult): boolean => result.merged
-
-/** A direct submit outcome attributes only when it is a completed merge
- * carrying this dispatch's attempt identity. */
-export const submitOutcomeAttributable = (result: MergeResult, attemptId: string): boolean =>
-  result.merged && result.attemptId === attemptId
 
 /** Stable attempt identity for one arm at one head: resumed ticks must
  * present the SAME attempt identity as the original submission or the
@@ -123,20 +113,23 @@ export const createArmedScheduler = (
           deferredUntil.set(dkey, result.unavailable.retryAfter + 1_000)
           return
         }
-        // Enqueued hands the PR to the forge's merge queue, which owns the
-        // outcome now; retrying would only re-report the same queue entry.
-        if (result.merged || result.alreadyHandled || result.enqueued) {
-          // Landed evidence only for outcomes attributable to THIS arm's
-          // own submission: a known (our retained UUID) poll outcome.
-          // alreadyHandled and external observations prove a merge
-          // happened, not that this arm did it — recording them could
-          // authorize the wrong session's quarantine grant.
-          if (known && pollOutcomeAttributable(result))
-            await recordLandedArm(ctx, arm).catch(() => undefined)
-          await disarmArm(ctx, arm.repo, arm.number, arm.armID).catch(() => false)
+        // Settle every terminal poll outcome under the per-PR lock so the
+        // exact arm's submission marker can never stay `submitted` after
+        // the request finished: only a known (our retained UUID) completed
+        // merge writes the landed tombstone — alreadyHandled/external
+        // observations and queue admission settle without one, and a
+        // terminal failure/disappearance clears the marker while keeping
+        // the arm for a fresh retry. Still-pending polls keep the marker
+        // and defer; thrown/unavailable polls above already deferred as
+        // transient evidence that proves nothing about the request.
+        const outcome = pollSubmissionOutcome(result, known)
+        if (outcome === "submitted") {
+          deferredUntil.set(dkey, Date.now() + TICK_MS)
           return
         }
-        deferredUntil.set(dkey, Date.now() + TICK_MS)
+        await settleArmSubmission(ctx, arm, outcome).catch(() => undefined)
+        if (outcome === "failed") deferredUntil.set(dkey, Date.now() + TICK_MS)
+        return
       } catch (error) {
         if (!disposed) {
           console.warn("[muninn] armed scheduler result poll failed", { key, error })
@@ -203,6 +196,7 @@ export const createArmedScheduler = (
             // returned attempt identity matches ours is polled; anything
             // else (attemptGone, external, mismatch) falls through to the
             // plain disarm with no evidence recorded.
+            let probeOutcome: "landed" | "unattributed" = "unattributed"
             if (pull.state === "merged") {
               const attemptId = armDispatchAttemptId(arm.armID, pull.headSha)
               if (source.retainedAttempt?.(arm.repo, arm.number, attemptId, pull.headSha)) {
@@ -219,9 +213,16 @@ export const createArmedScheduler = (
                   launchPoll(arm, pull.headSha, resumed.uuid, resumed.external !== true)
                   continue
                 }
+                // A resumed completed merge carrying this attempt identity
+                // is attributable; anything else falling through is a plain
+                // observation and settles without a tombstone below.
+                if (resumed.merged && resumed.attemptId === attemptId) probeOutcome = "landed"
               }
             }
-            await disarmArm(ctx, arm.repo, arm.number, arm.armID)
+            // Observation settles the exact arm (marker cleared, matching
+            // arm removed, tombstone only for the attributable resume
+            // above) so a submitted marker can never strand the arm.
+            await settleArmSubmission(ctx, arm, probeOutcome)
             continue
           }
 
@@ -289,11 +290,25 @@ export const createArmedScheduler = (
             // ever inferred for an arm — a submission that would also merge
             // PRs below this one in its stack fails closed here and waits
             // for a manual, scope-confirmed merge instead.
-            return coordinateMerge(
+            const submitted = await coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
               () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId }),
             )
+            // Submission evidence is recorded/settled BEFORE the arm lock
+            // releases: a pending owned request marks this exact arm
+            // submitted; every other outcome settles its marker here
+            // (landed tombstone for this attempt's completed merge, plain
+            // arm removal for queue admission/unattributed completions,
+            // marker-only clear for failures that keep the arm). A quota
+            // result proves nothing about the forge request, so the marker
+            // is left untouched for the deferred retry to resolve.
+            if (!("unavailable" in submitted && submitted.unavailable)) {
+              const outcome = armSubmissionOutcome(submitted, dispatchAttemptId)
+              if (outcome === "submitted") await markArmSubmittedLocked(ctx, arm)
+              else await settleArmSubmissionLocked(ctx, arm, outcome)
+            }
+            return submitted
           }))
           if ("unavailable" in result && result.unavailable) {
             deferredUntil.set(dkey, result.unavailable.retryAfter + 1_000)
@@ -302,13 +317,10 @@ export const createArmedScheduler = (
           // Enqueued hands the PR to the forge's merge queue, which owns the
           // outcome now; retrying would only re-report the same queue entry.
           if (result.merged || result.alreadyHandled || result.enqueued) {
-            // Only a terminal outcome carrying THIS dispatch's attempt
-            // identity attributes the landing to this arm. alreadyHandled
-            // (coordinator dedupe / merged-before-request) and external
-            // queue entries are observations, never attribution.
-            if (submitOutcomeAttributable(result, dispatchAttemptId))
-              await recordLandedArm(ctx, arm).catch(() => undefined)
-            await disarmArm(ctx, arm.repo, arm.number, arm.armID)
+            // Already settled under the arm lock at dispatch (tombstone
+            // only for this attempt's completed merge; queue admission and
+            // unattributed completions settled without one). Retry would
+            // only re-report the same terminal entry.
             continue
           }
           if (result.stackConsentRequired) {

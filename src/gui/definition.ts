@@ -235,6 +235,36 @@ export const definition = Plugin.define({
              * anything, even on a clean tree. Cleared on confirmation or
              * by a verified arm-time write. */
             confirmationRequired: Schema.optional(Schema.Boolean),
+            /** Unified cleanup-attempt step (local-cleanup.ts CleanupStep):
+             * persisted across reloads together with `dispatchedStep`,
+             * `baseDirectory`, and `retryAt` — never deletion consent.
+             * All attempt fields are optional so pre-redesign records
+             * decode unchanged (legacy decode is tested). */
+            step: Schema.optional(Schema.Literals(["list-leftovers", "prompt-user", "delete-leftovers", "move-session", "switch-base", "fast-forward-base", "remove-worktree", "delete-branch", "settle"])),
+            dispatchedStep: Schema.optional(Schema.Literals(["list-leftovers", "prompt-user", "delete-leftovers", "move-session", "switch-base", "fast-forward-base", "remove-worktree", "delete-branch", "settle"])),
+            outcome: Schema.optional(Schema.Literals(["deleted", "failed", "deferred", "declined", "busy-suppressed", "ff-retry", "unconfirmed"])),
+            checkout: Schema.optional(Schema.Literals(["linked", "canonical"])),
+            trigger: Schema.optional(Schema.Literals(["manual-merge", "explicit-action", "observed-merge"])),
+            baseDirectory: Schema.optional(Schema.String),
+            rootDirectory: Schema.optional(Schema.String),
+            physicalRoot: Schema.optional(Schema.String),
+            retryAt: Schema.optional(Schema.Number),
+            moved: Schema.optional(Schema.Boolean),
+            removed: Schema.optional(Schema.Boolean),
+            branchDeleted: Schema.optional(Schema.Boolean),
+            branchDeleteAttempted: Schema.optional(Schema.Boolean),
+            ffOnly: Schema.optional(Schema.Boolean),
+            ffOutcome: Schema.optional(Schema.Literals(["fast-forwarded", "already-current", "retryable", "refused", "unknown"])),
+            promptKind: Schema.optional(Schema.Literals(["leftovers", "occupancy", "confirmation"])),
+            consentedManifestKey: Schema.optional(Schema.String),
+            consentedOccupants: Schema.optional(Schema.Array(Schema.String)),
+            promptBusySuppressedFor: Schema.optional(Schema.String),
+            leftoversDeletedPaths: Schema.optional(Schema.Array(Schema.String)),
+            leftoverRemaining: Schema.optional(Schema.String),
+            removalHolding: Schema.optional(Schema.String),
+            leftoversChanged: Schema.optional(Schema.Boolean),
+            durableDecline: Schema.optional(Schema.Boolean),
+            failureMessage: Schema.optional(Schema.String),
             at: Schema.Number,
           }),
         ),
