@@ -319,7 +319,7 @@ describe("worktreeOccupancyDecision", () => {
 
   test("archived idle sessions are closed history; archived busy or timing-unknown sessions stay protective", () => {
     const origin = { id: "origin", directory: "/tree" }
-    const archivedIdle = { id: "arch", directory: "/tree/old", outcome: "succeeded" as const, time: { busy: 10, idle: 20, archived: 30 } }
+    const archivedIdle = { id: "arch", directory: "/tree/old", time: { busy: 10, idle: 20, archived: 30 } }
     expect(worktreeOccupancyDecision([origin, archivedIdle], "origin", "/tree", false)).toEqual({ safe: true })
     expect(worktreeOccupancyDecision([origin, { ...archivedIdle, time: { idle: 20, archived: 30 } }], "origin", "/tree", false)).toEqual({ safe: true })
     expect(worktreeOccupancyDecision([origin, { ...archivedIdle, time: { busy: 30, idle: 20, archived: 25 } }], "origin", "/tree", false)).toEqual({
