@@ -317,6 +317,26 @@ describe("worktreeOccupancyDecision", () => {
       ], "origin", "/tree", false)).toEqual({ safe: true })
   })
 
+  test("archived idle sessions are closed history; archived busy or timing-unknown sessions stay protective", () => {
+    const origin = { id: "origin", directory: "/tree" }
+    const archivedIdle = { id: "arch", directory: "/tree/old", outcome: "succeeded" as const, time: { busy: 10, idle: 20, archived: 30 } }
+    expect(worktreeOccupancyDecision([origin, archivedIdle], "origin", "/tree", false)).toEqual({ safe: true })
+    expect(worktreeOccupancyDecision([origin, { ...archivedIdle, time: { idle: 20, archived: 30 } }], "origin", "/tree", false)).toEqual({ safe: true })
+    expect(worktreeOccupancyDecision([origin, { ...archivedIdle, time: { busy: 30, idle: 20, archived: 25 } }], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "another session uses the worktree; left it intact",
+      otherSessionIDs: ["arch"],
+    })
+    expect(worktreeOccupancyDecision([origin, { id: "arch", directory: "/tree/old", time: { archived: 30 } }], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "another session uses the worktree; left it intact",
+      otherSessionIDs: ["arch"],
+    })
+    // The base decision still sees an archived origin as the sole occupant;
+    // rejecting archived origins is the prompt-override layer's job.
+    expect(worktreeOccupancyDecision([{ id: "origin", directory: "/tree", time: { busy: 10, idle: 20, archived: 30 } }], "origin", "/tree", false)).toEqual({ safe: true })
+  })
+
   test("keeps missing lifecycle data and active or independent sessions protective", () => {
     const child = { id: "child", parentID: "origin", directory: "/tree/child" }
     const cases = [
@@ -324,7 +344,8 @@ describe("worktreeOccupancyDecision", () => {
       { ...child, outcome: "succeeded" as const, time: { busy: 10 } },
       { ...child, outcome: "succeeded" as const, time: { idle: 10 } },
       { ...child, outcome: "succeeded" as const, time: { busy: 11, idle: 10 } },
-      { ...child, time: { busy: 10, idle: 10, archived: 12 } },
+      // Archived without outcome but idle-observed is closed history, not
+      // protective — covered by the archived test above.
       { id: "independent", directory: "/tree/child", outcome: "succeeded" as const, time: { busy: 10, idle: 10 } },
     ]
     for (const session of cases)
@@ -826,6 +847,32 @@ describe("leftoverCleanupOccupancyDecision", () => {
       { id: "origin", directory: "/tree", time: busy },
       { id: "other", directory: "/tree", time: idle },
     ], "origin", "/tree", true)).toEqual({ safe: true, otherSessions: true, otherSessionIDs: ["other"] })
+  })
+
+  test("archived idle sessions are closed history; archived busy or timing-unknown sessions stay protective", () => {
+    const archivedIdle = { id: "arch", directory: "/tree/old", time: { busy: 10, idle: 20, archived: 30 } }
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: idle },
+      archivedIdle,
+    ], "origin", "/tree", false)).toEqual({ safe: true, otherSessions: false, otherSessionIDs: [] })
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: idle },
+      { ...archivedIdle, time: { busy: 30, idle: 20, archived: 25 } },
+    ], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "another session is active in the worktree; left it intact",
+      otherSessions: true,
+      otherSessionIDs: ["arch"],
+    })
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: idle },
+      { id: "arch", directory: "/tree/old", time: { archived: 30 } },
+    ], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "another session is active in the worktree; left it intact",
+      otherSessions: true,
+      otherSessionIDs: ["arch"],
+    })
   })
 })
 
