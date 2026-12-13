@@ -109,8 +109,19 @@ export const decorateLeftoversChanged = <T extends CleanupFlowOutcome & { messag
 ): T => {
   if (result.deleted) return result
   if (!evidence.mutated && !result.leftoversChanged) return result
-  const note = evidence.deletedPaths.length ? `Leftover files already deleted (${evidence.deletedPaths.join(", ")}); branch kept. ` : ""
-  return { ...result, leftoversChanged: true, ...(note ? { message: `${note}${result.message ?? ""}` } : {}) }
+  // Report only what the evidence verifies: confirmed deletions are named,
+  // the actual blocker text is preserved with any "left it intact" claim
+  // stripped (false once files were deleted/moved), and nothing is claimed
+  // about the branch/worktree outcome — branch deletion may already have
+  // been dispatched with an unconfirmed result.
+  const note = evidence.deletedPaths.length ? `Leftover files already deleted (${evidence.deletedPaths.join(", ")}).` : ""
+  const blocker = (result.message ?? "")
+    .replace(/;?\s*(?:(?:tree and branch|old worktree|worktree|checkout and branch|tree|branch)\s+)?left (?:it )?intact:?/gi, (match) => match.includes(":") ? ": " : "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/;\s*$/, "")
+    .trim()
+  const message = [note, blocker].filter(Boolean).join(" ")
+  return { ...result, leftoversChanged: true, ...(message ? { message } : {}) }
 }
 
 export interface CleanupLedgerEntry {

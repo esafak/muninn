@@ -828,12 +828,18 @@ describe("autoCleanupSpendsAttempt", () => {
 
 describe("decorateLeftoversChanged", () => {
   const refusal: CleanupFlowOutcome & { message: string } = { deleted: false, attempted: false, moved: false, message: "local worktree has leftover files; left it intact" }
-  test("a successful leaf deletion followed by a pre-move refusal is reported as mutated, naming the deleted files", () => {
+  test("a successful leaf deletion followed by a pre-move refusal is reported as mutated, naming the deleted files without unverified intact/branch claims", () => {
     const decorated = decorateLeftoversChanged(refusal, { mutated: true, deletedPaths: ["dist/app.js"] })
     expect(decorated.leftoversChanged).toBe(true)
-    expect(decorated.message).toContain("Leftover files already deleted (dist/app.js); branch kept.")
-    expect(decorated.message).toContain("left it intact")
+    expect(decorated.message).toContain("Leftover files already deleted (dist/app.js).")
+    expect(decorated.message).toContain("local worktree has leftover files")
+    expect(decorated.message).not.toContain("left it intact")
+    expect(decorated.message).not.toContain("branch kept")
     expect(autoCleanupSpendsAttempt(decorated)).toBe(true)
+  })
+  test("a missing blocker message returns the deletion note by itself, without trailing whitespace", () => {
+    const silent: CleanupFlowOutcome & { message?: string } = { deleted: false, attempted: false, moved: false }
+    expect(decorateLeftoversChanged(silent, { mutated: true, deletedPaths: ["x.txt"] }).message).toBe("Leftover files already deleted (x.txt).")
   })
   test("a later no-op refusal does not clear earlier mutation evidence", () => {
     const already = { ...refusal, leftoversChanged: true }
@@ -844,10 +850,12 @@ describe("decorateLeftoversChanged", () => {
     expect(decorated).toEqual(refusal)
     expect(autoCleanupSpendsAttempt(decorated)).toBe(false)
   })
-  test("conservative unknown-result evidence spends without claiming confirmed deletions", () => {
+  test("conservative unknown-result evidence spends without claiming confirmed deletions or an intact tree", () => {
     const decorated = decorateLeftoversChanged(refusal, { mutated: true, deletedPaths: [] })
     expect(decorated.leftoversChanged).toBe(true)
-    expect(decorated.message).toBe(refusal.message)
+    expect(decorated.message).not.toContain("already deleted")
+    expect(decorated.message).not.toContain("left it intact")
+    expect(decorated.message).toContain("local worktree has leftover files")
   })
   test("successful cleanups are never decorated", () => {
     const done = { deleted: true, attempted: true, moved: true, message: "local tree and branch deleted" }
