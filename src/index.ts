@@ -20,7 +20,7 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
 import { chmod, mkdir, readdir, rename, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
@@ -32,6 +32,8 @@ import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readPolicy, readPoli
 
 const exec = promisify(execFile)
 const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.startsWith("-") && !branch.includes("..")
+const errorCode = (error: unknown): string =>
+  error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code ?? "") : ""
 /** Ignored-file rows (`!!`) for the removal gates. `--untracked-files=normal`
  * overrides a repo config of status.showUntrackedFiles=no (which would hide
  * ignored files entirely) while keeping ignored directories collapsed to a
@@ -312,7 +314,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const adminPhysical = resolveOnePath(gitDir)
     if (!worktreesRoot || !adminPhysical || dirname(adminPhysical) !== worktreesRoot)
       return { removed: false, message: "worktree admin directory could not be verified; left intact" }
-    const originalBacklink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
+    const originalBacklinkBytes = readFileSync(join(gitDir, "gitdir"), "utf8")
+    const originalBacklink = originalBacklinkBytes.trim()
     if (resolveGitMetadataPath(join(gitDir, "gitdir"), originalBacklink) !== resolveOnePath(join(toplevel, ".git")))
       return { removed: false, message: "worktree admin backlink does not match this checkout; left intact" }
     // The pointer is bound pre-rename too (regular file, resolves to the
@@ -333,17 +336,24 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     // the held-tree Git checks and again immediately before the admin move.
     let adminIdentity: { dev: number; ino: number }
     try {
-      const adminStat = statSync(gitDir)
+      const adminStat = lstatSync(gitDir)
+      if (!adminStat.isDirectory())
+        return { removed: false, message: "worktree admin directory could not be verified; left intact" }
       adminIdentity = { dev: adminStat.dev, ino: adminStat.ino }
     } catch {
       return { removed: false, message: "worktree admin directory could not be verified; left intact" }
     }
+    // Post-move verification compares identity, not resolved paths: the
+    // backlink target (original tree) no longer exists once held, so path
+    // resolution through it would always fail — raw backlink bytes captured
+    // pre-rename must instead match exactly, alongside dev/ino equality and
+    // a real directory (never a symlink to the same inode).
     const verifyAdminEntry = (): boolean => {
       try {
-        const current = statSync(gitDir)
+        const current = lstatSync(gitDir)
+        if (!current.isDirectory()) return false
         if (current.dev !== adminIdentity.dev || current.ino !== adminIdentity.ino) return false
-        const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
-        return resolveGitMetadataPath(join(gitDir, "gitdir"), backlink) === resolveOnePath(join(toplevel, ".git"))
+        return readFileSync(join(gitDir, "gitdir"), "utf8") === originalBacklinkBytes
       } catch {
         return false
       }
@@ -590,7 +600,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
           stat = lstatSync(cursor)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
-          if (!detail.includes("ENOENT"))
+          if (errorCode(error) !== "ENOENT")
             return fail(`leftover path ${path} could not be inspected; kept: ${detail}`)
           missing = true
           break
@@ -657,7 +667,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
           ancestorStat = lstatSync(ancestor)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
-          if (!detail.includes("ENOENT"))
+          if (errorCode(error) !== "ENOENT")
             return fail(`leftover path ${path} could not be inspected; kept: ${detail}`)
           ancestorGone = true
           break
@@ -671,7 +681,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
         movedAny = true
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
-        if (detail.includes("ENOENT")) continue
+        if (errorCode(error) === "ENOENT") continue
         return fail(`leftover files could not be moved to quarantine: ${detail}`)
       }
     }
