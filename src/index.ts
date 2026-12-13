@@ -314,8 +314,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const adminPhysical = resolveOnePath(gitDir)
     if (!worktreesRoot || !adminPhysical || dirname(adminPhysical) !== worktreesRoot)
       return { removed: false, message: "worktree admin directory could not be verified; left intact" }
-    const originalBacklinkBytes = readFileSync(join(gitDir, "gitdir"), "utf8")
-    const originalBacklink = originalBacklinkBytes.trim()
+    const originalBacklinkBuffer = readFileSync(join(gitDir, "gitdir"))
+    const originalBacklink = originalBacklinkBuffer.toString("utf8").trim()
     if (resolveGitMetadataPath(join(gitDir, "gitdir"), originalBacklink) !== resolveOnePath(join(toplevel, ".git")))
       return { removed: false, message: "worktree admin backlink does not match this checkout; left intact" }
     // The pointer is bound pre-rename too (regular file, resolves to the
@@ -324,8 +324,9 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     // against the moved tree is ever needed.
     if (!lstatSync(join(toplevel, ".git")).isFile())
       return { removed: false, message: "worktree .git is not a regular file; left intact" }
-    const originalPointerBytes = readFileSync(join(toplevel, ".git"), "utf8")
-    const originalPointer = originalPointerBytes.trim().startsWith("gitdir: ") ? originalPointerBytes.trim().slice("gitdir: ".length).trim() : ""
+    const originalPointerBuffer = readFileSync(join(toplevel, ".git"))
+    const originalPointerText = originalPointerBuffer.toString("utf8")
+    const originalPointer = originalPointerText.trim().startsWith("gitdir: ") ? originalPointerText.trim().slice("gitdir: ".length).trim() : ""
     if (!originalPointer || resolveGitMetadataPath(join(toplevel, ".git"), originalPointer) !== resolveOnePath(gitDir))
       return { removed: false, message: "worktree .git pointer does not match the verified admin entry; left intact" }
     // Capture the admin entry's filesystem identity now: while the tree is
@@ -353,7 +354,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
         const current = lstatSync(gitDir)
         if (!current.isDirectory()) return false
         if (current.dev !== adminIdentity.dev || current.ino !== adminIdentity.ino) return false
-        return readFileSync(join(gitDir, "gitdir"), "utf8") === originalBacklinkBytes
+        return readFileSync(join(gitDir, "gitdir")).equals(originalBacklinkBuffer)
       } catch {
         return false
       }
@@ -409,7 +410,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       // runs with explicit --git-dir/--work-tree so no metadata is touched.
       if (!lstatSync(join(held, ".git")).isFile())
         throw new Error("worktree .git is not a regular file; left intact")
-      if (readFileSync(join(held, ".git"), "utf8") !== originalPointerBytes)
+      if (!readFileSync(join(held, ".git")).equals(originalPointerBuffer))
         throw new Error("worktree .git changed during removal; left intact")
       if (!verifyAdminEntry())
         throw new Error("worktree admin entry changed during removal; left intact")
