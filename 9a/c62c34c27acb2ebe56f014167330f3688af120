@@ -1,0 +1,16 @@
+src/gui/window.tsx
+  h_ea91e2db23540f 1762,2954-2955,3013-3017,3034,3067,3072,3317,3345
+src/index.ts
+  h_ea91e2db23540f 41-42,164-187,195,210-218,223-235,314-326,328,330,332,354,367-372,375-377,387,398,400-404,506-507,518,571,583-594,603,605-611,614-635,637,644,646
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "9ac62c34c27acb2ebe56f014167330f3688af120",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
