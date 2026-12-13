@@ -331,15 +331,17 @@ const localWorktreeInfo = async (directory: string, canonicalDirectory?: string)
 /** Collect a held tree's nodes bottom-up (children before their directory),
  * never following symlinks and never descending across a filesystem
  * boundary (a nested mount is outside the verified scope). */
-const collectHeldTree = (target: string, rootDev?: number): HeldPlanNode[] => {
+const collectHeldTree = (target: string, rootDev?: number, out: HeldPlanNode[] = []): HeldPlanNode[] => {
   const stat = lstatSync(target)
   if (rootDev !== undefined && stat.dev !== rootDev)
     throw new Error(`held path ${target} crosses a filesystem mount; left held`)
-  if (!stat.isDirectory()) return [{ target, directory: false, dev: stat.dev, ino: stat.ino }]
-  const nodes: HeldPlanNode[] = []
-  for (const name of readdirSync(target)) nodes.push(...collectHeldTree(join(target, name), rootDev ?? stat.dev))
-  nodes.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
-  return nodes
+  if (!stat.isDirectory()) {
+    out.push({ target, directory: false, dev: stat.dev, ino: stat.ino })
+    return out
+  }
+  for (const name of readdirSync(target)) collectHeldTree(join(target, name), rootDev ?? stat.dev, out)
+  out.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
+  return out
 }
 
 /** Whether a collected held node still matches its captured identity. */
@@ -694,13 +696,19 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
   let deleteStagingRoot = ""
   const deletedPaths: string[] = []
   let removedInEntry: string[] = []
+  let removedInEntryCount = 0
   let deleteStagingRootIdentity: { dev: number; ino: number } | undefined
   // Partial deletions are reported explicitly on every failure path
   // (including the outer catch): completed entries and nodes removed
   // within the current entry are named, never silently implied.
+  // Partial-deletion evidence is bounded: completed top-level entries are
+  // exact, the incomplete entry contributes its first 8 removed paths as
+  // a sample plus a count. A huge folder tree failing partway must not
+  // produce a multi-megabyte RPC reply or store record.
   const partialNote = (): string => {
-    const all = [...deletedPaths, ...removedInEntry]
-    return all.length ? `Deleted already: ${all.join(", ")}. ` : ""
+    const sample = [...deletedPaths, ...removedInEntry]
+    const total = deletedPaths.length + removedInEntryCount
+    return total ? `Deleted already: ${sample.join(", ")}${total > sample.length ? ` (+${total - sample.length} more)` : ""}. ` : ""
   }
   let deleteStagingCreated = false
   try {
@@ -744,9 +752,12 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     type PlanNode = { target: string; directory: boolean; dev: number; ino: number }
     const planManifest = (plan: readonly PlanNode[]): string =>
       createHash("sha256").update(leftoverManifestEncoding(plan.map((node) => ({ path: relative(root, node.target).split(sep).join("/"), directory: node.directory })))).digest("hex")
-    const collect = async (target: string, displayPath: string, rootDev?: number): Promise<PlanNode[]> => {
+    const collect = async (target: string, displayPath: string, rootDev?: number, out: PlanNode[] = []): Promise<PlanNode[]> => {
       const stat = lstatSync(target)
-      if (!stat.isDirectory()) return [{ target, directory: false, dev: stat.dev, ino: stat.ino }]
+      if (!stat.isDirectory()) {
+        out.push({ target, directory: false, dev: stat.dev, ino: stat.ino })
+        return out
+      }
       // Never descend across a filesystem boundary: a nested mount inside
       // the confirmed scope would put outside files in the disposal plan.
       if (rootDev !== undefined && stat.dev !== rootDev)
@@ -754,11 +765,10 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       const names = await readdir(target)
       if (names.includes(".git") || (names.includes("HEAD") && names.includes("objects") && names.includes("refs")))
         throw new Error(`leftover path ${displayPath} contains a repository; kept`)
-      const plan: PlanNode[] = []
       for (const name of names)
-        plan.push(...await collect(join(target, name), displayPath, rootDev ?? stat.dev))
-      plan.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
-      return plan
+        await collect(join(target, name), displayPath, rootDev ?? stat.dev, out)
+      out.push({ target, directory: true, dev: stat.dev, ino: stat.ino })
+      return out
     }
     for (const entry of entries) {
       const path = entry.path
@@ -869,6 +879,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
       }
       removedInEntry = []
+      removedInEntryCount = 0
       try {
         await rename(target, staged)
       } catch (error) {
@@ -972,8 +983,8 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           if (node.directory) await rmdir(node.target)
           else await unlink(node.target)
           nodeRemoved = true
-          const rel = relative(staged, node.target).split(sep).join("/")
-          removedInEntry.push(rebasedLeftoverPath(path, rel))
+          removedInEntryCount++
+          if (removedInEntry.length < 8) removedInEntry.push(rebasedLeftoverPath(path, relative(staged, node.target).split(sep).join("/")))
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           if (errorCode(error) === "ENOENT") continue
@@ -987,6 +998,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       if (nodeRemoved) {
         deletedPaths.push(path)
         removedInEntry = []
+      removedInEntryCount = 0
       }
       // The staging root itself stays private (0o700) for the whole batch
       // and is removed once at the end — never recreated with default

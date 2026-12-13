@@ -2341,6 +2341,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * modals — automatic prompts are suppressed (needsConfirmation backoff)
    * until idle is observed, regardless of elapsed time since the dialog. */
   const lastCleanupPromptAt = new Map<string, number>()
+  /** Accepted leftover-Delete prompts per PR+head+origin session+worktree+
+   * listed-manifest identity: repeat automatic prompts for the SAME
+   * warning are suppressed while the origin stays busy (the first warning
+   * and every manual prompt always show). Marked on acceptance, not on
+   * display, so a dismissed automatic dialog falls into normal backoff. */
+  const lastLeftoverPromptAt = new Map<string, number>()
   /** Records an automatic cleanup outcome (blocked, awaiting confirmation,
    * or a setup failure) unless it already is the latest cleanup outcome for
    * the PR, so retries of a retryable block do not flood the bounded ledger
@@ -3730,9 +3736,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // evidence — suppress fail-closed but keep the evidence-failure
           // settlement, never the silent busy refund).
           type PromptSuppression = "clear" | "busy" | "unknown"
-          const promptSuppression = async (): Promise<PromptSuppression> => {
+          const promptSuppression = async (history: Map<string, number> = lastCleanupPromptAt, key: string = promptKey): Promise<PromptSuppression> => {
             if (!explicit?.automatic) return "clear"
-            if (!lastCleanupPromptAt.has(promptKey)) return "clear"
+            if (!history.has(key)) return "clear"
             const sessions = await sessionsAtWorktree(root, { fresh: true }).catch(() => undefined)
             const originEntry = sessions?.find((candidate) => candidate.id === origin.sessionID)
             if (!originEntry) return "unknown"
@@ -3816,7 +3822,32 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // rechecks (exact listing, guards, occupancy) in between. No
           // path is ever quarantined/archived instead of deleted, and
           // nothing is deleted unattended.
-          markPromptShown()
+          // Repeat-only suppression: scoped to this exact warning (same
+          // PR+head, origin session, worktree, and listed manifests) and
+          // marked only on acceptance below. First automatic warnings and
+          // every manual prompt skip the lookup entirely ("clear" with no
+          // session read); a matching repeat while the origin is busy
+          // silently refunds, unknown evidence takes normal backoff —
+          // neither re-opens a modal the user already answered into a
+          // busy wait that timed out.
+          const leftoverKey = `${promptKey}@${origin.sessionID}@${rootPhysical}@${listed.entries.map((entry) => entry.manifest ?? "").join(",")}`
+          const leftoverSuppression = await promptSuppression(lastLeftoverPromptAt, leftoverKey)
+          if (leftoverSuppression === "busy")
+            return failLeftover(`${args.blocker}; cleanup deferred while the session is busy, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true, busySuppressed: true })
+          if (leftoverSuppression === "unknown")
+            return failLeftover(`${args.blocker}; leftover files were kept because session state could not be verified, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, { needsConfirmation: true })
+          // Synchronous identity/consent recheck immediately before the
+          // dialog (no async lookup): the listing above can take seconds
+          // on large trees, during which the session may have switched
+          // or consent been withdrawn — never pop this modal in an
+          // unrelated session. Manual pre-move flows also compare the
+          // live directory (post-move the old directory is legitimately gone).
+          if (!cleanupSessionMatches(origin.sessionID, session()?.id))
+            return failLeftover(`${args.blocker}; active session changed during cleanup; left it intact`)
+          if (args.phase === "pre" && session()?.directory !== (explicit?.directory ?? origin.directory))
+            return failLeftover(`${args.blocker}; session moved during cleanup; left it intact`)
+          if (explicit?.guardConsent && !explicit.guardConsent(args.phase))
+            return failLeftover(`${args.blocker}; cleanup consent or session state changed; left it intact`)
           const ok = await ctx.dialogs.confirm({
             title: `Dirty worktree for PR #${pull.number}`,
             description: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete permanently removes every listed path, files and folders alike. Then the worktree is removed and the local branch ${pull.headBranch} deleted. Tracked files are never touched. Deletion cannot be undone.`,
@@ -3824,8 +3855,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             danger: true,
           })
           if (!ok) {
-            if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
+            // Record a manual decline only if this session is still the
+            // current one: a switch while the modal was open must not
+            // persist a decline against the origin session/checkout.
+            if (!explicit?.automatic && cleanupSessionMatches(origin.sessionID, session()?.id) && (args.phase !== "pre" || session()?.directory === (explicit?.directory ?? origin.directory))) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
             return failLeftover(`${args.blocker}; leftover files were kept because deletion was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
+          }
+          // Accepted: mark this exact warning's repeat-suppression history
+          // (automatic only — manual prompts never suppress anything).
+          if (explicit?.automatic) {
+            lastLeftoverPromptAt.set(leftoverKey, Date.now())
+            if (lastLeftoverPromptAt.size > 256) lastLeftoverPromptAt.delete(lastLeftoverPromptAt.keys().next().value!)
           }
           // The user's Delete press. Acceptance (not display)
           // starts the shared guard wait budget.
