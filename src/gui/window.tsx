@@ -40,8 +40,8 @@ import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, 
 import { mentionEvidence } from "../candidates/mention-evidence"
 import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
-import type { CheckoutKind } from "../local-cleanup"
+import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, formatLeftoverEntries, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, newLeftoverEntries, originSessionInTree, safeFastForward, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, worktreeOccupancyDecision } from "../local-cleanup"
+import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
 import { Muninn } from "../rpc"
 import type { definition } from "./definition"
 import { History, MergeButton } from "./history"
@@ -1752,18 +1752,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const update = await fastForwardLocalBase(origin, pull)
         description += ` · ${update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged")}`
       }
+      const recoveryPaths: string[] = []
       const raw = kind === "canonical"
         ? await cleanupCanonicalBranch(origin, pull, fastForward)
-        : await cleanupTreeAndBranch(origin, pull)
+        : await cleanupTreeAndBranch(origin, pull, undefined, recoveryPaths)
       // Normalise: only the canonical path reports the base-update attempt.
       const cleanup = { ...raw, fastForwardAttempted: "fastForwardAttempted" in raw ? raw.fastForwardAttempted : false }
       if (cleanup.deleted) {
         record(pull, "branch-deleted", via, method)
         description += ` · ${cleanup.message}`
       } else {
-        if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted))
-          record(pull, "branch-delete-failed", via, method, cleanup.message)
-        description += ` · ${cleanup.message}`
+        const detail = `${cleanup.message}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
+        if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length)
+          record(pull, "branch-delete-failed", via, method, detail)
+        description += ` · ${detail}`
       }
       // A canonical bail before switching (already on base, dirty tree, not
       // on the PR branch) skips the in-flow update: fall back to the
@@ -2161,36 +2163,41 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const update = await fastForwardLocalBase(origin, pull, true, guard)
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
+      const recoveryPaths: string[] = []
       const raw = kind === "canonical"
         ? await cleanupCanonicalBranch(origin, pull, fastForward, explicit)
-        : await cleanupTreeAndBranch(origin, pull, explicit)
+        : await cleanupTreeAndBranch(origin, pull, explicit, recoveryPaths)
       const cleanup = { ...raw, fastForwardAttempted: "fastForwardAttempted" in raw ? raw.fastForwardAttempted : false }
       if (kind === "canonical" && fastForward && !cleanup.fastForwardAttempted && (await guard("post"))) {
         const update = await fastForwardLocalBase(origin, pull, true, guard)
         parts.push(update.message ?? (update.fastForwarded ? "local base fast-forwarded" : "local base unchanged"))
       }
-      const message = [...parts, cleanup.message ?? ""].filter(Boolean).join(" · ")
+      const baseMessage = [...parts, cleanup.message ?? ""].filter(Boolean).join(" · ")
+      const message = !cleanup.deleted && recoveryPaths.length ? `${baseMessage} · recovery: files held at ${recoveryPaths.join(", ")}` : baseMessage
       // The activity ledger is global: record the outcome even when the
       // cleanup's own session move (or a switch) means the originating
       // session is no longer the visible one. Toasts and the follow-up
       // refresh stay with the originating session only.
       if (cleanup.deleted) {
         record(pull, "branch-deleted", "manual", undefined, message)
-      } else if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted)) {
+      } else if (shouldRecordCleanupFailure(cleanup.attempted, cleanup.deleted) || recoveryPaths.length) {
+        // Recovery locations persist even when the branch-deletion stage was
+        // never reached or the originating session is no longer visible:
+        // files already moved must remain findable from the ledger.
         record(pull, "branch-delete-failed", "manual", undefined, message)
       }
       if (session()?.id !== originSession.id) return
       if (cleanup.deleted) {
         ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: message, variant: "success" })
       } else {
-        ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: message, variant: "default" })
+        ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: message, variant: "default" })
       }
       if (cleanup.deleted || cleanup.moved) void refresh({ full: true })
-    } catch {
+    } catch (error) {
       // The flows report ordinary gate failures as values; this catches only
       // setup/read failures before a flow could run (explicit-cleanup parity).
       if (session()?.id === originSession.id)
-        ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: "Local checkout could not be verified; left it intact.", variant: "default" })
+        ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
     } finally {
       mergeInFlight.delete(claim)
       cleanupPending.delete(originSession.directory)
@@ -2286,19 +2293,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // The explicit attempt supersedes the automatic one for this PR and
         // head: its outcome toast covers this cleanup, win or lose.
         autoCleanupAttempted.add(`${mergeKey(pull.repo, pull.number)}@${pull.headSha}`)
+        const recoveryPaths: string[] = []
         const raw = kind === "canonical"
           ? await cleanupCanonicalBranch(origin, pull, fastForward, explicit)
-          : await cleanupTreeAndBranch(origin, pull, explicit)
+          : await cleanupTreeAndBranch(origin, pull, explicit, recoveryPaths)
         if (raw.deleted) {
           record(pull, "branch-deleted", "manual", undefined, raw.message)
           ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: raw.message, variant: "success" })
         } else {
-          // Record only real branch-deletion failures: a skipped pre-mutation
-          // gate must not permanently mark the tooltip, or a later success
-          // would show both verdicts.
-          if (shouldRecordCleanupFailure(raw.attempted, raw.deleted))
-            record(pull, "branch-delete-failed", "manual", undefined, raw.message)
-          ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: raw.message ?? "Local checkout left intact.", variant: "default" })
+          // Record real branch-deletion failures, plus any outcome that
+          // already moved files: recovery locations must persist in the
+          // ledger even when the deletion stage was never reached. (A plain
+          // skipped pre-mutation gate still records nothing, so a later
+          // success never shows both verdicts for a no-op attempt.)
+          const detail = `${raw.message ?? "Local checkout left intact."}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
+          if (shouldRecordCleanupFailure(raw.attempted, raw.deleted) || recoveryPaths.length)
+            record(pull, "branch-delete-failed", "manual", undefined, detail)
+          ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: detail, variant: "default" })
         }
         // Refresh after a confirmed mutation: a successful cleanup, or a
         // switch/move the flow reports. Gate failures never reach the flow,
@@ -2307,10 +2318,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       } finally {
         cleanupInFlight.delete(physical)
       }
-    } catch {
+    } catch (error) {
       // Pre-confirm reads and the confirm dialog itself can reject (transport
       // loss, torn-down host): never let that escape the click handler.
-      ctx.toast.show({ title: `PR #${pull.number} cleanup skipped`, description: "Local checkout could not be verified; left it intact.", variant: "default" })
+      ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
     } finally {
       cleanupPending.delete(directory)
     }
@@ -2745,18 +2756,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       ...(sessionCanonical ? [sessionCanonical] : []),
     ])
     const physical = (path: string): string => resolved.get(path) ?? path
-    // First registration wins per physical tree, matching locateCleanupProject's
-    // first-match owner selection — built only from owner-eligible projects
-    // (readable, fully classified tree lists), so one project's ID never
-    // pairs with another project's spelling.
-    const registeredSpelling = new Map<string, string>()
-    for (const project of listed) {
-      if (project.trees === undefined || project.trees.some((tree) => resolved.get(tree) === null)) continue
-      for (const tree of project.trees ?? []) {
-        const key = physical(tree)
-        if (!registeredSpelling.has(key)) registeredSpelling.set(key, tree)
-      }
-    }
     // The host's own canonical spelling, keyed by the owning project so a
     // shared physical canonical never pairs one project's ID with another's
     // spelling. Only the host-defined read (vcs.get) uses it: the move
@@ -2771,8 +2770,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         trees: project.trees === undefined || project.trees.some((tree) => resolved.get(tree) === null) ? undefined : project.trees.map(physical),
       })),
       sessionCanonical: sessionCanonical && resolved.get(sessionCanonical) ? physical(sessionCanonical) : undefined,
-      // Host removal needs the registered spelling, not the physical one.
-      registeredSpelling,
       canonicalSpelling,
     }
   }
@@ -2916,11 +2913,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
     explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean> },
+    recoveryPaths: string[] = [],
   ) => {
     const client = ctx.client
     let treeRemoved = false
     let sessionMoved = false
     let branchDeleteAttempted = false
+    let confirmedLeftoverCleanup = false
+    let consentedOccupants: string[] | undefined
     try {
       if (!cleanupSessionMatches(origin.sessionID, session()?.id))
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "active session changed during merge; local tree left intact" }
@@ -2938,13 +2938,149 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const rootPhysical = (await resolvePhysical([root])).get(root) ?? null
       if (!rootPhysical)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "local tree root could not be resolved; left it intact" }
+      // Leftover untracked/ignored paths are the one cleanup blocker the user
+      // can resolve in place: list them, ask for confirmation to delete them
+      // along with the worktree and branch, and only then proceed. Declining
+      // (or any recheck failing) returns the exact reason the branch was not
+      // deleted, for the caller's toast. Busy occupants never reach the
+      // dialog; idle non-origin sessions are named in it.
+      type LeftoverPromptResult =
+        | { proceed: true; entries: LeftoverEntry[]; occupancyConfirmed?: boolean; occupancyConfirmedFor?: string[]; quarantine?: string }
+        | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; message: string } }
+      const failLeftover = (message: string): LeftoverPromptResult => ({
+        proceed: false,
+        result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message },
+      })
+      const sameSessionIDs = (a: readonly string[], b: readonly string[]): boolean =>
+        a.length === b.length && a.every((id) => b.includes(id))
+      const confirmLeftoverDeletion = async (args: { phase: "pre" | "post"; blocker: string; authoritativeDirectory?: string; canonicalDirectory?: string; askOccupancy?: boolean; consentedOccupants?: readonly string[] }): Promise<LeftoverPromptResult> => {
+        try {
+          const listed = await client.rpc(Muninn).listLocalLeftovers({ directory: root })
+          if (listed.message)
+            return failLeftover(`${args.blocker}; leftover files could not be verified, so the local branch was not deleted: ${listed.message}`)
+          const embedded = listed.entries.filter((entry) => entry.embeddedRepo)
+          if (embedded.length)
+            return failLeftover(`${args.blocker}; leftover path contains an embedded repository, so it was not deleted: ${formatLeftoverEntries(embedded, 8)}`)
+          if (listed.entries.length > MAX_CONFIRMABLE_LEFTOVER_PATHS)
+            return failLeftover(`${args.blocker}; too many leftover paths (${listed.entries.length}) to confirm safely, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}; remove some paths and retry`)
+          if (!listed.entries.length && !args.askOccupancy) return { proceed: true, entries: [] }
+          const mutationBlocker = async (): Promise<string | undefined> => {
+            if (!cleanupSessionMatches(origin.sessionID, session()?.id))
+              return "active session changed during cleanup; left it intact"
+            if (args.phase === "pre" && explicit) {
+              const liveID = session()?.id
+              const liveDir = session()?.directory
+              const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
+              if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
+                return "session moved during cleanup; left it intact"
+            }
+            if (explicit?.guard && !(await explicit.guard(args.phase)))
+              return "cleanup consent or session state changed; left it intact"
+            if (args.phase === "pre" && explicit && (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory))
+              return "session moved during cleanup; left it intact"
+            if (args.phase === "post" && session()?.id !== origin.sessionID)
+              return "active session changed during cleanup; left it intact"
+            if (args.phase === "post" && args.authoritativeDirectory) {
+              const live = await client.session.get({ sessionID: origin.sessionID }).catch(() => undefined)
+              const liveDir = live?.location.directory
+              const livePhysical = liveDir ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
+              if (livePhysical !== args.authoritativeDirectory)
+                return "active session is not at the base checkout; left it intact"
+            }
+            return undefined
+          }
+          const idleDecisionNow = async () => {
+            const occupants = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
+            const decision = leftoverCleanupOccupancyDecision(occupants, origin.sessionID, rootPhysical, args.phase === "post")
+            // Post-move, the origin is exempt from occupancy only while it
+            // stays out: latest list data showing it back in the old tree
+            // vetoes, even though the purely passive decision excludes it.
+            if (args.phase === "post" && originSessionInTree(occupants, origin.sessionID, rootPhysical))
+              return { safe: false, message: "active session moved back into the worktree; left it intact", otherSessions: decision.otherSessions, otherSessionIDs: decision.otherSessionIDs }
+            return decision
+          }
+          const beforePrompt = await mutationBlocker()
+          if (beforePrompt) return failLeftover(`${args.blocker}; ${beforePrompt}`)
+          const idle = await idleDecisionNow()
+          if (!idle.safe)
+            return failLeftover(idle.message ?? args.blocker)
+          if (!listed.entries.length) {
+            // No files to delete, but an idle non-origin session still blocks
+            // removal (e.g. a retry after an earlier confirmed file deletion
+            // whose move then failed). The occupancy itself is consented to —
+            // once, for exactly the occupants named: a later pass with the
+            // same occupant set reuses that consent instead of re-asking.
+            if (!idle.otherSessions) return { proceed: true, entries: [] }
+            if (args.consentedOccupants && sameSessionIDs(args.consentedOccupants, idle.otherSessionIDs))
+              return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
+            const ok = await ctx.dialogs.confirm({
+              title: `Remove worktree for PR #${pull.number}?`,
+              description: `Another idle session also uses this worktree. Remove the worktree and delete the local branch ${pull.headBranch} anyway? That session will lose this directory.`,
+              confirm: "Remove worktree and clean up",
+              danger: true,
+            })
+            if (!ok) {
+              declineAutoCleanup(pull)
+              return failLeftover(`${args.blocker}; worktree removal was declined, so the local branch was not deleted`)
+            }
+            const afterConfirm = await mutationBlocker()
+            if (afterConfirm) return failLeftover(`${args.blocker}; ${afterConfirm}`)
+            const idleAfter = await idleDecisionNow()
+            if (!idleAfter.safe)
+              return failLeftover(idleAfter.message ?? args.blocker)
+            if (!sameSessionIDs(idleAfter.otherSessionIDs, idle.otherSessionIDs))
+              return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
+            return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
+          }
+          const otherWarning = idle.otherSessions
+            ? " Another idle session also uses this worktree; removing it will leave that session without this directory."
+            : ""
+          const ok = await ctx.dialogs.confirm({
+            title: `Quarantine leftover files for PR #${pull.number}?`,
+            description: `PR #${pull.number} is merged, but the worktree still contains untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Move those paths into a recoverable Muninn quarantine folder beside the worktree, then remove the worktree and delete the local branch ${pull.headBranch}? Nothing is permanently deleted: restore by moving the folder's contents back.`,
+            confirm: "Quarantine files and clean up",
+            danger: true,
+          })
+          if (!ok) {
+            declineAutoCleanup(pull)
+            return failLeftover(`${args.blocker}; leftover files were kept because quarantine was declined, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`)
+          }
+          // Recheck order matters: the (potentially long) re-listing runs
+          // first, then consent/session and occupancy are re-read, and the
+          // deletion dispatch follows immediately — no awaited check expires
+          // between the last recheck and the destructive call.
+          const current = await client.rpc(Muninn).listLocalLeftovers({ directory: root })
+          if (current.message)
+            return failLeftover(`${args.blocker}; leftover files could not be rechecked after confirmation, so the local branch was not deleted: ${current.message}`)
+          if (!leftoverEntriesEqual(current.entries, listed.entries)) {
+            const added = newLeftoverEntries(current.entries, listed.entries)
+            return failLeftover(`${args.blocker}; leftover files changed while confirming, so the local branch was not deleted: ${added.length ? formatLeftoverEntries(added, 8) : "paths or file counts differ from the confirmed list"}`)
+          }
+          const afterConfirm = await mutationBlocker()
+          if (afterConfirm) return failLeftover(`${args.blocker}; ${afterConfirm}`)
+          const idleAfter = await idleDecisionNow()
+          if (!idleAfter.safe)
+            return failLeftover(idleAfter.message ?? args.blocker)
+          if (!sameSessionIDs(idleAfter.otherSessionIDs, idle.otherSessionIDs))
+            return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
+          const finalGuard = await mutationBlocker()
+          if (finalGuard) return failLeftover(`${args.blocker}; ${finalGuard}`)
+          const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) })
+          if (!quarantined.quarantined)
+            return failLeftover(`${args.blocker}; leftover files could not be quarantined, so the local branch was not deleted: ${quarantined.message ?? "quarantine failed"}${quarantined.quarantine ? ` (quarantine folder: ${quarantined.quarantine})` : ""}`)
+          return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs, quarantine: quarantined.quarantine }
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          return failLeftover(`${args.blocker}; leftover files could not be verified or quarantined, so the local branch was not deleted: ${detail}`)
+        }
+      }
       // The owning project: the host-registered tree owner when listed, else
       // the session's own project for a manually created git worktree (the
       // `git worktree add` + session-move workflow), whose canonical the
       // session moves to and whose tree git itself removes below. A failed
       // registration list stays unknown (undefined trees) and fails closed
       // in locateCleanupProject instead of proving non-registration.
-      const { projects, sessionCanonical, registeredSpelling, canonicalSpelling } = await cleanupProjects()
+      const { projects, sessionCanonical, canonicalSpelling } = await cleanupProjects()
       const located = locateCleanupProject(projects, rootPhysical, sessionCanonical)
       if (!located)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupDecision({ enabled: true, merged: true, sameRepo, managedWorktree: false, branchMatches: false, headMatches: false, clean: false }).message }
@@ -2958,13 +3094,26 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const linked = await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: canonical })
       if (!linked.linked || linked.root !== root)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "local tree is not a linked worktree of the base checkout; left it intact" }
+      // Identity layout gate, before quarantine or any session movement: a
+      // tree whose git metadata cannot be bound to this checkout (mismatched
+      // pointer/backlink, including relative-path layouts that do not
+      // resolve) fails here with files untouched, never after the move.
+      if (!linked.identityVerified)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "worktree git metadata could not be verified; left it intact" }
       // The move destination must sit outside the tree being removed:
       // removing the root would delete a nested base checkout with it.
       if (containsPath(rootPhysical, canonical))
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "base checkout is inside the local tree; left it intact" }
       const beforeSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const beforeOccupancy = worktreeOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
-      if (!beforeOccupancy.safe) return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: beforeOccupancy.message }
+      // An unsafe occupancy can still be offered to the user when every
+      // occupant is idle/finished (e.g. a completed top-level session in the
+      // same tree): the leftover confirmation names that session, and only a
+      // confirmed prompt overrides the block below. A busy occupant keeps
+      // the original refusal.
+      const idleBefore = leftoverCleanupOccupancyDecision(beforeSessions, origin.sessionID, rootPhysical, false)
+      if (!beforeOccupancy.safe && !idleBefore.safe)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: beforeOccupancy.message }
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, includeIgnored: !located.registered })
       // Located above either as the registered owner or as the session's own
       // project; the manual-tree path re-verifies git linkage at removal.
@@ -2977,7 +3126,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         headMatches: check.eligible,
         clean: check.eligible,
       })
-      if (!decision.remove) return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: check.message ?? decision.message }
+      let initialBlocker: string | undefined
+      if (!decision.remove) {
+        // Only leftover untracked/ignored paths may proceed to the
+        // confirmation below, and only after the base-move gates pass.
+        // Branch/head mismatch or tracked changes keep the original refusal.
+        const trackedCheck = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
+        if (!trackedCheck.eligible)
+          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: check.message ?? decision.message }
+        initialBlocker = check.message ?? decision.message ?? "local worktree has leftover files; left it intact"
+      }
       const base = await client.vcs.get({ location: { directory: canonicalHost } }).catch(() => undefined)
       const baseClean = await client.rpc(Muninn).checkClean({ directory: canonical }).catch(() => undefined)
       const baseDecision = baseCheckoutDecision({
@@ -2999,6 +3157,24 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const destinationPhysical = (await resolvePhysical([destination])).get(destination) ?? null
       if (destinationPhysical !== canonical)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: "base checkout spelling does not resolve to the approved checkout; left it intact" }
+      // Leftover confirmation point: after every other pre-move gate has
+      // passed, so a confirmed deletion is never spent on a cleanup that
+      // would fail anyway. This also catches ignored-only registered trees,
+      // whose initial check passes but whose host removal would otherwise
+      // delete ignored files without ever naming them.
+      const leftoverAttempt = await confirmLeftoverDeletion({
+        phase: "pre",
+        blocker: initialBlocker ?? (!beforeOccupancy.safe ? beforeOccupancy.message ?? "another session uses the worktree; left it intact" : "local worktree has leftover files; left it intact"),
+        canonicalDirectory: canonical,
+        askOccupancy: !beforeOccupancy.safe,
+        consentedOccupants,
+      })
+      if (!leftoverAttempt.proceed) return leftoverAttempt.result
+      if (leftoverAttempt.entries.length || leftoverAttempt.occupancyConfirmed) confirmedLeftoverCleanup = true
+      if (leftoverAttempt.occupancyConfirmedFor) consentedOccupants = leftoverAttempt.occupancyConfirmedFor
+      if (leftoverAttempt.quarantine && !recoveryPaths.includes(leftoverAttempt.quarantine)) recoveryPaths.push(leftoverAttempt.quarantine)
+      if (!beforeOccupancy.safe && !confirmedLeftoverCleanup)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: beforeOccupancy.message }
       if (explicit) {
         // Explicit-action final gate, after destination validation: live
         // identity plus strict cleanliness immediately before the first
@@ -3037,8 +3213,23 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       sessionMoved = true
       const afterSessions = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
       const afterOccupancy = worktreeOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
-      if (!afterOccupancy.safe)
-        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
+      if (!afterOccupancy.safe) {
+        // Same rule as before the move: a confirmed pre-move prompt with all
+        // occupants still idle bypasses; otherwise the leftover prompt gets
+        // one post-move chance (new paths, or a session-list lag that has
+        // since settled idle), and no-paths keeps the occupancy refusal.
+        const idleAfter = leftoverCleanupOccupancyDecision(afterSessions, origin.sessionID, rootPhysical, true)
+        if (!(confirmedLeftoverCleanup && idleAfter.safe)) {
+          const attempt = await confirmLeftoverDeletion({ phase: "post", blocker: afterOccupancy.message ?? "another session still uses the old worktree; left it intact", authoritativeDirectory: canonical, canonicalDirectory: canonical, askOccupancy: true, consentedOccupants })
+          if (!attempt.proceed)
+            return { ...attempt.result, message: cleanupResultMessage(false, false, attempt.result.message, sessionMoved) }
+          if (!attempt.entries.length && !attempt.occupancyConfirmed)
+            return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, afterOccupancy.message, sessionMoved) }
+          if (attempt.occupancyConfirmedFor) consentedOccupants = attempt.occupancyConfirmedFor
+          if (attempt.quarantine && !recoveryPaths.includes(attempt.quarantine)) recoveryPaths.push(attempt.quarantine)
+          confirmedLeftoverCleanup = true
+        }
+      }
       if (explicit) {
         // Post-move phase checks. The occupancy exemption above lets our
         // own session stay counted wherever it landed; for an
@@ -3068,8 +3259,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session moved during cleanup; left it intact", sessionMoved) }
         if (located.registered) {
           const postMove = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: false, includeIgnored: true })
-          if (!postMove.eligible)
-            return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, postMove.message ?? "local checkout has changes; left it intact", sessionMoved) }
+          if (!postMove.eligible) {
+            const trackedCheck = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true })
+            if (!trackedCheck.eligible)
+              return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, postMove.message ?? "local checkout has changes; left it intact", sessionMoved) }
+            const attempt = await confirmLeftoverDeletion({ phase: "post", blocker: postMove.message ?? "local checkout has changes; left it intact", authoritativeDirectory: canonical, canonicalDirectory: canonical, consentedOccupants })
+            if (!attempt.proceed)
+              return { ...attempt.result, message: cleanupResultMessage(false, false, attempt.result.message, sessionMoved) }
+            if (attempt.occupancyConfirmedFor) consentedOccupants = attempt.occupancyConfirmedFor
+            if (attempt.quarantine && !recoveryPaths.includes(attempt.quarantine)) recoveryPaths.push(attempt.quarantine)
+            if (attempt.entries.length) confirmedLeftoverCleanup = true
+          }
           // The session may have moved back into the tree while that Git
           // check was pending: re-read the authoritative location after it,
           // so a directory change observed during the check vetoes removal.
@@ -3086,29 +3286,68 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (session()?.id !== explicit.sessionID)
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session changed during cleanup", sessionMoved) }
       }
-      if (located.registered && !explicit?.guard) {
-        await client.worktree.remove({ projectID: located.id, directory: registeredSpelling.get(rootPhysical) ?? root, force: false })
-      } else {
-        // Manual tree, or automatic cleanup of a registered tree: the host
-        // removal enforces no branch/head/cleanliness preconditions, so an
-        // unattended removal must not use it — the server operation
-        // re-verifies linkage, branch/head, and cleanliness (including
-        // ignored files) immediately before `git worktree remove`, closing
-        // the stale-verdict race. Explicit clicks keep the host removal
-        // above. Accepted residual: the RPC cannot detect a concurrent
-        // host session move after dispatch (location was verified GUI-side
-        // immediately before); eliminating that race needs host coordination.
-        const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
-        if (!removal.removed)
-          return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, removal.message ?? "worktree could not be removed", sessionMoved) }
-        // The tree is gone but the host registry row remains: refresh
-        // prunes rows for missing directories, so a later cleanup in this
-        // or another project does not trip over the stale registration.
-        if (located.registered)
-          await client.worktree.refresh({ projectID: located.id }).catch((error: unknown) => {
-            console.warn("[muninn] worktree registry refresh failed; the removed tree's row may linger", error)
-          })
-      }
+      // Final leftover pass immediately before removal: catches paths that
+      // appeared after the pre-move confirmation (and, for manual trees,
+      // re-offers the removal RPC's ignored-files refusal for confirmation).
+      const finalAttempt = await confirmLeftoverDeletion({ phase: "post", blocker: "local worktree still has leftover files; left it intact", authoritativeDirectory: canonical, canonicalDirectory: canonical, askOccupancy: true, consentedOccupants })
+      if (!finalAttempt.proceed)
+        return { ...finalAttempt.result, message: cleanupResultMessage(false, false, finalAttempt.result.message, sessionMoved) }
+      if (finalAttempt.occupancyConfirmedFor) consentedOccupants = finalAttempt.occupancyConfirmedFor
+      if (finalAttempt.quarantine && !recoveryPaths.includes(finalAttempt.quarantine)) recoveryPaths.push(finalAttempt.quarantine)
+      if (finalAttempt.entries.length || finalAttempt.occupancyConfirmed) confirmedLeftoverCleanup = true
+      // Last-moment safety recheck after every listing/prompt await: the
+      // authoritative session location must still be the base checkout, and
+      // the occupants must still be exactly the set consent covered (a new
+      // idle occupant was never warned about, so it needs a fresh cleanup
+      // attempt to be confirmed). Consent/session identity are then re-read
+      // synchronously last, immediately before the removal dispatch.
+      const finalAuthoritative = await client.session.get({ sessionID: origin.sessionID }).catch(() => undefined)
+      const finalDir = finalAuthoritative?.location.directory
+      const finalPhysical = finalDir ? (await resolvePhysical([finalDir])).get(finalDir) ?? null : null
+      if (finalPhysical !== canonical)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session is not at the base checkout; left it intact", sessionMoved) }
+      const finalOccupants = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
+      const finalIdle = leftoverCleanupOccupancyDecision(finalOccupants, origin.sessionID, rootPhysical, true)
+      if (!finalIdle.safe)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, finalIdle.message, sessionMoved) }
+      if (!sameSessionIDs(finalIdle.otherSessionIDs, consentedOccupants ?? []))
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "worktree occupants changed; retry cleanup so the current occupants can be confirmed", sessionMoved) }
+      // Latest occupancy data vetoes an origin found back in the old tree
+      // (the passive decision exempts it by ID), and the authoritative
+      // location is re-read after that lookup so a move during it cannot
+      // slip past the dispatch below.
+      if (originSessionInTree(finalOccupants, origin.sessionID, rootPhysical))
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session moved back into the worktree; left it intact", sessionMoved) }
+      const relanded = await client.session.get({ sessionID: origin.sessionID }).catch(() => undefined)
+      const relandedDir = relanded?.location.directory
+      const relandedPhysical = relandedDir ? (await resolvePhysical([relandedDir])).get(relandedDir) ?? null : null
+      if (relandedPhysical !== canonical)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session is not at the base checkout; left it intact", sessionMoved) }
+      if (explicit?.guard && !(await explicit.guard("post")))
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "cleanup consent or session state changed; old worktree left intact", sessionMoved) }
+      if (session()?.id !== origin.sessionID)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "active session changed during cleanup", sessionMoved) }
+      // Every tree (registered or manual) is removed through the server
+      // operation, which re-verifies linkage, branch/head, and strict
+      // cleanliness including ignored files immediately before
+      // `git worktree remove`. The host removal enforces none of those
+      // preconditions and silently deletes ignored files created after the
+      // final listing. Accepted residual: the RPC cannot detect a
+      // concurrent host session move after dispatch (location was verified
+      // GUI-side immediately before, and again authoritatively inside the
+      // prompt helper for post-move prompts); eliminating that race needs
+      // host coordination.
+      const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+      if (!removal.removed)
+        return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, removal.message ?? "worktree could not be removed", sessionMoved) }
+      if (removal.holding && !recoveryPaths.includes(removal.holding)) recoveryPaths.push(removal.holding)
+      // The tree is gone but a host registry row may remain: refresh prunes
+      // rows for missing directories, so a later cleanup in this or another
+      // project does not trip over the stale registration.
+      if (located.registered)
+        await client.worktree.refresh({ projectID: located.id }).catch((error: unknown) => {
+          console.warn("[muninn] worktree registry refresh failed; the removed tree's row may linger", error)
+        })
       treeRemoved = true
       // Consent is rechecked at the branch-deletion boundary too: disabling
       // cleanup while the removal RPC was pending must not still delete.
@@ -3123,7 +3362,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // alias spelling: a retargeted symlink must not redirect deletion.
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       return result.deleted
-        ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, true, undefined, sessionMoved) }
+        ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
         : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)

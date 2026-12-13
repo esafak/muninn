@@ -275,20 +275,30 @@ export const Muninn = Rpc.define({
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), force: z.boolean().optional() }),
       output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
     },
+    /** List the topmost untracked and ignored paths still present in a local worktree, with expanded file counts for directory entries. These are the paths a cleanup confirmation names before anything is deleted; tracked changes are never listed here. */
+    listLocalLeftovers: {
+      input: z.object({ directory: z.string() }),
+      output: z.object({ entries: z.array(z.object({ path: z.string(), kind: z.enum(["untracked", "ignored"]), files: z.number(), embeddedRepo: z.boolean().optional(), manifest: z.string().optional() })), message: z.string().optional() }),
+    },
+    /** Move confirmed untracked/ignored leftover paths from a local worktree into a recoverable Muninn quarantine folder beside the worktree (nothing is permanently deleted). The directory must be the exact root of the worktree linked to `canonicalDirectory`. The server re-verifies per path, immediately before that path's move: the exact PR branch at the expected head SHA, tracked cleanliness (tracked changes are never moved), the path's filesystem-plan manifest still equals the confirmed hash, each path is relative without traversal or `.git`, resolves inside the worktree without crossing a symlink segment, contains no tracked files and no embedded/bare repository, and is currently untracked or ignored. Moves are sequential renames and stop at the first refusal; the quarantine path is returned for the outcome message. */
+    quarantineLocalLeftovers: {
+      input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string(), entries: z.array(z.object({ path: z.string(), manifest: z.string() })).max(32768) }),
+      output: z.object({ quarantined: z.boolean(), quarantine: z.string().optional(), message: z.string().optional() }),
+    },
     /** Resolve directories to their physical paths (symlinks resolved server-side, dangling-symlink targets followed with a bounded hop count). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null for symlink loops, paths requiring lexical `..` guessing (filesystem order matters), or where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
     resolvePaths: {
       input: z.object({ directories: z.array(z.string()).max(8192) }),
       output: z.object({ paths: z.array(z.string().nullable()) }),
     },
-    /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. */
+    /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. For linked trees, `identityVerified` additionally binds the tree's `.git` pointer and the admin entry's backlink to each other (resolved relative to their containing files, covering `--relative-paths` worktrees), so callers can fail before side effects. */
     localWorktreeInfo: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string().optional() }),
-      output: z.object({ root: z.string().nullable(), linked: z.boolean() }),
+      output: z.object({ root: z.string().nullable(), linked: z.boolean(), identityVerified: z.boolean().optional() }),
     },
-    /** Remove a manually created linked git worktree after its session moved out. The server re-verifies, immediately before removal: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout whose own root is neither this tree nor nested inside it, listed worktree membership, the expected branch at the expected head SHA, strict cleanliness including ignored files — then a plain (never forced) `git worktree remove`. Trees the host registered are removed through the host API instead. */
+    /** Remove a linked git worktree after its session moved out, holding the tree recoverably instead of purging it. The server re-verifies: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout whose own root is neither this tree nor nested inside it, listed worktree membership, the expected branch at the expected head SHA, and strict cleanliness including ignored files. It then renames the tree into an owner-only holding folder, re-verifies cleanliness inside the held tree (late arrivals roll back), and unregisters the worktree by removing only its admin entry — the held tree's contents stay recoverable at the returned `holding` path. */
     removeLocalWorktree: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string() }),
-      output: z.object({ removed: z.boolean(), message: z.string().optional() }),
+      output: z.object({ removed: z.boolean(), holding: z.string().optional(), message: z.string().optional() }),
     },
     /** Switch a clean canonical checkout to its base branch after a merge. `noOverwriteIgnored` aborts instead of clobbering colliding ignored files; manual callers omit it. */
     checkoutBase: {
