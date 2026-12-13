@@ -3811,11 +3811,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const otherWarning = consentedOtherIDs.length
             ? " Another session also uses this worktree; removing it will leave that session without this directory."
             : ""
-          // The leftover list is already verified above, so the warning
-          // fires immediately — the prompt itself is never deferred by
-          // busy/unknown session state (a repeat-prompt suppression
-          // policy lives in promptSuppression, used only by the
-          // worktree-occupancy prompt). Confirmation is received BEFORE
+          // The leftover list is already verified above, so the FIRST
+          // warning fires immediately — no session lookup runs before it
+          // and no busy/unknown state defers it. Only a repeat of this
+          // exact warning (same PR+head, origin session, worktree, and
+          // listed manifests) after an accepted prompt that timed out
+          // busy is suppressed below. Confirmation is received BEFORE
           // anything is deleted; after the user presses Delete, every
           // listed path (files and folders) is permanently deleted in
           // the dispatch below, with only the post-confirm safety

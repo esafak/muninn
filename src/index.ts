@@ -998,7 +998,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       if (nodeRemoved) {
         deletedPaths.push(path)
         removedInEntry = []
-      removedInEntryCount = 0
+        removedInEntryCount = 0
       }
       // The staging root itself stays private (0o700) for the whole batch
       // and is removed once at the end — never recreated with default
