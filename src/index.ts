@@ -20,7 +20,7 @@ import { buildServerJudgeRequest, buildVerdict, mapServerJudgeAnswers, matchRegi
 import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
-import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs"
 import { chmod, mkdir, readdir, rename, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
@@ -175,7 +175,10 @@ const parsePathRoot = (path: string): { root: string; segments: string[] } | nul
   if (sep !== "\\") return path.startsWith("/") ? { root: "/", segments: splitPathComponents(path) } : null
   const drive = path.match(/^[a-zA-Z]:[\\/]/)
   if (drive) return { root: `${path[0]!.toUpperCase()}:\\`, segments: splitPathComponents(path.slice(3)) }
-  if (path.startsWith("\\\\")) {
+  if (/^[\\/]{2}/.test(path)) {
+    // Extended/device paths (\\?\UNC\..., \\.\...) fail closed; ordinary UNC
+    // in either separator direction is accepted with its share as root.
+    if (/^[\\/]{2}[?.][\\/]/.test(path)) return null
     const parts = splitPathComponents(path)
     return parts.length >= 2 ? { root: `\\\\${parts[0]}${sep}${parts[1]}${sep}`, segments: parts.slice(2) } : null
   }
@@ -207,6 +210,7 @@ const resolvePathComponents = (root: string, initial: readonly string[], valueSe
       } catch {
         return null
       }
+      if (sep === "\\" && /^[a-zA-Z]:/.test(target) && !/^[a-zA-Z]:[\\/]/.test(target)) return null
       if (isAbsolute(target)) {
         const parsed = parsePathRoot(target)
         if (!parsed) return null
@@ -321,6 +325,29 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const originalPointer = originalPointerBytes.trim().startsWith("gitdir: ") ? originalPointerBytes.trim().slice("gitdir: ".length).trim() : ""
     if (!originalPointer || resolveGitMetadataPath(join(toplevel, ".git"), originalPointer) !== resolveOnePath(gitDir))
       return { removed: false, message: "worktree .git pointer does not match the verified admin entry; left intact" }
+    // Capture the admin entry's filesystem identity now: while the tree is
+    // held (renamed away), another process could prune this entry and reuse
+    // the same admin path for a new worktree with the same basename/branch/
+    // SHA — path-string checks alone would then move the REPLACEMENT's
+    // entry. Re-verified (inode + backlink vs the captured original) before
+    // the held-tree Git checks and again immediately before the admin move.
+    let adminIdentity: { dev: number; ino: number }
+    try {
+      const adminStat = statSync(gitDir)
+      adminIdentity = { dev: adminStat.dev, ino: adminStat.ino }
+    } catch {
+      return { removed: false, message: "worktree admin directory could not be verified; left intact" }
+    }
+    const verifyAdminEntry = (): boolean => {
+      try {
+        const current = statSync(gitDir)
+        if (current.dev !== adminIdentity.dev || current.ino !== adminIdentity.ino) return false
+        const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
+        return resolveGitMetadataPath(join(gitDir, "gitdir"), backlink) === resolveOnePath(join(toplevel, ".git"))
+      } catch {
+        return false
+      }
+    }
     const cleanlinessBlocker = async (dir: string, explicitGitDir = false): Promise<string | undefined> => {
       const prefix = explicitGitDir ? ["--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
       const current = (await exec("git", [...prefix, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
@@ -374,6 +401,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
         throw new Error("worktree .git is not a regular file; left intact")
       if (readFileSync(join(held, ".git"), "utf8") !== originalPointerBytes)
         throw new Error("worktree .git changed during removal; left intact")
+      if (!verifyAdminEntry())
+        throw new Error("worktree admin entry changed during removal; left intact")
       const postBlocker = await cleanlinessBlocker(held, true)
       if (postBlocker) throw new Error(`worktree changed during removal (${postBlocker})`)
       if (existsSync(join(gitDir, "locked")))
@@ -385,6 +414,8 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       // again only on a full rollback.
       await exec("git", ["-C", canonicalDirectory, "update-ref", recoveryRef, expectedHeadSha], { timeout: 30_000 })
       recoveryRefCreated = true
+      if (!verifyAdminEntry())
+        throw new Error("worktree admin entry changed during removal; left intact")
       // Atomic rename only — a cross-volume move (EXDEV) refuses and rolls
       // the tree back intact rather than copying metadata non-atomically.
       await rename(gitDir, adminHeld)
@@ -624,7 +655,10 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
         let ancestorStat
         try {
           ancestorStat = lstatSync(ancestor)
-        } catch {
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          if (!detail.includes("ENOENT"))
+            return fail(`leftover path ${path} could not be inspected; kept: ${detail}`)
           ancestorGone = true
           break
         }

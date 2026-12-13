@@ -3015,7 +3015,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             // abort on a stale snapshot.
             if (!idle.otherSessions) return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: [] }
             if (args.consentedOccupants && coveredBy(idle.otherSessionIDs, args.consentedOccupants))
-              return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
+              return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: [...args.consentedOccupants] }
             const ok = await ctx.dialogs.confirm({
               title: `Remove worktree for PR #${pull.number}?`,
               description: `Another idle session also uses this worktree. Remove the worktree and delete the local branch ${pull.headBranch} anyway? That session will lose this directory.`,
@@ -3071,7 +3071,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) })
           if (quarantined.quarantine && !recoveryPaths.includes(quarantined.quarantine)) recoveryPaths.push(quarantined.quarantine)
           if (!quarantined.quarantined)
-            return failLeftover(`${args.blocker}; leftover files could not be quarantined, so the local branch was not deleted: ${quarantined.message ?? "quarantine failed"}${quarantined.quarantine ? ` (quarantine folder: ${quarantined.quarantine})` : ""}`)
+            return failLeftover(`${args.blocker}; leftover files could not be quarantined, so the local branch was not deleted: ${quarantined.message ?? "quarantine failed"}`)
           return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs, quarantine: quarantined.quarantine }
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
