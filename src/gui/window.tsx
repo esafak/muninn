@@ -3547,7 +3547,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const switched = await client.rpc(Muninn).checkoutBase({ directory: checkout, baseBranch: pull.baseBranch, ...(explicit ? { noOverwriteIgnored: true, expectedBranch: pull.headBranch, expectedHeadSha: pull.headSha } : {}) })
       if (switched.unconfirmed)
         return fail(switched.message ?? `local checkout switch to ${pull.baseBranch} could not be confirmed; cleanup stopped`, true)
-      if (!switched.switched && switched.previous !== pull.baseBranch)
+      // A refusal message fails even when previous === baseBranch (the
+      // server now refuses a pinned switch whose checkout moved onto the
+      // base in the race window); only the message-less genuine no-op
+      // counts as "already on base".
+      if (!switched.switched && (switched.message !== undefined || switched.previous !== pull.baseBranch))
         return fail(switched.message ?? `could not switch to ${pull.baseBranch}; checkout left intact`)
       parts.push(switched.switched ? `switched to ${pull.baseBranch}` : `already on ${pull.baseBranch}`)
       if (switched.switched) movedBase = true
@@ -3707,7 +3711,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // proof), and every other occupant idle. A busy origin alone
           // never vetoes showing the dialog; dispatch rechecks idle.
           const promptEligible = async (idle: Awaited<ReturnType<typeof idleDecisionNow>>): Promise<boolean> => {
-            if (args.phase !== "pre") return false
+            // Guarded flows only: without explicit.guard nothing waits for
+            // idle after confirmation, so a busy-origin prompt could only
+            // dead-end on the fresh recheck (or record a durable decline
+            // when dismissed). Manual callers keep the busy-origin veto.
+            if (args.phase !== "pre" || !explicit?.guard) return false
             const rawOrigin = idle.rawSessions.find((candidate) => candidate.id === origin.sessionID)
             if (!rawOrigin) return false
             const resolvedOrigin = (await resolvePhysical([rawOrigin.directory])).get(rawOrigin.directory) ?? null
@@ -3984,7 +3992,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const othersIdle = beforeSessions
           .filter((s) => s.id !== origin.sessionID && containsPath(rootPhysical, s.directory))
           .every((s) => s.time.idle !== undefined && (s.time.busy === undefined || s.time.busy <= s.time.idle))
-        if (!(originPresent && othersIdle))
+        // Guarded flows only, mirroring promptEligible: unguarded manual
+        // callers cannot wait for idle after confirmation.
+        if (!(explicit?.guard && originPresent && othersIdle))
           return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: beforeOccupancy.message }
       }
       const check = await client.rpc(Muninn).checkLocalWorktree({ directory: root, branch: pull.headBranch, expectedHeadSha: pull.headSha, includeIgnored: !located.registered })

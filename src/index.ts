@@ -979,10 +979,15 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
   let switchDispatched = false
   try {
     const current = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
-    if (current === branch) return { switched: false, previous: current }
     // Mutation-time enforcement when the caller gated on a specific source
     // branch/head: the switch refuses unless the checkout is still exactly
     // there, closing the race between GUI-side checks and this dispatch.
+    // Runs BEFORE the already-on-base no-op below: a checkout manually
+    // switched onto the base branch in the race window is a refusal (with
+    // message), not a success — callers key genuine no-ops on the absence
+    // of a message. When expectedBranch and branch share a name (fork PR
+    // whose head branch matches the base), the branch check passes
+    // trivially and the SHA check decides.
     if (expectedBranch !== undefined) {
       if (current !== expectedBranch) return { switched: false, previous: current, message: `local checkout is not on ${expectedBranch}; left it intact` }
       if (expectedHeadSha !== undefined) {
@@ -990,6 +995,7 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
         if (head !== expectedHeadSha) return { switched: false, previous: current, message: "local branch differs from the merged PR head; left it intact" }
       }
     }
+    if (current === branch) return { switched: false, previous: current }
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
     if (!isCleanStatus(status)) return { switched: false, previous: current, message: "local checkout has changes; left it intact" }
     // Branch-only semantics: unlike `checkout`, `switch` never detaches HEAD
