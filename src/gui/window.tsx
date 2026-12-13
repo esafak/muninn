@@ -3943,7 +3943,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const result = await client.rpc(Muninn).deleteLocalBranch({ directory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true })
       return result.deleted
         ? { deleted: true, attempted: branchDeleteAttempted, moved: sessionMoved, message: `${recoveryPaths.length ? `recovery: files held at ${recoveryPaths.join(", ")}; ` : ""}${cleanupResultMessage(true, true, undefined, sessionMoved)}` }
-        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(true, false, result.message ?? "branch could not be safely deleted", sessionMoved) }
+        // Neutral wording for an RPC refusal: the server maps subprocess
+        // timeouts to deleted:false too, and the lease push may have
+        // landed before timing out — "branch kept" is unverifiable here.
+        // The server's detail (preserved verbatim) explains confirmed
+        // refusals. The pre-dispatch guard refusal above keeps its wording.
+        : { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: treeRemovedBranchUnconfirmedMessage(result.message ?? "branch could not be safely deleted", sessionMoved) }
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error)
       return {
