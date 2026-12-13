@@ -61,9 +61,11 @@ export const worktreeOccupancyDecision = (
     if (occupants.every((session) => session.id === originSessionID)) return { safe: true }
     return { safe: false, message: "another session still uses the old worktree; left it intact", otherSessionIDs }
   }
-  if (occupants.length === 1 && occupants[0]!.id === originSessionID) return { safe: true }
+  if (occupants.length === 1 && occupants[0]!.id === originSessionID && occupants[0]!.time?.archived === undefined) return { safe: true }
   if (otherSessionIDs.length)
     return { safe: false, message: "another session uses the worktree; left it intact", otherSessionIDs }
+  // No blockers, but the origin is absent or only present as an archived
+  // listing — stale evidence, not a live sole occupant.
   return { safe: false, message: "origin session is not confirmed as the sole worktree user; left it intact" }
 }
 
@@ -879,7 +881,7 @@ export const leftoverCleanupOccupancyDecision = (
   const otherSessions = otherSessionIDs.length > 0
   if (occupants.some((session) => !idle(session)))
     return { safe: false, message: "another session is active in the worktree; left it intact", otherSessions, otherSessionIDs }
-  if (!originMoved && !occupants.some((session) => session.id === originSessionID))
+  if (!originMoved && !occupants.some((session) => session.id === originSessionID && session.time?.archived === undefined))
     return { safe: false, message: "origin session is not confirmed in the worktree; left it intact", otherSessions, otherSessionIDs }
   return { safe: true, otherSessions, otherSessionIDs }
 }

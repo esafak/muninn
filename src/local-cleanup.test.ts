@@ -332,9 +332,12 @@ describe("worktreeOccupancyDecision", () => {
       message: "another session uses the worktree; left it intact",
       otherSessionIDs: ["arch"],
     })
-    // The base decision still sees an archived origin as the sole occupant;
-    // rejecting archived origins is the prompt-override layer's job.
-    expect(worktreeOccupancyDecision([{ id: "origin", directory: "/tree", time: { busy: 10, idle: 20, archived: 30 } }], "origin", "/tree", false)).toEqual({ safe: true })
+    // An archived origin is stale evidence: the pre-move decision refuses
+    // with the missing-origin message instead of passing as sole occupant.
+    expect(worktreeOccupancyDecision([{ id: "origin", directory: "/tree", time: { busy: 10, idle: 20, archived: 30 } }], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "origin session is not confirmed as the sole worktree user; left it intact",
+    })
   })
 
   test("keeps missing lifecycle data and active or independent sessions protective", () => {
@@ -872,6 +875,15 @@ describe("leftoverCleanupOccupancyDecision", () => {
       message: "another session is active in the worktree; left it intact",
       otherSessions: true,
       otherSessionIDs: ["arch"],
+    })
+    // An archived origin is not confirmed presence, even when idle.
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: { busy: 10, idle: 20, archived: 30 } },
+    ], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "origin session is not confirmed in the worktree; left it intact",
+      otherSessions: false,
+      otherSessionIDs: [],
     })
   })
 })
