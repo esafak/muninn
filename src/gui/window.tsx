@@ -3543,7 +3543,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             ? true
             : await ctx.dialogs.confirm({
                 title: `Dirty worktree for PR #${pull.number}`,
-                description: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete them permanently, then remove the worktree and delete the local branch ${pull.headBranch}? Tracked files are never touched. This cannot be undone.`,
+                description: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(listed.entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete removes loose files permanently; folders are archived into a recoverable Muninn folder instead of being deleted. Then the worktree is removed and the local branch ${pull.headBranch} deleted. Tracked files are never touched. Deletion cannot be undone.`,
                 confirm: "Delete",
                 danger: true,
               })
@@ -3589,7 +3589,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               return failLeftover(`${args.blocker}; leftover deletion result unknown, so the local branch was not deleted`, { terminal: true })
             if (!deleted.deleted)
               return failLeftover(`${args.blocker}; leftover files could not be fully deleted, so the local branch was not deleted: ${deleted.message ?? "deletion failed"}${deleted.remaining && !(deleted.message ?? "").includes(deleted.remaining) ? `; remaining files held at ${deleted.remaining}` : ""}`)
-            return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs }
+            return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs, ...(deleted.quarantine ? { quarantine: deleted.quarantine } : {}) }
           }
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) }).catch(() => undefined)
           // A rejected quarantine RPC is not a pre-mutation read failure:

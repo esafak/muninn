@@ -549,8 +549,10 @@ const listLocalLeftovers = async (directory: string) => {
 }
 /** Dispose of confirmed leftover paths from a worktree: archive moves them
  * into a recoverable Muninn quarantine folder beside it (nothing permanently
- * deleted); delete removes them permanently — only ever on an explicit
- * user choice in the cleanup dialog, never unattended. The directory
+ * deleted); delete permanently removes only individually confirmed LEAF
+ * entries (files/symlinks, identity-bound in staging) and archives
+ * directory trees instead — only ever on an explicit user choice in the
+ * cleanup dialog, never unattended. The directory
  * must be the exact root of the worktree linked to the canonical checkout
  * the caller gated. Each path is verified immediately before its own disposal:
  * PR branch/head and tracked cleanliness rechecked, safe relative path, no
@@ -567,13 +569,14 @@ const listLocalLeftovers = async (directory: string) => {
  * directories are never restored over a recreated path — they stay held
  * recoverably; files/symlinks restore via atomic link). A path that
  * vanished since the confirmation is already gone and is skipped. */
-const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; message?: string }> => {
+const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; archived?: string[]; message?: string }> => {
   if (!safeBranch(branch))
     return { disposed: false, message: "local branch name is not safe to clean up" }
   let quarantineRoot = ""
   let deleteStagingRoot = ""
   let disposedAny = false
   const deletedPaths: string[] = []
+  const archivedPaths: string[] = []
   let removedInEntry: string[] = []
   let deleteStagingRootIdentity: { dev: number; ino: number } | undefined
   // Partial deletions are reported explicitly on every failure path
@@ -583,6 +586,8 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     const all = [...deletedPaths, ...removedInEntry]
     return mode === "delete" && all.length ? `Deleted already: ${all.join(", ")}. ` : ""
   }
+  const archivedNote = (): string =>
+    mode === "delete" && archivedPaths.length ? `Archived folders: ${archivedPaths.join(", ")} (held at ${quarantineRoot}). ` : ""
   let quarantineRootCreated = false
   let deleteStagingCreated = false
   try {
@@ -598,9 +603,9 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     deleteStagingRoot = join(dirname(root), `.muninn-delete-staging-${process.pid}-${randomUUID()}`)
     const fail = (message: string, remaining?: string) => ({
       disposed: false,
-      quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
+      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       remaining,
-      message: `${partialNote()}${message}`,
+      message: `${partialNote()}${archivedNote()}${message}`,
     })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
@@ -694,8 +699,16 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       }
       if (planManifest(plan) !== entry.manifest)
         return fail(`leftover path ${path} changed since confirmation; kept`)
+      // Permanent deletion is only for individually confirmed LEAF entries
+      // (files/symlinks), staged identity-bound under the private staging
+      // root. Directory TREES are never permanently deleted — in delete
+      // mode they archive recoverably instead, exactly like archive mode,
+      // and are reported as archived (pathname operations cannot anchor
+      // recursive tree deletion to verified identities at mutation time).
+      const planRootIsDirectory = plan.find((node) => node.target === target)?.directory === true
+      const archiveThis = mode === "archive" || planRootIsDirectory
       const destination = join(quarantineRoot, ...segments)
-      if (mode === "archive") {
+      if (archiveThis) {
         try {
           // Owner-only root, created lazily at the first actual move (never
           // reported as a recovery location until something lands in it) and
@@ -731,10 +744,11 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           return fail(`leftover path ${path} changed during quarantine; stopped`)
       }
       if (ancestorGone) continue
-      if (mode === "archive") {
+      if (archiveThis) {
         try {
           await rename(target, destination)
           disposedAny = true
+          if (mode === "delete") archivedPaths.push(path)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           if (errorCode(error) === "ENOENT") continue
@@ -899,13 +913,19 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       }
     }
     if (mode === "delete" && deleteStagingCreated) await rmdir(deleteStagingRoot).catch(() => undefined)
-    return { disposed: true, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined }
+    return {
+      disposed: true,
+      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
+      archived: archivedPaths.length ? [...archivedPaths] : undefined,
+      message: archivedPaths.length ? `Archived folders instead of deleting: ${archivedPaths.join(", ")}` : undefined,
+    }
   } catch (error) {
     return {
       disposed: false,
-      quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
+      quarantine: disposedAny && (mode === "archive" || archivedPaths.length > 0) ? quarantineRoot : undefined,
       remaining: mode === "delete" && deleteStagingCreated ? deleteStagingRoot : undefined,
-      message: `${partialNote()}${error instanceof Error ? error.message : String(error)}`,
+      archived: archivedPaths.length ? [...archivedPaths] : undefined,
+      message: `${partialNote()}${archivedNote()}${error instanceof Error ? error.message : String(error)}`,
     }
   }
 }
@@ -917,7 +937,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
 
 const deleteLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
   const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "delete")
-  return { deleted: result.disposed, remaining: result.remaining, message: result.message }
+  return { deleted: result.disposed, remaining: result.remaining, archived: result.archived, quarantine: result.quarantine, message: result.message }
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
