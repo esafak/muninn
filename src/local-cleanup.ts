@@ -134,14 +134,16 @@ export const PENDING_RESUME_WINDOW_MS = 24 * 60 * 60_000
  * tombstone, no prior arm — never resume. */
 export const shouldResumePendingCleanup = (args: {
   priorArmed: boolean
-  serverArmPresent: boolean
+  /** False only when an authoritative arms read PROVED no live arm exists;
+   * undefined (read failed) never resumes on this evidence alone. */
+  serverArmPresent: boolean | undefined
   landedPresent: boolean
   pullMerged: boolean
   liveMatch: boolean
   cacheStamp: number | undefined
   now: number
 }): boolean =>
-  args.pullMerged && args.liveMatch && !args.serverArmPresent &&
+  args.pullMerged && args.liveMatch && args.serverArmPresent === false &&
   (args.landedPresent ||
     (args.priorArmed && args.cacheStamp !== undefined && args.cacheStamp >= args.now - PENDING_RESUME_WINDOW_MS))
 

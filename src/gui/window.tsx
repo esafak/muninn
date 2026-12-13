@@ -175,7 +175,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * every poll, which is what re-drives automatic cleanup after a
    * busy-origin abort at async-merge landing time.
    */
-  const notePendingCleanup = (pull: PullEntity, opts: { quarantineConsent: boolean; origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean }): void => {
+  const notePendingCleanup = (pull: PullEntity, opts: { quarantineConsent: boolean; origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean; confirmationRequired?: boolean }): void => {
     const current = opts.origin ?? session()
     if (!current) return
     ctx.stores.pendingCleanups.update((draft) => {
@@ -195,9 +195,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           existing.at = Date.now()
           if (fields.armID !== undefined) existing.armID = fields.armID
           existing.quarantineConsent = fields.quarantineConsent
+          // A verified arm-time write is fresh originating consent for
+          // this checkout: any legacy confirmation requirement is spent.
+          if (opts.armID !== undefined) delete existing.confirmationRequired
         }
       } else {
-        entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha, sessionID: current.id, directory: current.directory, quarantineConsent: opts.quarantineConsent, ...(opts.armID !== undefined ? { armID: opts.armID } : {}), at: Date.now() })
+        entries.push({ repo: pull.repo, number: pull.number, headSha: pull.headSha, sessionID: current.id, directory: current.directory, quarantineConsent: opts.quarantineConsent, ...(opts.armID !== undefined ? { armID: opts.armID } : {}), ...(opts.confirmationRequired ? { confirmationRequired: true } : {}), at: Date.now() })
       }
       draft.entries = entries.slice(-32)
     })
@@ -329,15 +332,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * plugin upgrade/reload before any record could be written (arm
    * confirmed under a previous version, landing observed only as an
    * already-merged cache row). Predicate: shouldResumePendingCleanup.
-   * Records created here never carry quarantine consent — dispatch still
-   * needs positive landed evidence to skip the prompt. */
+   * Records created here never carry quarantine consent and are
+   * confirmationRequired: automatic cleanup asks once (even on a clean
+   * tree) before deleting anything for them. */
   const resumeStalePendingCleanups = (args: {
     origin: { id: string; directory: string }
     repo: RepoRef
     branch: string
     headSha: string | null | undefined
     priorArmedKeys: ReadonlySet<string>
-    serverArmKeys: ReadonlySet<string>
+    serverArmKeys: ReadonlySet<string> | undefined
   }): void => {
     if (!args.branch || !args.headSha) return
     const now = Date.now()
@@ -349,13 +353,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const key = `${repoKey(entity.repo)}#${entity.number}`
       if (shouldResumePendingCleanup({
         priorArmed: args.priorArmedKeys.has(key),
-        serverArmPresent: args.serverArmKeys.has(key),
+        serverArmPresent: args.serverArmKeys?.has(key),
         landedPresent: landedByKey.has(key),
         pullMerged: true,
         liveMatch: true,
         cacheStamp: ctx.stores.cache.value.at[entityKey(entity)],
         now,
-      })) notePendingCleanup(entity, { quarantineConsent: false, origin: args.origin })
+      })) notePendingCleanup(entity, { quarantineConsent: false, origin: args.origin, confirmationRequired: true })
     }
   }
   /** A stashed transition for the current checkout is itself a reason to
@@ -1047,7 +1051,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           branch: branch ?? "",
           headSha: info.headSha,
           priorArmedKeys,
-          serverArmKeys: new Set((serverArms?.entries ?? []).map((entry) => `${repoKey(entry.repo)}#${entry.number}`)),
+          serverArmKeys: serverArms ? new Set(serverArms.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`)) : undefined,
         })
 
         const found = refs()
@@ -2433,6 +2437,26 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (!idleNow) { abort(); return }
       if (!autoEnabled()) { abort(); return }
       if (!sessionAttemptCurrent(originSession, session())) { abort(); return }
+      // A resume-created record (merge landed before the record existed,
+      // e.g. across a plugin upgrade) carries no originating consent:
+      // ask once explicitly before deleting anything — even on a clean
+      // tree — naming this exact checkout. Declining records the durable
+      // decline; confirming spends the requirement so retries don't re-ask.
+      if (pending.confirmationRequired) {
+        const confirmed = await ctx.dialogs.confirm({
+          title: `Clean up merged PR #${pull.number}?`,
+          description: `This checkout (${originSession.directory}) is on the merged PR's branch at its merged head, but Muninn has no cleanup record from when it merged — for example, it merged across a plugin upgrade. Clean it up now? This session moves to the base checkout, the worktree is removed, and the local branch ${pull.headBranch} is deleted.`,
+          confirm: "Clean up",
+          danger: true,
+        })
+        if (!confirmed) { declineAutoCleanup(pull, originSession); return }
+        ctx.stores.pendingCleanups.update((draft) => {
+          const entry = draft.entries.find((candidate) =>
+            candidate.sessionID === originSession.id && candidate.directory === originSession.directory &&
+            candidate.number === pull.number && repoKey(candidate.repo) === repoKey(pull.repo))
+          if (entry) delete entry.confirmationRequired
+        })
+      }
       const origin = { sessionID: originSession.id, directory: originSession.directory, repo }
       // Mutation-boundary guard for the flows, phase-aware: "pre" (before
       // the first mutation, session still in the doomed tree) awaits the
@@ -3561,7 +3585,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (!deleted)
               return failLeftover(`${args.blocker}; leftover deletion result unknown, so the local branch was not deleted`, { terminal: true })
             if (!deleted.deleted)
-              return failLeftover(`${args.blocker}; leftover files could not be deleted, so the local branch was not deleted: ${deleted.message ?? "deletion failed"}`)
+              return failLeftover(`${args.blocker}; leftover files could not be fully deleted, so the local branch was not deleted: ${deleted.message ?? "deletion failed"}${deleted.remaining && !(deleted.message ?? "").includes(deleted.remaining) ? `; remaining files held at ${deleted.remaining}` : ""}`)
             return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs }
           }
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) }).catch(() => undefined)

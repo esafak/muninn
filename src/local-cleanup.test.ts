@@ -21,6 +21,10 @@ describe("shouldResumePendingCleanup", () => {
     expect(shouldResumePendingCleanup({ ...base, landedPresent: true, liveMatch: false })).toBe(false)
     expect(shouldResumePendingCleanup({ ...base, landedPresent: true, pullMerged: false })).toBe(false)
   })
+  test("an unavailable arms read (undefined) is not evidence of no arm", () => {
+    expect(shouldResumePendingCleanup({ ...base, landedPresent: true, serverArmPresent: undefined })).toBe(false)
+    expect(shouldResumePendingCleanup({ ...base, priorArmed: true, serverArmPresent: undefined })).toBe(false)
+  })
 })
 
 describe("quarantineSkipAllowed", () => {

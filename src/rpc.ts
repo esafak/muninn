@@ -288,7 +288,7 @@ export const Muninn = Rpc.define({
     /** Permanently delete confirmed untracked/ignored leftover paths from a local worktree. Same per-path server re-verification as quarantineLocalLeftovers (exact root/linkage, branch/head, tracked cleanliness, manifest equality, safe relative paths, no symlink crossing or embedded repositories, currently untracked/ignored), plus a target symlink recheck immediately before the recursive remove. Only ever dispatched on an explicit Delete choice in the cleanup dialog — never unattended. */
     deleteLocalLeftovers: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string(), branch: z.string(), expectedHeadSha: z.string(), entries: z.array(z.object({ path: z.string(), manifest: z.string() })).max(32768) }),
-      output: z.object({ deleted: z.boolean(), message: z.string().optional() }),
+      output: z.object({ deleted: z.boolean(), remaining: z.string().optional(), message: z.string().optional() }),
     },
     /** Resolve directories to their physical paths (symlinks resolved server-side, dangling-symlink targets followed with a bounded hop count). A missing leaf resolves through its nearest existing ancestor so deleted subdirectories still classify; null for symlink loops, paths requiring lexical `..` guessing (filesystem order matters), or where no ancestor resolves. Occupancy and registration comparisons run on physical paths so an aliased session location cannot hide inside — or outside — the gated root. Unresolved entries fail closed in the caller, never silently equal or absent. */
     resolvePaths: {

@@ -21,7 +21,7 @@ import { validateModelSyntax } from "./candidates/model-id"
 import type { JudgeInput } from "./candidates/types"
 import { execFile } from "node:child_process"
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from "node:fs"
-import { chmod, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, readdir, rename, rmdir, unlink, writeFile } from "node:fs/promises"
 import { basename, dirname, isAbsolute, join, relative, resolve as resolveJoin, sep } from "node:path"
 import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
@@ -554,16 +554,20 @@ const listLocalLeftovers = async (directory: string) => {
  * tracked files beneath it (literal pathspecs), currently untracked or
  * ignored, no embedded or bare repository beneath it, and the filesystem
  * plan about to be disposed hashing exactly to the confirmed manifest. The
- * disposal is a single rename (archive) or recursive remove (delete, after
- * a target symlink recheck) per top-level path after an ancestor
- * revalidation, so nothing enters the disposed scope after validation. A
- * path that vanished since the confirmation is already gone and is skipped. */
-const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete") => {
+ * disposal is a single rename (archive) per top-level path after an ancestor
+ * revalidation; delete instead stages the verified target into an
+ * owner-only staging folder, revalidates the staged tree's identity
+ * (dev+inode) and manifest, and removes only verified entries bottom-up,
+ * reporting any partial deletion with the staging location. A path that
+ * vanished since the confirmation is already gone and is skipped. */
+const disposeLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[], mode: "archive" | "delete"): Promise<{ disposed: boolean; quarantine?: string; remaining?: string; message?: string }> => {
   if (!safeBranch(branch))
     return { disposed: false, message: "local branch name is not safe to clean up" }
   let quarantineRoot = ""
+  let deleteStagingRoot = ""
   let disposedAny = false
   let quarantineRootCreated = false
+  let deleteStagingCreated = false
   try {
     const root = await toplevelOf(directory).catch(() => "")
     if (!root || root !== directory)
@@ -574,7 +578,8 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
     const rootPhysical = resolveOnePath(root)
     if (!rootPhysical) return { disposed: false, message: "local tree root could not be resolved; leftover files kept" }
     quarantineRoot = join(dirname(root), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
-    const fail = (message: string) => ({ disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, message })
+    deleteStagingRoot = join(dirname(root), `.muninn-delete-staging-${process.pid}-${randomUUID()}`)
+    const fail = (message: string, remaining?: string) => ({ disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, remaining, message })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
     const gitStateBlocker = async (): Promise<string | undefined> => {
@@ -611,6 +616,7 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
       const target = join(root, ...segments)
       let cursor = root
       let missing = false
+      let targetIdentity: { dev: number; ino: number } | undefined
       for (const [index, segment] of segments.entries()) {
         cursor = join(cursor, segment)
         let stat
@@ -625,10 +631,13 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
         }
         if (stat.isSymbolicLink() && index < segments.length - 1)
           return fail(`leftover path ${path} crosses a symlink; kept`)
-        if (index === segments.length - 1 && !stat.isSymbolicLink()) {
-          const real = resolveOnePath(cursor)
-          if (!real || !(real === rootPhysical || real.startsWith(`${rootPhysical}${sep}`)))
-            return fail(`leftover path ${path} resolves outside the worktree; kept`)
+        if (index === segments.length - 1) {
+          targetIdentity = { dev: stat.dev, ino: stat.ino }
+          if (!stat.isSymbolicLink()) {
+            const real = resolveOnePath(cursor)
+            if (!real || !(real === rootPhysical || real.startsWith(`${rootPhysical}${sep}`)))
+              return fail(`leftover path ${path} resolves outside the worktree; kept`)
+          }
         }
       }
       if (missing) continue
@@ -706,32 +715,91 @@ const disposeLocalLeftovers = async (directory: string, canonicalDirectory: stri
           return fail(`leftover files could not be moved to quarantine: ${detail}`)
         }
       } else {
-        // Delete: re-verify the target itself immediately before removal —
-        // a path swapped for a symlink after collection must never redirect
-        // the recursive delete outside the confirmed scope.
-        let targetStat
+        // Delete via staging, never a recursive rm on the live tree:
+        // rename the verified target into an owner-only staging folder,
+        // revalidate the staged tree's identity (dev+ino captured during
+        // collection) and manifest, then delete only verified entries
+        // bottom-up — files unlinked, directories rmdir'd non-recursively
+        // so an unexpected child stops deletion instead of being swept.
+        // A staged mismatch restores the rename when the original path is
+        // free, else reports the staging folder as the recovery point
+        // (partial deletion is reported explicitly, never silently).
+        const staged = join(deleteStagingRoot, ...segments)
         try {
-          targetStat = lstatSync(target)
+          if (!deleteStagingCreated) {
+            await mkdir(deleteStagingRoot, { mode: 0o700 })
+            await chmod(deleteStagingRoot, 0o700)
+            deleteStagingCreated = true
+          }
+          await mkdir(dirname(staged), { recursive: true })
         } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error)
-          if (errorCode(error) === "ENOENT") continue
-          return fail(`leftover path ${path} could not be inspected; kept: ${detail}`)
+          return fail(`delete staging folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
         }
-        if (targetStat.isSymbolicLink())
-          return fail(`leftover path ${path} became a symlink; kept`)
         try {
-          await rm(target, { recursive: true })
-          disposedAny = true
+          await rename(target, staged)
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           if (errorCode(error) === "ENOENT") continue
-          return fail(`leftover files could not be deleted: ${detail}`)
+          return fail(`leftover files could not be staged for deletion: ${detail}`)
+        }
+        disposedAny = true
+        const restoreOrFail = async (message: string) => {
+          try {
+            await rename(staged, target)
+            return fail(message)
+          } catch {
+            return fail(`${message}; remaining files held at ${deleteStagingRoot}`, deleteStagingRoot)
+          }
+        }
+        let stagedStat
+        try {
+          stagedStat = lstatSync(staged)
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          return fail(`staged leftover path ${path} could not be inspected; remaining files held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
+        }
+        if (!targetIdentity || stagedStat.dev !== targetIdentity.dev || stagedStat.ino !== targetIdentity.ino)
+          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+        let stagedPlan: PlanNode[]
+        try {
+          stagedPlan = await collect(staged, path)
+        } catch (error) {
+          return restoreOrFail(error instanceof Error ? error.message : String(error))
+        }
+        const stagedManifest = createHash("sha256").update(leftoverManifestEncoding(stagedPlan.map((node) => {
+          const rel = relative(staged, node.target).split(sep).join("/")
+          return { path: rel ? `${path}/${rel}` : path, directory: node.directory }
+        }))).digest("hex")
+        if (stagedManifest !== entry.manifest)
+          return restoreOrFail(`leftover path ${path} changed since confirmation; kept`)
+        for (const node of stagedPlan) {
+          try {
+            if (node.directory) await rmdir(node.target)
+            else await unlink(node.target)
+          } catch (error) {
+            const detail = error instanceof Error ? error.message : String(error)
+            if (errorCode(error) === "ENOENT") continue
+            return fail(`leftover deletion stopped partway; some confirmed files were deleted and the remaining files are held at ${deleteStagingRoot}: ${detail}`, deleteStagingRoot)
+          }
+        }
+        // Staging parents for this entry are empty now; remove best-effort.
+        let parent = dirname(staged)
+        while (parent.startsWith(deleteStagingRoot) && parent !== dirname(deleteStagingRoot)) {
+          await rmdir(parent).catch(() => undefined)
+          if (parent === deleteStagingRoot) break
+          parent = dirname(parent)
         }
       }
     }
+    if (mode === "delete" && deleteStagingCreated) await rmdir(deleteStagingRoot).catch(() => undefined)
     return { disposed: true, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined }
   } catch (error) {
-    return { disposed: false, quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined, message: error instanceof Error ? error.message : String(error) }
+    return {
+      disposed: false,
+      quarantine: mode === "archive" && disposedAny ? quarantineRoot : undefined,
+      remaining: mode === "delete" && deleteStagingCreated ? deleteStagingRoot : undefined,
+      message: error instanceof Error ? error.message : String(error),
+    }
   }
 }
 
@@ -742,7 +810,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
 
 const deleteLocalLeftovers = async (directory: string, canonicalDirectory: string, branch: string, expectedHeadSha: string, entries: readonly { path: string; manifest: string }[]) => {
   const result = await disposeLocalLeftovers(directory, canonicalDirectory, branch, expectedHeadSha, entries, "delete")
-  return { deleted: result.disposed, message: result.message }
+  return { deleted: result.disposed, remaining: result.remaining, message: result.message }
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
  * verifies PR ownership and head identity; this re-checks tracked dirt at the
