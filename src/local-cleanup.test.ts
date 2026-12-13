@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, containsPath, fastForwardDecision, gitOutputLine, isCleanStatus, isSameRepo, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
+import { autoCleanupCandidate, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, fastForwardDecision, formatLeftoverEntries, gitOutputLine, isCleanStatus, isSafeLeftoverPath, isSameRepo, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, newLeftoverEntries, originSessionInTree, parseLeftoverStatus, parseWorktreeList, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldRecordCleanupFailure, untrackedFilesArg, worktreeOccupancyDecision } from "./local-cleanup"
 
 describe("cleanupSessionMatches", () => {
   test("does not redirect an in-flight merge cleanup after switching sessions", () => {
@@ -376,6 +376,167 @@ describe("cleanupResultMessage", () => {
     expect(cleanupResultMessage(false, false, "worktree was dirty")).toBe("worktree was dirty")
     expect(cleanupResultMessage(true, true, undefined, true)).toBe("session switched to the base checkout; local tree and branch deleted")
     expect(cleanupResultMessage(false, false, "removal failed", true)).toBe("session switched to the base checkout; old worktree left intact: removal failed")
+  })
+})
+
+describe("parseLeftoverStatus", () => {
+  test("parses only untracked and ignored status rows", () => {
+    expect(parseLeftoverStatus("?? docs/\0!! build/\0 M src/index.ts\0!! .env\0")).toEqual([
+      { path: "docs/", kind: "untracked" },
+      { path: "build/", kind: "ignored" },
+      { path: ".env", kind: "ignored" },
+    ])
+    expect(parseLeftoverStatus("")).toEqual([])
+  })
+
+  test("consumes the second path field of tracked rename rows", () => {
+    // A rename target literally starting with "??" must not become a bogus
+    // untracked entry from the rename's second NUL record.
+    expect(parseLeftoverStatus("R  old/name.txt\0??evil.txt\0?? real.txt\0")).toEqual([
+      { path: "real.txt", kind: "untracked" },
+    ])
+  })
+})
+
+describe("collapseLeftoverEntries", () => {
+  test("collapses entries nested under a topmost path", () => {
+    expect(collapseLeftoverEntries([
+      { path: "docs/plans/plan.md", kind: "ignored", files: 1 },
+      { path: "docs/", kind: "untracked", files: 3 },
+      { path: "docs/", kind: "ignored", files: 3 },
+      { path: "src/new.txt", kind: "untracked", files: 1 },
+    ])).toEqual([
+      { path: "docs/", kind: "untracked", files: 3 },
+      { path: "src/new.txt", kind: "untracked", files: 1 },
+    ])
+  })
+})
+
+describe("isSafeLeftoverPath", () => {
+  test("accepts only safe relative leftover paths", () => {
+    for (const path of ["docs/plans/plan.md", "build/", ".env", "src/new file.txt"])
+      expect(isSafeLeftoverPath(path)).toBe(true)
+    for (const path of ["", ".", "/absolute", "C:\\repo\\file", "../outside", "a/../../b", ".git/config", "a/./b"])
+      expect(isSafeLeftoverPath(path)).toBe(false)
+  })
+})
+
+describe("newLeftoverEntries", () => {
+  test("finds paths that appeared after confirmation", () => {
+    const confirmed = [{ path: "build/", kind: "ignored" as const, files: 2 }]
+    expect(newLeftoverEntries([{ path: "new.txt", kind: "untracked" as const, files: 1 }, ...confirmed], confirmed))
+      .toEqual([{ path: "new.txt", kind: "untracked", files: 1 }])
+    expect(newLeftoverEntries(confirmed, confirmed)).toEqual([])
+  })
+})
+
+describe("leftoverManifestEncoding", () => {
+  test("distinguishes different plans that naive joining would conflate", () => {
+    const one = [{ path: "a\nf:3:foo", directory: false }]
+    const two = [
+      { path: "a", directory: false },
+      { path: "foo", directory: false },
+    ]
+    expect(leftoverManifestEncoding(one)).not.toBe(leftoverManifestEncoding(two))
+    expect(leftoverManifestEncoding([{ path: "ab", directory: false }, { path: "c", directory: false }]))
+      .not.toBe(leftoverManifestEncoding([{ path: "a", directory: false }, { path: "bc", directory: false }]))
+    // Directory vs file at the same path is a different plan.
+    expect(leftoverManifestEncoding([{ path: "build", directory: true }]))
+      .not.toBe(leftoverManifestEncoding([{ path: "build", directory: false }]))
+    // Order-independent: the same plan encoded from any traversal order matches.
+    expect(leftoverManifestEncoding([...two].reverse())).toBe(leftoverManifestEncoding(two))
+  })
+})
+
+describe("leftoverEntriesEqual", () => {
+  test("binds consent to paths, kinds, counts, and embedded-repo flags", () => {
+    const confirmed = [
+      { path: "build/", kind: "ignored" as const, files: 2 },
+      { path: "docs/", kind: "untracked" as const, files: 1 },
+    ]
+    expect(leftoverEntriesEqual([...confirmed].reverse(), confirmed)).toBe(true)
+    // A directory that gained a file while the dialog was open changed scope.
+    expect(leftoverEntriesEqual([
+      { path: "build/", kind: "ignored", files: 3 },
+      { path: "docs/", kind: "untracked", files: 1 },
+    ], confirmed)).toBe(false)
+    expect(leftoverEntriesEqual([
+      { path: "build/", kind: "ignored", files: 2, embeddedRepo: true },
+      { path: "docs/", kind: "untracked", files: 1 },
+    ], confirmed)).toBe(false)
+    // Same count, different child under the directory: the manifest differs.
+    expect(leftoverEntriesEqual([
+      { path: "build/", kind: "ignored", files: 2, manifest: "other-children" },
+      { path: "docs/", kind: "untracked", files: 1 },
+    ], [{ path: "build/", kind: "ignored", files: 2, manifest: "original-children" }, confirmed[1]!])).toBe(false)
+    expect(leftoverEntriesEqual([{ path: "build/", kind: "ignored", files: 2 }], confirmed)).toBe(false)
+  })
+})
+
+describe("formatLeftoverEntries", () => {
+  test("formats sorted paths with counts and truncation", () => {
+    const entries = [
+      { path: "server/build/", kind: "ignored" as const, files: 9146 },
+      { path: "docs/plans/plan.md", kind: "untracked" as const, files: 1 },
+      { path: ".env", kind: "ignored" as const, files: 1 },
+    ]
+    expect(formatLeftoverEntries(entries)).toBe(".env (ignored); docs/plans/plan.md (untracked); server/build/ (ignored, 9146 files)")
+    expect(formatLeftoverEntries(entries, 2)).toBe(".env (ignored); docs/plans/plan.md (untracked); and 1 more path")
+    expect(formatLeftoverEntries([{ path: "vendor/repo/", kind: "untracked" as const, files: 1, embeddedRepo: true }]))
+      .toBe("vendor/repo/ (untracked, embedded repository)")
+  })
+})
+
+describe("leftoverCleanupOccupancyDecision", () => {
+  const idle = { busy: 10, idle: 20 }
+  const busy = { busy: 30, idle: 20 }
+
+  test("allows the prompt when every occupant is idle, flagging other sessions", () => {
+    expect(leftoverCleanupOccupancyDecision([{ id: "origin", directory: "/tree", time: idle }], "origin", "/tree", false))
+      .toEqual({ safe: true, otherSessions: false, otherSessionIDs: [] })
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: idle },
+      { id: "other", directory: "/tree/sub", time: idle },
+    ], "origin", "/tree", false)).toEqual({ safe: true, otherSessions: true, otherSessionIDs: ["other"] })
+  })
+
+  test("vetoes the prompt when any occupant is busy or unconfirmed", () => {
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: idle },
+      { id: "other", directory: "/tree", time: busy },
+    ], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "another session is active in the worktree; left it intact",
+      otherSessions: true,
+      otherSessionIDs: ["other"],
+    })
+    expect(leftoverCleanupOccupancyDecision([{ id: "other", directory: "/tree", time: idle }], "origin", "/tree", false)).toEqual({
+      safe: false,
+      message: "origin session is not confirmed in the worktree; left it intact",
+      otherSessions: true,
+      otherSessionIDs: ["other"],
+    })
+  })
+
+  test("ignores the origin after it has moved out", () => {
+    expect(leftoverCleanupOccupancyDecision([
+      { id: "origin", directory: "/tree", time: busy },
+      { id: "other", directory: "/tree", time: idle },
+    ], "origin", "/tree", true)).toEqual({ safe: true, otherSessions: true, otherSessionIDs: ["other"] })
+  })
+})
+
+describe("originSessionInTree", () => {
+  test("requires both the origin ID and an in-tree location", () => {
+    const sessions = [
+      { id: "origin", directory: "/repo" },
+      { id: "other", directory: "/tree/sub" },
+    ]
+    // Origin correctly at the base checkout after its move: not in the tree.
+    expect(originSessionInTree(sessions, "origin", "/tree")).toBe(false)
+    expect(originSessionInTree([{ id: "origin", directory: "/tree/sub" }], "origin", "/tree")).toBe(true)
+    expect(originSessionInTree(sessions, "other", "/tree")).toBe(true)
+    expect(originSessionInTree([], "origin", "/tree")).toBe(false)
   })
 })
 

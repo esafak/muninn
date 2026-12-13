@@ -316,6 +316,175 @@ export const cleanupActionFresh = (args: {
   return { fresh: true }
 }
 
+/** One topmost untracked/ignored path still present in a worktree. `files`
+ * counts the expanded files under a directory entry (already 1 for files).
+ * `embeddedRepo` marks a directory carrying its own `.git`: recursive
+ * deletion would erase that repository's history, which the outer index
+ * cannot see or protect, so such paths are refused rather than offered. */
+export interface LeftoverEntry {
+  path: string
+  kind: "untracked" | "ignored"
+  files: number
+  embeddedRepo?: boolean
+  /** Server hash over the entry's sorted descendant paths. Replacing one
+   * child with another under a confirmed directory changes the manifest even
+   * when the file count does not, binding consent to the exact deletion
+   * scope. */
+  manifest?: string
+}
+
+/** Most topmost paths a confirmation may consume. Beyond this the dialog
+ * cannot honestly describe the deletion scope, so cleanup refuses and names
+ * the count instead of asking. */
+export const MAX_CONFIRMABLE_LEFTOVER_PATHS = 50
+
+/** Parse `git status --porcelain=v1 -z` rows into leftover paths. Only the
+ * untracked (`??`) and ignored (`!!`) rows are leftovers; tracked changes are
+ * a different safety gate and are never offered for deletion here. Rename /
+ * copy rows carry a second NUL-separated path field, which is consumed and
+ * never mistaken for a status row of its own. */
+export const parseLeftoverStatus = (output: string): { path: string; kind: LeftoverEntry["kind"] }[] => {
+  const entries: { path: string; kind: LeftoverEntry["kind"] }[] = []
+  let skipNext = false
+  for (const record of output.split("\0").filter(Boolean)) {
+    if (skipNext) {
+      skipNext = false
+      continue
+    }
+    const code = record.slice(0, 2)
+    if (code.includes("R") || code.includes("C")) skipNext = true
+    const path = record.slice(3)
+    if (!path) continue
+    if (code === "??") entries.push({ path, kind: "untracked" })
+    else if (code === "!!") entries.push({ path, kind: "ignored" })
+  }
+  return entries
+}
+
+/** Drop entries nested under an earlier entry: deleting the parent path
+ * already deletes everything below it, and the confirmation should name each
+ * topmost path once. A kept entry nests a later one iff it equals one of the
+ * later entry's segment prefixes, so a set of kept paths decides each entry
+ * in time proportional to its depth. */
+export const collapseLeftoverEntries = (entries: readonly LeftoverEntry[]): LeftoverEntry[] => {
+  const sorted = [...entries].sort((a, b) => a.path.localeCompare(b.path))
+  const kept: LeftoverEntry[] = []
+  const keptPaths = new Set<string>()
+  for (const entry of sorted) {
+    const normalized = entry.path.replace(/\/+$/, "")
+    const segments = normalized.split("/")
+    const nested = segments.some((_, index) => keptPaths.has(segments.slice(0, index + 1).join("/")))
+    if (nested) continue
+    kept.push(entry)
+    keptPaths.add(normalized)
+  }
+  return kept
+}
+
+/** Whether a leftover path is safe to hand to the deletion RPC: relative, no
+ * traversal, and never the `.git` store itself. */
+export const isSafeLeftoverPath = (path: string): boolean => {
+  if (!path || path.includes("\0") || path.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(path)) return false
+  const segments = path.split("/").filter(Boolean)
+  return segments.length > 0 && segments[0] !== ".git" && segments.every((segment) => segment !== ".." && segment !== ".")
+}
+
+/** Entries present now that were not in the confirmed list, by path. */
+export const newLeftoverEntries = (current: readonly LeftoverEntry[], confirmed: readonly LeftoverEntry[]): LeftoverEntry[] => {
+  const seen = new Set(confirmed.map((entry) => entry.path))
+  return current.filter((entry) => !seen.has(entry.path))
+}
+
+/** Canonical encoding of an exact filesystem plan (each node's root-relative
+ * path and directory flag), hashed by the server into the entry manifest.
+ * Paths are length-prefixed by UTF-8 byte count, so filenames containing
+ * newlines or separator-like text cannot make two different plans encode
+ * identically. The manifest is derived from the plan that will actually be
+ * executed — never from a separate Git listing — so anything added after
+ * validation is outside the confirmed scope by construction. */
+export const leftoverManifestEncoding = (nodes: readonly { path: string; directory: boolean }[]): string => {
+  const sorted = [...nodes].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return sorted.map((node) => `${node.directory ? "d" : "f"}:${new TextEncoder().encode(node.path).length}:${node.path}`).join("\n")
+}
+
+/** Exact equality of two leftover listings (path, kind, expanded file count,
+ * embedded-repo flag). Consent binds to the confirmed contents: a directory
+ * that gained or lost files, or gained an embedded repository, while the
+ * dialog was open is a different deletion scope and must not proceed. */
+export const leftoverEntriesEqual = (a: readonly LeftoverEntry[], b: readonly LeftoverEntry[]): boolean => {
+  if (a.length !== b.length) return false
+  const byPath = new Map(a.map((entry) => [entry.path, entry]))
+  return b.every((entry) => {
+    const other = byPath.get(entry.path)
+    return other?.kind === entry.kind && other.files === entry.files && (other.embeddedRepo ?? false) === (entry.embeddedRepo ?? false) && (other.manifest ?? "") === (entry.manifest ?? "")
+  })
+}
+
+/** Compact, deterministic rendering of leftover paths for dialogs and toasts.
+ * Directories keep their trailing slash and carry their expanded file count;
+ * long lists are truncated with a remainder count so a huge build tree does
+ * not flood the confirmation. */
+export const formatLeftoverEntries = (entries: readonly LeftoverEntry[], limit = 12): string => {
+  const sorted = [...entries].sort((a, b) => a.path.localeCompare(b.path))
+  const shown = sorted.slice(0, Math.max(0, limit)).map((entry) =>
+    `${entry.path} (${entry.kind}${entry.files > 1 ? `, ${entry.files} files` : ""}${entry.embeddedRepo ? ", embedded repository" : ""})`)
+  const remaining = sorted.length - shown.length
+  return remaining > 0
+    ? [...shown, `and ${remaining} more path${remaining === 1 ? "" : "s"}`].join("; ")
+    : shown.join("; ")
+}
+
+/** Whether asking to delete leftover files is safe with respect to sessions
+ * in the tree: every occupant (the origin included, until it has moved out)
+ * must be idle or finished. A busy occupant vetoes the prompt entirely —
+ * deleting files under an active session is never offered. `otherSessions`
+ * flags idle non-origin sessions the confirmation must warn about. */
+export const leftoverCleanupOccupancyDecision = (
+  sessions: readonly {
+    id: string
+    directory: string
+    parentID?: string
+    outcome?: "succeeded" | "failed" | "interrupted"
+    time?: { busy?: number; idle?: number; archived?: number }
+  }[],
+  originSessionID: string,
+  directory: string,
+  originMoved: boolean,
+): { safe: boolean; message?: string; otherSessions: boolean; otherSessionIDs: string[] } => {
+  const finishedChild = (session: (typeof sessions)[number]): boolean =>
+    session.id !== originSessionID &&
+    session.parentID !== undefined &&
+    session.outcome !== undefined &&
+    session.time?.busy !== undefined &&
+    session.time.idle !== undefined &&
+    session.time.busy <= session.time.idle
+  const occupants = sessions.filter((session) =>
+    containsPath(directory, session.directory) &&
+    !finishedChild(session) &&
+    !(originMoved && session.id === originSessionID))
+  const idle = (session: (typeof sessions)[number]): boolean =>
+    session.time?.idle !== undefined && (session.time.busy === undefined || session.time.busy <= session.time.idle)
+  const otherSessionIDs = occupants.filter((session) => session.id !== originSessionID).map((session) => session.id).sort()
+  const otherSessions = otherSessionIDs.length > 0
+  if (occupants.some((session) => !idle(session)))
+    return { safe: false, message: "another session is active in the worktree; left it intact", otherSessions, otherSessionIDs }
+  if (!originMoved && !occupants.some((session) => session.id === originSessionID))
+    return { safe: false, message: "origin session is not confirmed in the worktree; left it intact", otherSessions, otherSessionIDs }
+  return { safe: true, otherSessions, otherSessionIDs }
+}
+
+/** Whether the latest session list places the origin session itself inside
+ * the tree being removed. Session lists span all projects and locations, so
+ * an ID match alone proves nothing — the resolved directory must also be
+ * inside the gated root. Used post-move, where the passive occupancy
+ * decision exempts the origin by ID. */
+export const originSessionInTree = (
+  sessions: readonly { id: string; directory: string }[],
+  originSessionID: string,
+  directory: string,
+): boolean =>
+  sessions.some((session) => session.id === originSessionID && containsPath(directory, session.directory))
+
 export const cleanupResultMessage = (treeRemoved: boolean, branchDeleted: boolean, detail?: string, sessionMoved = false): string => {
   const moved = sessionMoved ? "session switched to the base checkout; " : ""
   if (treeRemoved && branchDeleted) return `${moved}local tree and branch deleted`
