@@ -1,0 +1,19 @@
+.fallowrc.json
+  s_7ee39fb3eb472e::t_a07fe0be8e7489 2
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "bf509c09fc5a34bcd07b224397d3278686783958",
+  "prompts": {},
+  "sessions": {
+    "s_7ee39fb3eb472e": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8eadbf50ffeu3wyxIQWM62wgb",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
