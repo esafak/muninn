@@ -1,0 +1,34 @@
+src/armed-scheduler.test.ts
+  h_ea91e2db23540f 1-26
+src/armed-scheduler.ts
+  h_ea91e2db23540f 15,49-60,122-128,184-187,268-273
+src/armed-store.ts
+  h_ea91e2db23540f 46-47,50-65,110,116-140
+src/gui/definition.ts
+  h_ea91e2db23540f 202-235
+src/gui/hydration-policy.test.ts
+  h_ea91e2db23540f 336-383
+src/gui/hydration-policy.ts
+  h_ea91e2db23540f 343-353,382-386,389-391
+src/gui/window.tsx
+  h_ea91e2db23540f 43,167-334,993,997-999,1003-1006,1082,1135,1365,1399-1406,1432-1433,1439-1440,1508-1515,1743,1756-1759,2286-2287,2308-2311,2321-2327,2403-2408,2410-2411,2413,2415-2419,2631-2640,2651,2700-2703,2718-2771,2790-2794,3318,3454-3472,3497-3503
+src/index.ts
+  h_ea91e2db23540f 31,1017-1030
+src/local-cleanup.test.ts
+  h_ea91e2db23540f 2-54,736,738-740
+src/local-cleanup.ts
+  h_ea91e2db23540f 69-76,89,119-164
+src/rpc.ts
+  h_ea91e2db23540f 417-425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2d47415e5760160a1540cb26d49e07fd076e88a3",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
