@@ -1498,7 +1498,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           })
           // A failed refresh leaves chains intact, so gate the fast cadence on a
           // clean last refresh: an errored forge backs off to the normal tick.
-          .finally(() => schedulePollAt(meta.error !== null ? POLL_NORMAL_MS : pollInterval(chains().flatMap((chain) => chain.runs))))
+          // A pending cleanup for this checkout polls at fast cadence: the
+          // user expects the dialog/cleanup promptly after the merge lands,
+          // not up to a normal-cadence poll later.
+          .finally(() => schedulePollAt(meta.error !== null ? POLL_NORMAL_MS : hasPendingCleanup(current) ? POLL_FAST_MS : pollInterval(chains().flatMap((chain) => chain.runs))))
       } else {
         schedulePollAt(POLL_NORMAL_MS)
       }
@@ -2409,6 +2412,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     let physical: string | undefined
     let claimedPhysical = false
     let flowKind: CheckoutKind | undefined
+    // Set by the guard when a mutation boundary finds the origin session
+    // healthy-busy (not an evidence failure): settlement then refunds the
+    // attempt immediately instead of parking it for the full backoff.
+    let originBusyAbort = false
     // Settled before reporting APIs run: their failures must not refund.
     let outcomeSettled = false
     try {
@@ -2442,7 +2449,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         recordCleanupOutcomeOnce(pull, "origin session state could not be verified; left it intact")
         return
       }
-      if (!idleNow) { abort(); return }
+      // A busy origin no longer blocks reaching the prompt: showing the
+      // dialog is non-mutating, and every dispatch boundary rechecks idle
+      // (the guard waits boundedly for it). Only unavailable evidence
+      // (idleNow === undefined, handled above) retries with backoff here.
       if (!autoEnabled()) { abort(); return }
       if (!sessionAttemptCurrent(originSession, session())) { abort(); return }
       const origin = { sessionID: originSession.id, directory: originSession.directory, repo }
@@ -2454,6 +2464,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // drops the directory/idle requirements — the flows verify the
       // authoritative location phase-specifically — and re-reads consent
       // and session identity synchronously at invocation.
+      const grantLive = (): boolean => { const live = pendingFor(pull, originSession); return live !== undefined && !live.confirmationRequired }
+      const guardConsent = (phase: "pre" | "post"): boolean => {
+        if (phase === "post" && flowKind !== "canonical")
+          return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
+        return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
+      }
       const guard = async (phase: "pre" | "post"): Promise<boolean> => {
         // Canonical checkouts never relocate the session (switching branch
         // keeps the directory), so the canonical binding stays id+directory
@@ -2464,18 +2480,30 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // another window mid-flight — or the record expiring across a long
         // idle lookup — vetoes the next boundary instead of riding the
         // entry-time snapshot.
-        const grantLive = (): boolean => { const live = pendingFor(pull, originSession); return live !== undefined && !live.confirmationRequired }
-        if (phase === "post" && flowKind !== "canonical")
-          return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && session()?.id === originSession.id
-        if (phase === "post") return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
-        if (!(await originIdle(resolved))) return false
-        return grantLive() && autoEnabled() && !autoCleanupDeclined(pull) && sessionAttemptCurrent(originSession, session())
+        if (phase === "post") return guardConsent(phase)
+        // Pre-mutation: wait boundedly for the origin to go idle instead of
+        // aborting the whole flow (and its prompt) the instant the session
+        // is busy. The user answers the dialog as soon as the merge lands;
+        // consent/session are rechecked every pass, an unavailable read
+        // fails closed, and exhaustion classifies as a busy abort
+        // (immediate retry next poll, no backoff — see settlement below).
+        const deadline = Date.now() + 60_000
+        for (;;) {
+          const idle = await originIdle(resolved)
+          if (idle === true) break
+          if (idle === undefined) return false
+          originBusyAbort = true
+          if (Date.now() >= deadline) return false
+          if (!guardConsent(phase)) return false
+          await new Promise((resolve) => setTimeout(resolve, 2_000))
+        }
+        return guardConsent(phase)
       }
       // Unattended quarantining rides only on consent recorded at arm time
       // (pending record with quarantineConsent), re-read live at the
       // prompt/quarantine boundary rather than the entry snapshot;
       // observed forge-side merges keep the leftover prompt.
-      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, automatic: true, autoQuarantine: (): boolean => quarantineSkipAllowed(pendingFor(pull, originSession), pending.armID, landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`)) }
+      const explicit = { sessionID: originSession.id, directory: originSession.directory, physical: resolved, guard, guardConsent, automatic: true, autoQuarantine: (): boolean => quarantineSkipAllowed(pendingFor(pull, originSession), pending.armID, landedByKey.get(`${repoKey(pull.repo)}#${pull.number}`)) }
       const fastForward = ctx.stores.settings.value.fastForwardBase === true
       const classifiedKind = await checkoutKindClassified(origin.directory)
       if (classifiedKind === "unavailable") {
@@ -2556,9 +2584,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const baseMessage = [...parts, cleanup.message ?? ""].filter(Boolean).join(" · ")
       const message = !cleanup.deleted && recoveryPaths.length ? `${baseMessage} · recovery: files held at ${recoveryPaths.join(", ")}` : baseMessage
       // Settle retry state before reporting (below). Quarantined files spend
-      // the attempt (tree already modified); other retryable blocks refund
-      // with backoff. The ledger is global; toasts stay with the origin.
-      if (!autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) scheduleAutoCleanupRetry(attempt)
+      // the attempt (tree already modified); a healthy-busy abort refunds
+      // immediately (next poll retries — busy clears on its own, so the
+      // backoff would only strand a promptable cleanup for minutes); other
+      // retryable blocks refund with backoff. The ledger is global; toasts
+      // stay with the origin.
+      if (!autoCleanupSpendsAttempt(cleanup) && !recoveryPaths.length) {
+        if (originBusyAbort) abort()
+        else scheduleAutoCleanupRetry(attempt)
+      }
       outcomeSettled = true
       // Every non-deletion outcome is recorded (cleanup-failed deduped against the latest outcome).
       if (cleanup.deleted) {
@@ -3166,7 +3200,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       ],
     })
 
-  const sessionsAtWorktree = async (directory: string) => {
+  // Short-TTL cache: one cleanup attempt probes occupancy many times
+  // (entry idle, guard boundaries, occupant checks), and listing every
+  // project paginated takes seconds each time — that latency alone could
+  // stall an attempt past poll boundaries. 5s staleness is harmless for
+  // idle/occupancy decisions; the mutation guard's wait loop re-reads
+  // through this cache too.
+  type ListedSession = { id: string; directory: string; parentID: string | undefined; outcome: "failed" | "interrupted" | "succeeded" | undefined; time: { busy: number | undefined; idle: number | undefined; archived: number | undefined } }
+  let sessionsCache: { at: number; data: ListedSession[] } | undefined
+  const sessionsAtWorktree = async (directory: string): Promise<ListedSession[]> => {
+    if (sessionsCache && Date.now() - sessionsCache.at < 5_000) return sessionsCache.data
     const projects = await ctx.client.project.list()
     const lists = await Promise.all(projects.map(async (project) => {
       const first = await ctx.client.session.list({ project: project.id, limit: 100 })
@@ -3188,7 +3231,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         time: { busy: item.time.busy, idle: item.time.idle, archived: item.time.archived },
       }))
     }))
-    return lists.flat()
+    const flat = lists.flat()
+    sessionsCache = { at: Date.now(), data: flat }
+    return flat
   }
 
   /** Physical-path resolution for identity comparisons: symlinked session
@@ -3312,7 +3357,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
     fastForward: boolean,
-    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean },
+    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; automatic?: boolean },
   ): Promise<CleanupFlowResult> => {
     const client = ctx.client
     let branchDeleteAttempted = false
@@ -3425,7 +3470,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const cleanupTreeAndBranch = async (
     origin: { sessionID: string; directory: string; repo: RepoRef | null | undefined },
     pull: PullEntity,
-    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; automatic?: boolean; autoQuarantine?: () => boolean },
+    explicit?: { sessionID: string; directory: string; physical: string; guard?: (phase: "pre" | "post") => Promise<boolean>; guardConsent?: (phase: "pre" | "post") => boolean; automatic?: boolean; autoQuarantine?: () => boolean },
     recoveryPaths: string[] = [],
   ): Promise<CleanupFlowResult> => {
     // Leftover-mutation evidence, recorded where the disposal RPC returns
@@ -3468,8 +3513,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // can resolve in place: list them, ask for confirmation to delete them
       // along with the worktree and branch, and only then proceed. Declining
       // (or any recheck failing) returns the exact reason the branch was not
-      // deleted, for the caller's toast. Busy occupants never reach the
-      // dialog; idle non-origin sessions are named in it.
+      // deleted, for the caller's toast. Busy NON-origin occupants veto
+      // the dialog; a busy origin does not (prompt is non-mutating and
+      // dispatch rechecks idle, waiting boundedly for it); idle
+      // non-origin sessions are named in it.
       type LeftoverPromptResult =
         | { proceed: true; entries: LeftoverEntry[]; occupancyConfirmed?: boolean; occupancyConfirmedFor?: string[]; quarantine?: string }
         | { proceed: false; result: { deleted: false; attempted: boolean; moved: boolean; terminal?: boolean; needsConfirmation?: boolean; leftoversChanged?: boolean; message: string } }
@@ -3492,7 +3539,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (listed.entries.length > MAX_CONFIRMABLE_LEFTOVER_PATHS)
             return failLeftover(`${args.blocker}; too many leftover paths (${listed.entries.length}) to confirm safely, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}; remove some paths and retry`, { terminal: true })
           if (!listed.entries.length && !args.askOccupancy) return { proceed: true, entries: [] }
-          const mutationBlocker = async (): Promise<string | undefined> => {
+          // Prompt-mode checks consent/session identity only, never idle:
+          // showing the dialog is non-mutating, and the user should see it
+          // as soon as the merge lands. Idle is enforced at every actual
+          // dispatch boundary by the full guard (which waits boundedly).
+          const mutationBlocker = async (opts?: { prompt?: boolean }): Promise<string | undefined> => {
             if (!cleanupSessionMatches(origin.sessionID, session()?.id))
               return "active session changed during cleanup; left it intact"
             if (args.phase === "pre" && explicit) {
@@ -3502,7 +3553,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               if (liveID !== explicit.sessionID || liveDir !== explicit.directory || livePhysical !== explicit.physical)
                 return "session moved during cleanup; left it intact"
             }
-            if (explicit?.guard && !(await explicit.guard(args.phase)))
+            if (explicit?.guard && !(await (opts?.prompt && explicit.guardConsent ? explicit.guardConsent(args.phase) : explicit.guard(args.phase))))
               return "cleanup consent or session state changed; left it intact"
             if (args.phase === "pre" && explicit && (session()?.id !== explicit.sessionID || session()?.directory !== explicit.directory))
               return "session moved during cleanup; left it intact"
@@ -3527,10 +3578,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               return { safe: false, message: "active session moved back into the worktree; left it intact", otherSessions: decision.otherSessions, otherSessionIDs: decision.otherSessionIDs }
             return decision
           }
-          const beforePrompt = await mutationBlocker()
+          // Prompt eligibility: a busy ORIGIN alone never vetoes showing
+          // the dialog (dispatch rechecks idle at every mutation boundary
+          // and the guard waits boundedly for it); busy OTHER occupants
+          // still veto, since their tree is about to be deleted/moved.
+          const promptOccupantsIdle = async (): Promise<boolean> => {
+            const occupants = await physicalSessions(await sessionsAtWorktree(root), rootPhysical)
+            return occupants
+              .filter((occupant) => occupant.id !== origin.sessionID && containsPath(rootPhysical, occupant.directory))
+              .every((occupant) => occupant.time.idle !== undefined && (occupant.time.busy === undefined || occupant.time.busy <= occupant.time.idle))
+          }
+          const beforePrompt = await mutationBlocker({ prompt: true })
           if (beforePrompt) return failLeftover(`${args.blocker}; ${beforePrompt}`)
           const idle = await idleDecisionNow()
-          if (!idle.safe)
+          if (!idle.safe && !(await promptOccupantsIdle()))
             return failLeftover(idle.message ?? args.blocker)
           if (!listed.entries.length) {
             // No files to delete, but an idle non-origin session still blocks

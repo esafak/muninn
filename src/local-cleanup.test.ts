@@ -344,6 +344,15 @@ describe("locateCheckout", () => {
     ]
     expect(locateCheckout(conflicting, "/shared")).toBe("worktree")
   })
+
+  test("a project listing its own canonical checkout among its trees does not misroute it as a worktree", () => {
+    // Live failure shape (PR #76 cleanup): the host's tree list includes the
+    // main worktree, so the canonical dir appeared as its own project's tree
+    // and routed canonical cleanup into the linked-worktree flow.
+    const selfListed = [{ canonical: "/repo", trees: ["/repo", "/trees/a"] }]
+    expect(locateCheckout(selfListed, "/repo")).toBe("canonical")
+    expect(locateCheckout(selfListed, "/trees/a")).toBe("worktree")
+  })
 })
 
 describe("classifiedCheckoutKind", () => {
@@ -372,6 +381,13 @@ describe("classifiedCheckoutKind", () => {
         resolved: resolved({ "/repo-a": "/real/repo-a", "/trees/mystery": null }),
       }),
     ).toBe("unavailable")
+  })
+  test("a canonical checkout listed in its own project's trees classifies canonical, not worktree", () => {
+    const projects = [{ canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] }]
+    const all = resolved({ "/repo-a": "/real/repo-a", "/trees/a": "/real/trees/a" })
+    expect(classifiedCheckoutKind({ projects, degraded: false, directory: "/repo-a", resolved: all })).toBe("canonical")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/repo-a", resolved: all })).toBe("unavailable")
+    expect(classifiedCheckoutKind({ projects, degraded: true, directory: "/trees/a", resolved: all })).toBe("worktree")
   })
   test("fully resolved reads classify normally, degraded canonical reads retry", () => {
     const projects = [{ canonical: "/repo-a", trees: ["/trees/a"] }]
@@ -434,6 +450,12 @@ describe("locateCleanupProject", () => {
   test("resolves a canonical checkout to its own project before the session fallback", () => {
     expect(locateCleanupProject(projects, "/repo-b", "/repo-a")).toEqual({ id: "project-b", canonical: "/repo-b", registered: false })
     expect(locateCleanupProject(projects, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+  })
+
+  test("a project listing its own canonical checkout among its trees does not claim it as registered", () => {
+    const selfListed = [{ id: "project-a", canonical: "/repo-a", trees: ["/repo-a", "/trees/a"] }]
+    expect(locateCleanupProject(selfListed, "/repo-a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: false })
+    expect(locateCleanupProject(selfListed, "/trees/a", undefined)).toEqual({ id: "project-a", canonical: "/repo-a", registered: true })
   })
 
   test("fails closed without a listed session project or any match", () => {

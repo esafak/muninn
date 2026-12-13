@@ -421,9 +421,15 @@ export const classifiedCheckoutKind = (args: {
 }): CheckoutKind | "unavailable" => {
   const resolvedPath = (path: string): string | null => args.resolved.get(path) ?? null
   const directoryPhysical = resolvedPath(args.directory)
+  // A tree claim counts only when the tree is NOT that project's own
+  // canonical checkout (worktree listings include the main worktree):
+  // a canonical dir listed among its own project's trees must not
+  // misroute canonical cleanup into the linked-worktree flow.
   const verifiedTree =
     directoryPhysical !== null &&
-    args.projects.some((project) => project.trees.some((tree) => resolvedPath(tree) === directoryPhysical))
+    args.projects.some((project) =>
+      resolvedPath(project.canonical) !== directoryPhysical &&
+      project.trees.some((tree) => resolvedPath(tree) === directoryPhysical))
   if (verifiedTree) return "worktree"
   if (args.degraded) return "unavailable"
   if (
@@ -442,10 +448,13 @@ export const locateCheckout = (
   projects: readonly { canonical: string; trees: readonly string[] }[],
   directory: string,
 ): CheckoutKind => {
-  // Registered-tree claims beat canonical claims everywhere (the same
-  // precedence as locateCleanupProject): a directory both claimed decides the
-  // same way in routing and in cleanup ownership.
-  if (projects.some((project) => project.trees.includes(directory))) return "worktree"
+  // Registered-tree claims beat canonical claims across projects (the
+  // same precedence as locateCleanupProject): a directory claimed as one
+  // project's tree and another's canonical decides as worktree. But a
+  // project listing its OWN canonical checkout among its trees (worktree
+  // listings include the main worktree) is not a tree claim — the
+  // same-project canonical claim wins there.
+  if (projects.some((project) => project.canonical !== directory && project.trees.includes(directory))) return "worktree"
   if (projects.some((project) => project.canonical === directory)) return "canonical"
   return "unmanaged"
 }
@@ -465,7 +474,10 @@ export const locateCleanupProject = (
   directory: string,
   sessionCanonical: string | undefined,
 ): { id: string; canonical: string; registered: boolean } | { unknownRegistration: true } | undefined => {
-  const registered = projects.find((project) => project.trees?.includes(directory))
+  // Same-project canonical-in-trees exclusion as locateCheckout: a project
+  // listing its own canonical checkout among its trees must not claim it
+  // as a registered tree of itself.
+  const registered = projects.find((project) => project.canonical !== directory && project.trees?.includes(directory))
   if (registered) return { id: registered.id, canonical: registered.canonical, registered: true }
   const canonicalOwner = projects.find((project) => project.canonical === directory)
   if (canonicalOwner) return { id: canonicalOwner.id, canonical: canonicalOwner.canonical, registered: false }
