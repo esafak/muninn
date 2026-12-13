@@ -57,14 +57,14 @@ const POLICY_KEY = "arms/policy"
  * landing arm from a superseded one — the GUI uses it to keep/revoke
  * quarantine consent recorded under an arm ID. One record per PR (latest
  * attributable landing wins), retention-bounded on read. */
-export interface LandedArm {
+interface LandedArm {
   armID: string
   repo: RepoRef
   number: number
   at: number
 }
 
-export const LANDED_ARM_RETENTION_MS = 30 * 24 * 60 * 60_000
+const LANDED_ARM_RETENTION_MS = 30 * 24 * 60 * 60_000
 
 type JsonValue = Parameters<Plugin.Context["storage"]["set"]>[1]
 
