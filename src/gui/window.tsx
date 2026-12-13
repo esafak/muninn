@@ -3724,6 +3724,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             if (args.phase !== "pre" || !explicit?.guard) return false
             const rawOrigin = idle.rawSessions.find((candidate) => candidate.id === origin.sessionID)
             if (!rawOrigin) return false
+            // An archived origin listing is stale evidence, not presence:
+            // never bypass the missing-origin refusal on it.
+            if (rawOrigin.time.archived !== undefined) return false
             const resolvedOrigin = (await resolvePhysical([rawOrigin.directory])).get(rawOrigin.directory) ?? null
             if (resolvedOrigin === null || !containsPath(rootPhysical, resolvedOrigin)) return false
             // Scope to the decision's actual occupants: the full listing
@@ -3995,10 +3998,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // Prompt eligibility mirrors confirmLeftoverDeletion: a busy ORIGIN
         // alone never vetoes showing the dialog (dispatch rechecks idle,
         // waiting boundedly); busy OTHER occupants still veto here.
-        const originPresent = beforeSessions.some((s) => s.id === origin.sessionID && containsPath(rootPhysical, s.directory))
-        const othersIdle = beforeSessions
-          .filter((s) => s.id !== origin.sessionID && containsPath(rootPhysical, s.directory))
-          .every((s) => s.time.idle !== undefined && (s.time.busy === undefined || s.time.busy <= s.time.idle))
+        const originPresent = beforeSessions.some((s) => s.id === origin.sessionID && s.time.archived === undefined && containsPath(rootPhysical, s.directory))
+        const othersIdle = idleBefore.otherSessionIDs.every((id) => {
+          const occupant = beforeSessions.find((s) => s.id === id)
+          return occupant !== undefined && occupant.time.idle !== undefined && (occupant.time.busy === undefined || occupant.time.busy <= occupant.time.idle)
+        })
         // Guarded flows only, mirroring promptEligible: unguarded manual
         // callers cannot wait for idle after confirmation.
         if (!(explicit?.guard && originPresent && othersIdle))

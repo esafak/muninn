@@ -31,6 +31,17 @@ export const worktreeOccupancyDecision = (
 ): { safe: boolean; message?: string; otherSessionIDs?: string[] } => {
   const occupants = sessions.filter((session) => {
     if (!containsPath(directory, session.directory)) return false
+    // Archived sessions remain in session.list, but archiving does not
+    // stop execution: an archived non-origin session counts as an
+    // occupant only while it is not observed idle (busy or unconfirmed
+    // timing stays protective); an archived idle one is closed history
+    // and must not block cleanup forever.
+    const archivedIdle =
+      session.id !== originSessionID &&
+      session.time?.archived !== undefined &&
+      session.time.idle !== undefined &&
+      (session.time.busy === undefined || session.time.busy <= session.time.idle)
+    if (archivedIdle) return false
     // Completed agent children remain in session.list after their work is done.
     const finishedChild =
       session.id !== originSessionID &&
@@ -50,9 +61,11 @@ export const worktreeOccupancyDecision = (
     if (occupants.every((session) => session.id === originSessionID)) return { safe: true }
     return { safe: false, message: "another session still uses the old worktree; left it intact", otherSessionIDs }
   }
-  if (occupants.length === 1 && occupants[0]!.id === originSessionID) return { safe: true }
+  if (occupants.length === 1 && occupants[0]!.id === originSessionID && occupants[0]!.time?.archived === undefined) return { safe: true }
   if (otherSessionIDs.length)
     return { safe: false, message: "another session uses the worktree; left it intact", otherSessionIDs }
+  // No blockers, but the origin is absent or only present as an archived
+  // listing — stale evidence, not a live sole occupant.
   return { safe: false, message: "origin session is not confirmed as the sole worktree user; left it intact" }
 }
 
@@ -851,17 +864,24 @@ export const leftoverCleanupOccupancyDecision = (
     session.time?.busy !== undefined &&
     session.time.idle !== undefined &&
     session.time.busy <= session.time.idle
-  const occupants = sessions.filter((session) =>
-    containsPath(directory, session.directory) &&
-    !finishedChild(session) &&
-    !(originMoved && session.id === originSessionID))
   const idle = (session: (typeof sessions)[number]): boolean =>
     session.time?.idle !== undefined && (session.time.busy === undefined || session.time.busy <= session.time.idle)
+  // Archived non-origin sessions stay in the listing but are closed
+  // history when observed idle; archived busy/unconfirmed sessions stay
+  // protective (archiving does not stop execution). See
+  // worktreeOccupancyDecision.
+  const archivedIdle = (session: (typeof sessions)[number]): boolean =>
+    session.id !== originSessionID && session.time?.archived !== undefined && idle(session)
+  const occupants = sessions.filter((session) =>
+    containsPath(directory, session.directory) &&
+    !archivedIdle(session) &&
+    !finishedChild(session) &&
+    !(originMoved && session.id === originSessionID))
   const otherSessionIDs = occupants.filter((session) => session.id !== originSessionID).map((session) => session.id).sort()
   const otherSessions = otherSessionIDs.length > 0
   if (occupants.some((session) => !idle(session)))
     return { safe: false, message: "another session is active in the worktree; left it intact", otherSessions, otherSessionIDs }
-  if (!originMoved && !occupants.some((session) => session.id === originSessionID))
+  if (!originMoved && !occupants.some((session) => session.id === originSessionID && session.time?.archived === undefined))
     return { safe: false, message: "origin session is not confirmed in the worktree; left it intact", otherSessions, otherSessionIDs }
   return { safe: true, otherSessions, otherSessionIDs }
 }
