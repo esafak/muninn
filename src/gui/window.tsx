@@ -2577,7 +2577,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (cleanup.deleted) {
         ctx.toast.show({ title: `PR #${pull.number} cleaned up`, description: message, variant: "success" })
       } else if (outcomeRecorded) {
-        ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: message, variant: "default" })
+        ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: message, variant: "default" })
       }
       if (cleanup.deleted || cleanup.moved) void refresh({ full: true })
     } catch (error) {
@@ -2588,7 +2588,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const detail = `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`
         const recorded = recordCleanupOutcomeOnce(pull, detail)
         if (recorded && session()?.id === originSession.id)
-          ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: detail, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
       }
     } finally {
       mergeInFlight.delete(claim)
@@ -2702,7 +2702,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const detail = `${raw.message ?? "Local checkout left intact."}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
           if (shouldRecordCleanupFailure(raw.attempted, raw.deleted) || recoveryPaths.length || raw.leftoversChanged)
             record(pull, "branch-delete-failed", "manual", undefined, detail)
-          ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: detail, variant: "default" })
+          ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: detail, variant: "default" })
         }
         // Refresh after a confirmed mutation: a successful cleanup, or a
         // switch/move the flow reports. Gate failures never reach the flow,
@@ -2714,7 +2714,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     } catch (error) {
       // Pre-confirm reads and the confirm dialog itself can reject (transport
       // loss, torn-down host): never let that escape the click handler.
-      ctx.toast.show({ title: `PR #${pull.number} local branch not deleted`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
+      ctx.toast.show({ title: `PR #${pull.number} local cleanup did not complete`, description: `Local checkout could not be verified; left it intact: ${error instanceof Error ? error.message : String(error)}`, variant: "default" })
     } finally {
       cleanupPending.delete(directory)
     }
