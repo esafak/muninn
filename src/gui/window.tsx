@@ -3440,7 +3440,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               // as `false`, indistinguishable from Cancel) is not a refusal:
               // no durable decline, just needs-confirmation. A manual click
               // that reaches this prompt keeps the decline semantics.
-              if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
+              if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
               return failLeftover(`${args.blocker}; worktree removal was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted`, explicit?.automatic ? { needsConfirmation: true } : undefined)
             }
             const afterConfirm = await mutationBlocker()
@@ -3475,7 +3475,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
                 danger: true,
               })
           if (!ok) {
-            if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: origin.directory })
+            if (!explicit?.automatic) declineAutoCleanup(pull, { id: origin.sessionID, directory: explicit?.directory ?? origin.directory })
             return failLeftover(`${args.blocker}; leftover files were kept because quarantine was ${explicit?.automatic ? "not confirmed" : "declined"}, so the local branch was not deleted: ${formatLeftoverEntries(listed.entries, 8)}`, explicit?.automatic ? { needsConfirmation: true } : undefined)
           }
           // Recheck order matters: the (potentially long) re-listing runs

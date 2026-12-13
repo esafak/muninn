@@ -194,15 +194,29 @@ export const createArmedScheduler = (
             // skipping its quarantine confirmation on a guess. The one
             // exception is our own retained submission for this exact
             // arm+head finishing between poll windows: resume polling that
-            // exact UUID (submitMerge resumes without a second PUT) so its
-            // attributable completed outcome can record the tombstone
-            // before the arm is cleared.
+            // exact UUID so its attributable completed outcome can record
+            // the tombstone before the arm is cleared. resumeOnly makes a
+            // fresh PUT impossible even if the retained request vanished
+            // between the check and the call; retryable failures (thrown
+            // transport, quota unavailable) back off instead of disarming
+            // and losing the recovery chance. Only a pending resume whose
+            // returned attempt identity matches ours is polled; anything
+            // else (attemptGone, external, mismatch) falls through to the
+            // plain disarm with no evidence recorded.
             if (pull.state === "merged") {
               const attemptId = armDispatchAttemptId(arm.armID, pull.headSha)
               if (source.retainedAttempt?.(arm.repo, arm.number, attemptId, pull.headSha)) {
-                const resumed = await source.submitMerge(arm.repo, arm.number, arm.method, pull.headSha, auth, undefined, { origin: "armed", attemptId }).catch(() => undefined)
-                if (resumed && !resumed.merged && resumed.pending && resumed.uuid) {
-                  launchPoll(arm, pull.headSha, resumed.uuid, resumed.external !== true && resumed.attemptId === attemptId)
+                const resumed = await source.submitMerge(arm.repo, arm.number, arm.method, pull.headSha, auth, undefined, { origin: "armed", attemptId, resumeOnly: true }).catch(() => undefined)
+                if (!resumed) {
+                  deferredUntil.set(dkey, Date.now() + TICK_MS)
+                  continue
+                }
+                if (!resumed.merged && resumed.unavailable) {
+                  deferredUntil.set(dkey, resumed.unavailable.retryAfter + 1_000)
+                  continue
+                }
+                if (!resumed.merged && resumed.pending && resumed.uuid && resumed.attemptId === attemptId) {
+                  launchPoll(arm, pull.headSha, resumed.uuid, resumed.external !== true)
                   continue
                 }
               }
