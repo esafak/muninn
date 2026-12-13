@@ -1759,7 +1759,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Normalise: only the canonical path reports the base-update attempt.
       const cleanup = { ...raw, fastForwardAttempted: "fastForwardAttempted" in raw ? raw.fastForwardAttempted : false }
       if (cleanup.deleted) {
-        record(pull, "branch-deleted", via, method)
+        record(pull, "branch-deleted", via, method, cleanup.message)
         description += ` · ${cleanup.message}`
       } else {
         const detail = `${cleanup.message}${recoveryPaths.length ? ` · recovery: files held at ${recoveryPaths.join(", ")}` : ""}`
@@ -2951,8 +2951,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         proceed: false,
         result: { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message },
       })
-      const sameSessionIDs = (a: readonly string[], b: readonly string[]): boolean =>
-        a.length === b.length && a.every((id) => b.includes(id))
+      const coveredBy = (ids: readonly string[], consented: readonly string[]): boolean =>
+        ids.every((id) => consented.includes(id))
       const confirmLeftoverDeletion = async (args: { phase: "pre" | "post"; blocker: string; authoritativeDirectory?: string; canonicalDirectory?: string; askOccupancy?: boolean; consentedOccupants?: readonly string[] }): Promise<LeftoverPromptResult> => {
         try {
           const listed = await client.rpc(Muninn).listLocalLeftovers({ directory: root })
@@ -3010,8 +3010,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             // whose move then failed). The occupancy itself is consented to —
             // once, for exactly the occupants named: a later pass with the
             // same occupant set reuses that consent instead of re-asking.
-            if (!idle.otherSessions) return { proceed: true, entries: [] }
-            if (args.consentedOccupants && sameSessionIDs(args.consentedOccupants, idle.otherSessionIDs))
+            // Freshly checked and nobody remains: report it as confirmed-clear
+            // (empty set) so callers holding an older consented set don't
+            // abort on a stale snapshot.
+            if (!idle.otherSessions) return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: [] }
+            if (args.consentedOccupants && coveredBy(idle.otherSessionIDs, args.consentedOccupants))
               return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
             const ok = await ctx.dialogs.confirm({
               title: `Remove worktree for PR #${pull.number}?`,
@@ -3028,7 +3031,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             const idleAfter = await idleDecisionNow()
             if (!idleAfter.safe)
               return failLeftover(idleAfter.message ?? args.blocker)
-            if (!sameSessionIDs(idleAfter.otherSessionIDs, idle.otherSessionIDs))
+            if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
               return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
             return { proceed: true, entries: [], occupancyConfirmed: true, occupancyConfirmedFor: idle.otherSessionIDs }
           }
@@ -3061,11 +3064,12 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const idleAfter = await idleDecisionNow()
           if (!idleAfter.safe)
             return failLeftover(idleAfter.message ?? args.blocker)
-          if (!sameSessionIDs(idleAfter.otherSessionIDs, idle.otherSessionIDs))
+          if (!coveredBy(idleAfter.otherSessionIDs, idle.otherSessionIDs))
             return failLeftover(`${args.blocker}; worktree occupants changed while confirming, so the local branch was not deleted; retry cleanup`)
           const finalGuard = await mutationBlocker()
           if (finalGuard) return failLeftover(`${args.blocker}; ${finalGuard}`)
           const quarantined = await client.rpc(Muninn).quarantineLocalLeftovers({ directory: root, canonicalDirectory: args.canonicalDirectory ?? "", branch: pull.headBranch, expectedHeadSha: pull.headSha, entries: listed.entries.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })) })
+          if (quarantined.quarantine && !recoveryPaths.includes(quarantined.quarantine)) recoveryPaths.push(quarantined.quarantine)
           if (!quarantined.quarantined)
             return failLeftover(`${args.blocker}; leftover files could not be quarantined, so the local branch was not deleted: ${quarantined.message ?? "quarantine failed"}${quarantined.quarantine ? ` (quarantine folder: ${quarantined.quarantine})` : ""}`)
           return { proceed: true, entries: listed.entries, occupancyConfirmedFor: idle.otherSessionIDs, quarantine: quarantined.quarantine }
@@ -3310,7 +3314,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const finalIdle = leftoverCleanupOccupancyDecision(finalOccupants, origin.sessionID, rootPhysical, true)
       if (!finalIdle.safe)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, finalIdle.message, sessionMoved) }
-      if (!sameSessionIDs(finalIdle.otherSessionIDs, consentedOccupants ?? []))
+      if (!coveredBy(finalIdle.otherSessionIDs, consentedOccupants ?? []))
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, "worktree occupants changed; retry cleanup so the current occupants can be confirmed", sessionMoved) }
       // Latest occupancy data vetoes an origin found back in the old tree
       // (the passive decision exempts it by ID), and the authoritative
@@ -3338,9 +3342,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // prompt helper for post-move prompts); eliminating that race needs
       // host coordination.
       const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: root, canonicalDirectory: canonical, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+      if (removal.holding && !recoveryPaths.includes(removal.holding)) recoveryPaths.push(removal.holding)
       if (!removal.removed)
         return { deleted: false, attempted: branchDeleteAttempted, moved: sessionMoved, message: cleanupResultMessage(false, false, removal.message ?? "worktree could not be removed", sessionMoved) }
-      if (removal.holding && !recoveryPaths.includes(removal.holding)) recoveryPaths.push(removal.holding)
       // The tree is gone but a host registry row may remain: refresh prunes
       // rows for missing directories, so a later cleanup in this or another
       // project does not trip over the stale registration.

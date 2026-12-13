@@ -38,8 +38,8 @@ const safeBranch = (branch: string): boolean => Boolean(branch) && !branch.start
  * single row — `=all` would enumerate every file inside ignore dirs. Only
  * `!!` rows count: an untracked-files mode may also surface `??` rows, which
  * are the strict status check's concern, not this gate's. */
-const ignoredStatus = async (directory: string): Promise<string> =>
-  (await exec("git", ["-C", directory, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
+const ignoredStatus = async (directory: string, prefix: readonly string[] = ["-C", directory]): Promise<string> =>
+  (await exec("git", [...prefix, "status", "--porcelain", "--ignored", "--untracked-files=normal"], { timeout: 5_000 })).stdout
     .split("\n").filter((line) => line.startsWith("!!")).join("\n")
 const checkLocalWorktree = async (directory: string, branch: string, expectedHeadSha: string, trackedOnly = false, includeIgnored = false) => {
   if (!safeBranch(branch)) return { eligible: false, message: "local branch name is not safe to remove" }
@@ -161,18 +161,30 @@ const resolvePaths = (directories: readonly string[]): (string | null)[] => dire
  * symlink TARGET's directory, as Git resolves it. Neither path.join nor
  * realpathSync can be trusted here: both collapse `..` lexically first
  * (join always; Bun's realpathSync empirically too), which disagrees with
- * the kernel whenever a segment is a symlink. Separators split on the
- * platform separator only (plus `/` on Windows), so literal backslashes in
- * POSIX filenames survive. Every component must exist (identity targets
- * always do); anything unresolvable or looping fails closed with null. */
-const resolveGitMetadataPath = (containingFile: string, value: string): string | null => {
-  if (!value) return null
-  const raw = isAbsolute(value) ? value : `${dirname(containingFile)}${sep}${value}`
-  if (!isAbsolute(raw)) return null
-  const splitComponents = (path: string): string[] =>
-    path.split(sep).flatMap((part) => (sep === "\\" ? part.split("/") : [part])).filter((part) => part !== "" && part !== ".")
-  let queue = splitComponents(raw)
-  const resolved: string[] = []
+ * the kernel whenever a segment is a symlink. The platform root (POSIX
+ * `/`, Windows drive `C:\` or UNC share) is carried separately from the
+ * segment stack so candidates never become `\C:\...` and `..` can never
+ * pop the root; drive-relative (`C:foo`) and rooted-without-drive (`\foo`)
+ * forms fail closed. Separators split on the platform separator only
+ * (plus `/` on Windows), so literal backslashes in POSIX filenames
+ * survive. Every component must exist (identity targets always do);
+ * anything unresolvable or looping fails closed with null. */
+const splitPathComponents = (path: string): string[] =>
+  path.split(sep).flatMap((part) => (sep === "\\" ? part.split("/") : [part])).filter((part) => part !== "" && part !== ".")
+const parsePathRoot = (path: string): { root: string; segments: string[] } | null => {
+  if (sep !== "\\") return path.startsWith("/") ? { root: "/", segments: splitPathComponents(path) } : null
+  const drive = path.match(/^[a-zA-Z]:[\\/]/)
+  if (drive) return { root: `${path[0]!.toUpperCase()}:\\`, segments: splitPathComponents(path.slice(3)) }
+  if (path.startsWith("\\\\")) {
+    const parts = splitPathComponents(path)
+    return parts.length >= 2 ? { root: `\\\\${parts[0]}${sep}${parts[1]}${sep}`, segments: parts.slice(2) } : null
+  }
+  return null
+}
+const resolvePathComponents = (root: string, initial: readonly string[], valueSegments: readonly string[]): string | null => {
+  let currentRoot = root
+  const resolved = [...initial]
+  let queue = [...valueSegments]
   let follows = 0
   while (queue.length) {
     const component = queue.shift()!
@@ -180,7 +192,7 @@ const resolveGitMetadataPath = (containingFile: string, value: string): string |
       resolved.pop()
       continue
     }
-    const candidate = `${sep}${[...resolved, component].join(sep)}`
+    const candidate = `${currentRoot}${[...resolved, component].join(sep)}`
     let stat
     try {
       stat = lstatSync(candidate)
@@ -195,13 +207,32 @@ const resolveGitMetadataPath = (containingFile: string, value: string): string |
       } catch {
         return null
       }
-      if (isAbsolute(target)) resolved.length = 0
-      queue = [...splitComponents(target), ...queue]
+      if (isAbsolute(target)) {
+        const parsed = parsePathRoot(target)
+        if (!parsed) return null
+        currentRoot = parsed.root
+        resolved.length = 0
+        queue = [...parsed.segments, ...queue]
+      } else {
+        queue = [...splitPathComponents(target), ...queue]
+      }
       continue
     }
     resolved.push(component)
   }
-  return `${sep}${resolved.join(sep)}`
+  return `${currentRoot}${resolved.join(sep)}`
+}
+const resolveGitMetadataPath = (containingFile: string, value: string): string | null => {
+  if (!value) return null
+  if (sep === "\\" && /^[a-zA-Z]:/.test(value) && !/^[a-zA-Z]:[\\/]/.test(value)) return null
+  if (isAbsolute(value)) {
+    const parsed = parsePathRoot(value)
+    return parsed ? resolvePathComponents(parsed.root, [], parsed.segments) : null
+  }
+  const base = resolveOnePath(dirname(containingFile))
+  if (!base) return null
+  const parsedBase = parsePathRoot(base)
+  return parsedBase ? resolvePathComponents(parsedBase.root, parsedBase.segments, splitPathComponents(value)) : null
 }
 /** Exact worktree root of a directory, plus whether it is linked to the given
  * canonical checkout (shared git-common-dir, listed, and not the canonical
@@ -280,14 +311,25 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const originalBacklink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
     if (resolveGitMetadataPath(join(gitDir, "gitdir"), originalBacklink) !== resolveOnePath(join(toplevel, ".git")))
       return { removed: false, message: "worktree admin backlink does not match this checkout; left intact" }
-    const cleanlinessBlocker = async (dir: string): Promise<string | undefined> => {
-      const current = (await exec("git", ["-C", dir, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
+    // The pointer is bound pre-rename too (regular file, resolves to the
+    // verified admin entry from this location); its exact bytes are captured
+    // and required unchanged after the rename, so no post-rename resolution
+    // against the moved tree is ever needed.
+    if (!lstatSync(join(toplevel, ".git")).isFile())
+      return { removed: false, message: "worktree .git is not a regular file; left intact" }
+    const originalPointerBytes = readFileSync(join(toplevel, ".git"), "utf8")
+    const originalPointer = originalPointerBytes.trim().startsWith("gitdir: ") ? originalPointerBytes.trim().slice("gitdir: ".length).trim() : ""
+    if (!originalPointer || resolveGitMetadataPath(join(toplevel, ".git"), originalPointer) !== resolveOnePath(gitDir))
+      return { removed: false, message: "worktree .git pointer does not match the verified admin entry; left intact" }
+    const cleanlinessBlocker = async (dir: string, explicitGitDir = false): Promise<string | undefined> => {
+      const prefix = explicitGitDir ? ["--git-dir", gitDir, "--work-tree", dir] : ["-C", dir]
+      const current = (await exec("git", [...prefix, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
       if (current !== branch) return "local worktree is not on the PR branch; left it intact"
-      const head = (await exec("git", ["-C", dir, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
+      const head = (await exec("git", [...prefix, "rev-parse", `refs/heads/${branch}`], { timeout: 5_000 })).stdout.trim()
       if (head !== expectedHeadSha) return "local branch differs from the merged PR head; left it intact"
-      const status = (await exec("git", ["-C", dir, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
+      const status = (await exec("git", [...prefix, "status", "--porcelain", untrackedFilesArg(false)], { timeout: 5_000 })).stdout
       if (!isCleanStatus(status)) return "local worktree has changes; left it intact"
-      if (!isCleanStatus(await ignoredStatus(dir))) return "local worktree has ignored files; left it intact"
+      if (!isCleanStatus(await ignoredStatus(dir, prefix))) return "local worktree has ignored files; left it intact"
       return undefined
     }
     const blocker = await cleanlinessBlocker(directory)
@@ -309,6 +351,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     const adminHeld = join(holdingRoot, `.admin-${basename(gitDir)}`)
     const recoveryRef = `refs/muninn/recovery/${randomUUID()}`
     let adminMoved = false
+    let recoveryRefCreated = false
     await writeFile(join(holdingRoot, "muninn-holding.json"), `${JSON.stringify({
       originalPath: toplevel,
       heldPath: held,
@@ -321,33 +364,18 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
     }, null, 2)}\n`)
     await rename(toplevel, held)
     try {
-      // The held tree's `.git` pointer must name the admin entry Git reported
-      // for this checkout before any Git command follows it (repair would
-      // otherwise trust a tampered pointer aimed at another worktree). A
-      // relative pointer was written against the ORIGINAL location, so it
-      // resolves against the original containing file, not the held one —
-      // repair rewrites it to the held path only after this check passes.
+      // No repair pass: Git's broad repair follows the held tree's `.git`
+      // pointer and can rewrite another worktree's backlink when a relative
+      // pointer resolves through a symlink alias. Identity was bound
+      // pre-rename (pointer + backlink vs this checkout); here the held
+      // `.git` must be a regular file with unchanged bytes, and cleanliness
+      // runs with explicit --git-dir/--work-tree so no metadata is touched.
       if (!lstatSync(join(held, ".git")).isFile())
         throw new Error("worktree .git is not a regular file; left intact")
-      const gitFile = readFileSync(join(held, ".git"), "utf8").trim()
-      const pointer = gitFile.startsWith("gitdir: ") ? gitFile.slice("gitdir: ".length).trim() : ""
-      if (!pointer || resolveGitMetadataPath(join(toplevel, ".git"), pointer) !== resolveOnePath(gitDir))
-        throw new Error("worktree .git pointer does not match the verified admin entry; left intact")
-      // Force absolute metadata on repair: with useRelativePaths the pointer
-      // would be rewritten relative to the held location and break on
-      // rollback rename-back. Absolute form is valid from either location,
-      // including after a partially-failed repair.
-      await exec("git", ["-c", "worktree.useRelativePaths=false", "--git-dir", commonDir, "worktree", "repair", "--", held], { timeout: 30_000 })
-      const postBlocker = await cleanlinessBlocker(held)
+      if (readFileSync(join(held, ".git"), "utf8") !== originalPointerBytes)
+        throw new Error("worktree .git changed during removal; left intact")
+      const postBlocker = await cleanlinessBlocker(held, true)
       if (postBlocker) throw new Error(`worktree changed during removal (${postBlocker})`)
-      // The admin entry is the per-worktree git dir Git itself reported for
-      // this checkout (captured above as gitDir, and bound to this checkout
-      // by the pre-rename backlink check) — never a path parsed from the held
-      // tree's `.git` pointer. After repair, its backlink must name the held
-      // tree before anything moves.
-      const backlink = readFileSync(join(gitDir, "gitdir"), "utf8").trim()
-      if (resolveGitMetadataPath(join(gitDir, "gitdir"), backlink) !== resolveOnePath(join(held, ".git")))
-        throw new Error("worktree admin backlink does not match the held tree; left intact")
       if (existsSync(join(gitDir, "locked")))
         throw new Error("worktree is locked; left intact")
       // Preserve the merged tip against GC once the branch ref is deleted:
@@ -356,6 +384,7 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
       // Named in the manifest (written before the first rename); removed
       // again only on a full rollback.
       await exec("git", ["-C", canonicalDirectory, "update-ref", recoveryRef, expectedHeadSha], { timeout: 30_000 })
+      recoveryRefCreated = true
       // Atomic rename only — a cross-volume move (EXDEV) refuses and rolls
       // the tree back intact rather than copying metadata non-atomically.
       await rename(gitDir, adminHeld)
@@ -366,34 +395,13 @@ const removeLocalWorktree = async (directory: string, canonicalDirectory: string
         if (adminMoved) await rename(adminHeld, gitDir)
         await rename(held, toplevel)
       } catch {
-        return { removed: false, message: `worktree removal failed and the tree could not be restored; preserved at ${held}${adminMoved ? ` (admin entry at ${adminHeld})` : ""}: ${detail}` }
+        return { removed: false, holding: holdingRoot, message: `worktree removal failed and the tree could not be restored; preserved at ${held}${adminMoved ? ` (admin entry at ${adminHeld})` : ""}: ${detail}` }
       }
-      // Repair follows the restored tree's `.git` pointer, so it is
-      // revalidated against Git's captured admin entry right now — never a
-      // cached flag from before the failure. Repairs above force absolute
-      // metadata, so a pointer Git rewrote (even partially, before failing)
-      // stays valid from the restored path and revalidates here; a `.git`
-      // that is not a regular file (e.g. replaced by a symlink while held)
-      // never verifies and is left exactly as found.
-      const restoredPointerVerified = (): boolean => {
-        try {
-          if (!lstatSync(join(toplevel, ".git")).isFile()) return false
-          const restoredFile = readFileSync(join(toplevel, ".git"), "utf8").trim()
-          const restoredPointer = restoredFile.startsWith("gitdir: ") ? restoredFile.slice("gitdir: ".length).trim() : ""
-          return Boolean(restoredPointer) && resolveGitMetadataPath(join(toplevel, ".git"), restoredPointer) === resolveOnePath(gitDir)
-        } catch {
-          return false
-        }
-      }
-      const rollbackVerified = restoredPointerVerified()
-      if (!rollbackVerified)
-        return { removed: false, message: `worktree removal failed; left intact (registration not repaired: identity unverified): ${detail}` }
-      try {
-        await exec("git", ["-c", "worktree.useRelativePaths=false", "--git-dir", commonDir, "worktree", "repair", "--", toplevel], { timeout: 30_000 })
-      } catch {
-        return { removed: false, message: `worktree removal failed; tree restored at its original path but registration may need repair: ${detail}` }
-      }
-      if (recoveryRef)
+      // No repair on rollback: metadata was never rewritten (held-tree
+      // checks used explicit --git-dir/--work-tree), so renaming both halves
+      // back restores the exact original registration, relative forms and
+      // all. The recovery ref is dropped only on this fully-restored path.
+      if (recoveryRefCreated)
         await exec("git", ["-C", canonicalDirectory, "update-ref", "-d", recoveryRef], { timeout: 30_000 }).catch(() => undefined)
       return { removed: false, message: `worktree removal failed; left it intact: ${detail}` }
     }
@@ -495,7 +503,8 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
   if (!safeBranch(branch))
     return { quarantined: false, message: "local branch name is not safe to clean up" }
   let quarantineRoot = ""
-  let quarantineCreated = false
+  let movedAny = false
+  let quarantineRootCreated = false
   try {
     const root = await toplevelOf(directory).catch(() => "")
     if (!root || root !== directory)
@@ -506,7 +515,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
     const rootPhysical = resolveOnePath(root)
     if (!rootPhysical) return { quarantined: false, message: "local tree root could not be resolved; leftover files kept" }
     quarantineRoot = join(dirname(root), `.muninn-quarantine-${process.pid}-${randomUUID()}`)
-    const fail = (message: string) => ({ quarantined: false, quarantine: quarantineCreated ? quarantineRoot : undefined, message })
+    const fail = (message: string) => ({ quarantined: false, quarantine: movedAny ? quarantineRoot : undefined, message })
     const filesUnder = async (args: readonly string[]): Promise<string[]> =>
       (await exec("git", ["-C", root, ...args], { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.split("\0").filter(Boolean)
     const gitStateBlocker = async (): Promise<string | undefined> => {
@@ -532,14 +541,6 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
         plan.push(...await collect(join(target, name), displayPath))
       plan.push({ target, directory: true })
       return plan
-    }
-    // Owner-only from creation, before anything moves: ignored secrets
-    // (e.g. a 0644 .env) must not become readable by other local users when
-    // the quarantine folder sits beside a 0700 worktree.
-    if (entries.length) {
-      await mkdir(quarantineRoot, { mode: 0o700 })
-      await chmod(quarantineRoot, 0o700)
-      quarantineCreated = true
     }
     for (const entry of entries) {
       const path = entry.path
@@ -567,7 +568,7 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
           return fail(`leftover path ${path} crosses a symlink; kept`)
         if (index === segments.length - 1 && !stat.isSymbolicLink()) {
           const real = resolveOnePath(cursor)
-          if (!real || !(real === rootPhysical || real.startsWith(`${rootPhysical}/`)))
+          if (!real || !(real === rootPhysical || real.startsWith(`${rootPhysical}${sep}`)))
             return fail(`leftover path ${path} resolves outside the worktree; kept`)
         }
       }
@@ -579,8 +580,18 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
         filesUnder(["ls-files", "-z", "--others", "--exclude-standard", "--", `:(literal)${path}`]),
         filesUnder(["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", `:(literal)${path}`]),
       ])
-      if (!untracked.length && !ignored.length)
-        return fail(`leftover path ${path} is not an untracked or ignored path; kept`)
+      if (!untracked.length && !ignored.length) {
+        // Empty ignored/untracked directories emit no ls-files rows; accept
+        // only an exact scoped-status row for this path (a scoped query can
+        // also return an ignored ancestor instead of the requested child).
+        let acceptedEmptyDir = false
+        if (lstatSync(target).isDirectory()) {
+          const statusOut = (await exec("git", ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignored=matching", "--", `:(literal)${path}`], { timeout: 30_000, maxBuffer: 16 * 1024 * 1024 })).stdout
+          acceptedEmptyDir = parseLeftoverStatus(statusOut).some((statusEntry) => statusEntry.path === path)
+        }
+        if (!acceptedEmptyDir)
+          return fail(`leftover path ${path} is not an untracked or ignored path; kept`)
+      }
       let plan: PlanNode[]
       try {
         plan = await collect(target, path)
@@ -589,28 +600,50 @@ const quarantineLocalLeftovers = async (directory: string, canonicalDirectory: s
       }
       if (planManifest(plan) !== entry.manifest)
         return fail(`leftover path ${path} changed since confirmation; kept`)
+      const destination = join(quarantineRoot, ...segments)
       try {
-        // Ancestor revalidation immediately before the single rename: a
-        // directory swapped for a symlink after collection stops the move
-        // instead of redirecting it outside the worktree.
-        let ancestor = root
-        for (const segment of segments.slice(0, -1)) {
-          ancestor = join(ancestor, segment)
-          if (!lstatSync(ancestor).isDirectory())
-            return fail(`leftover path ${path} changed during quarantine; stopped`)
+        // Owner-only root, created lazily at the first actual move (never
+        // reported as a recovery location until something lands in it) and
+        // fully prepared before the last ancestor check below.
+        if (!quarantineRootCreated) {
+          await mkdir(quarantineRoot, { mode: 0o700 })
+          await chmod(quarantineRoot, 0o700)
+          quarantineRootCreated = true
         }
-        const destination = join(quarantineRoot, ...segments)
         await mkdir(dirname(destination), { recursive: true })
+      } catch (error) {
+        return fail(`quarantine folder could not be prepared: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      // Ancestor revalidation immediately before the single rename: a
+      // directory swapped for a symlink after collection stops the move
+      // instead of redirecting it outside the worktree.
+      let ancestor = root
+      let ancestorGone = false
+      for (const segment of segments.slice(0, -1)) {
+        ancestor = join(ancestor, segment)
+        let ancestorStat
+        try {
+          ancestorStat = lstatSync(ancestor)
+        } catch {
+          ancestorGone = true
+          break
+        }
+        if (!ancestorStat.isDirectory())
+          return fail(`leftover path ${path} changed during quarantine; stopped`)
+      }
+      if (ancestorGone) continue
+      try {
         await rename(target, destination)
+        movedAny = true
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         if (detail.includes("ENOENT")) continue
         return fail(`leftover files could not be moved to quarantine: ${detail}`)
       }
     }
-    return { quarantined: true, quarantine: quarantineCreated ? quarantineRoot : undefined }
+    return { quarantined: true, quarantine: movedAny ? quarantineRoot : undefined }
   } catch (error) {
-    return { quarantined: false, quarantine: quarantineCreated ? quarantineRoot : undefined, message: error instanceof Error ? error.message : String(error) }
+    return { quarantined: false, quarantine: movedAny ? quarantineRoot : undefined, message: error instanceof Error ? error.message : String(error) }
   }
 }
 /** Switch a canonical checkout to its base branch after a merge. The caller
