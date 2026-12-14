@@ -114,3 +114,36 @@ describe("i18n catalog", () => {
     }
   })
 })
+
+describe("pendingCleanups schema", () => {
+  const decode = Schema.decodeUnknownSync(definition.stores!.pendingCleanups.schema)
+  const repo = { host: "github.com", owner: "octo", repo: "repo" }
+  const legacy = { repo, number: 80, headSha: "abc", sessionID: "s1", directory: "/work/app", at: 123 }
+
+  test("legacy records written before the cleanup-attempt fields decode unchanged", () => {
+    expect(decode({ entries: [legacy] })).toEqual({ entries: [legacy] })
+    const withArm = { ...legacy, armID: "arm-1", confirmationRequired: true }
+    expect(decode({ entries: [withArm] })).toEqual({ entries: [withArm] })
+  })
+
+  test("attempt fields (step/dispatchedStep/baseDirectory/retryAt) round-trip", () => {
+    const attempt = {
+      ...legacy, step: "fast-forward-base" as const, dispatchedStep: "remove-worktree" as const, outcome: "ff-retry" as const,
+      checkout: "linked" as const, trigger: "observed-merge" as const, baseDirectory: "/work/main", rootDirectory: "/work/app",
+      physicalRoot: "/real/app", retryAt: 999, moved: true, removed: true, branchDeleted: true,
+      ffOnly: true, confirmationAccepted: true, ffOutcome: "retryable" as const, consentedManifestKey: "build/@m1", promptBusySuppressedFor: "build/@m1", leftoversDeletedPaths: ["build/"], leftoversChanged: true,
+      failureMessage: "fetch failed",
+    }
+    const decoded = decode({ entries: [attempt] })
+    expect(decoded).toEqual({ entries: [attempt] })
+    expect(decoded.entries[0]?.step).toBe("fast-forward-base")
+    expect(decoded.entries[0]?.dispatchedStep).toBe("remove-worktree")
+    expect(decoded.entries[0]?.baseDirectory).toBe("/work/main")
+    expect(decoded.entries[0]?.retryAt).toBe(999)
+  })
+
+  test("unknown step/outcome literals are rejected", () => {
+    expect(() => decode({ entries: [{ ...legacy, step: "delete-everything" }] })).toThrow()
+    expect(() => decode({ entries: [{ ...legacy, outcome: "exploded" }] })).toThrow()
+  })
+})

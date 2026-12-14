@@ -268,7 +268,8 @@ export const Muninn = Rpc.define({
     /** Check the exact local tree and head before a worktree can be removed. trackedOnly gives the canonical caller tracked-only cleanliness (branch/head-SHA validation unchanged); the removal caller omits it and keeps the strict all-files check. includeIgnored additionally fails closed on ignored files, for the manual-tree removal caller whose plain `worktree remove` would silently delete them — gating before the session move, with the removal RPC re-checking. */
     checkLocalWorktree: {
       input: z.object({ directory: z.string(), branch: z.string(), expectedHeadSha: z.string(), trackedOnly: z.boolean().optional(), includeIgnored: z.boolean().optional() }),
-      output: z.object({ eligible: z.boolean(), message: z.string().optional() }),
+      output: z.object({ eligible: z.boolean(), message: z.string().optional(), /** Ref-existence evidence independent of the checked-out branch (exit-1 probe); omitted when inconclusive. */
+        branchExists: z.boolean().optional() }),
     },
     /** Delete a local PR branch after a clean OpenCode worktree has been removed. force uses an atomic expected-SHA push-lease instead of -d, for a forge-confirmed merge whose squash/rebase tip is not a local ancestor; the lease rejects a concurrently advanced tip and refuses a checked-out branch, and head-SHA identity still applies first. */
     deleteLocalBranch: {
@@ -293,7 +294,8 @@ export const Muninn = Rpc.define({
     /** Resolve a directory's exact git worktree root, and — when a canonical directory is given — whether the tree is linked to that checkout: shared git-common-dir, listed by `git worktree list`, and not the canonical checkout's own root under any spelling. Paths are compared byte-exact (only the LF terminator is stripped; `-z` porcelain is never trimmed or quoted), so a root is verified before occupancy/registration gates run against it and before any session move. `linked` is false when no canonical directory was given. For linked trees, `identityVerified` additionally binds the tree's `.git` pointer and the admin entry's backlink to each other (resolved relative to their containing files, covering `--relative-paths` worktrees), so callers can fail before side effects. `unavailable` marks failed git/metadata reads: neither `linked: false` nor `identityVerified: false` is then a proven mismatch. */
     localWorktreeInfo: {
       input: z.object({ directory: z.string(), canonicalDirectory: z.string().optional() }),
-      output: z.object({ root: z.string().nullable(), linked: z.boolean(), identityVerified: z.boolean().optional(), unavailable: z.boolean().optional(), mainWorktree: z.boolean().optional() }),
+      output: z.object({ root: z.string().nullable(), linked: z.boolean(), identityVerified: z.boolean().optional(), unavailable: z.boolean().optional(), mainWorktree: z.boolean().optional(), /** Removal-completion evidence when the root is proven missing: still registered in git worktree list / a holding folder remains. */
+        registered: z.boolean().optional(), holding: z.boolean().optional() }),
     },
     /** Remove a linked git worktree after its session moved out, permanently purging the tree. The server re-verifies: the directory is the exact worktree root (removal never widens to a root the caller did not gate), shared git-common-dir with the canonical checkout whose own root is neither this tree nor nested inside it, listed worktree membership, the expected branch at the expected head SHA, and strict cleanliness including ignored files. It then renames the tree into an owner-only holding folder as a transactional snapshot, re-verifies cleanliness inside the held tree (late arrivals roll back), unregisters the worktree by moving only its admin entry, and purges the held copy identity-bound and bottom-up. `holding` is returned only when a rollback or the purge itself fails and files remain held. */
     removeLocalWorktree: {
@@ -313,7 +315,14 @@ export const Muninn = Rpc.define({
     /** Fast-forward a clean local base checkout to its forge's base branch. When `worktreeDirectory` is given, the server first verifies it shares the base checkout's git-common-dir, so a same-remote clone's canonical is never updated for another clone's tree. `noOverwriteIgnored` aborts the merge instead of clobbering colliding ignored files; manual callers omit it. */
     fastForwardBase: {
       input: z.object({ directory: z.string(), repo: RepoRef, baseBranch: z.string(), worktreeDirectory: z.string().optional(), noOverwriteIgnored: z.boolean().optional() }),
-      output: z.object({ fastForwarded: z.boolean(), message: z.string().optional() }),
+      output: z.object({
+        fastForwarded: z.boolean(),
+        /** Typed outcome so callers never parse toast text: the base moved,
+         * was already current, was refused on evidence, hit a transient
+         * failure worth retrying at the verified base, or is unconfirmed. */
+        outcome: z.enum(["fast-forwarded", "already-current", "retryable", "refused", "unknown"]),
+        message: z.string().optional(),
+      }),
     },
     /** One-shot decision-model judge over enriched candidates. Heuristic survivors
      * in, per-ref keep/drop verdicts out. Failures fall back to keep-all. */
@@ -403,7 +412,7 @@ export const Muninn = Rpc.define({
     },
     disarm: {
       input: z.object({ directory: z.string(), repo: RepoRef, number: z.number(), armID: z.string() }),
-      output: z.object({ removed: z.boolean() }),
+      output: z.object({ status: z.enum(["removed", "already-landed", "submitted", "not-found"]) }),
     },
     arms: {
       input: z.object({}),
@@ -456,3 +465,12 @@ export const Muninn = Rpc.define({
   events: {},
 })
 export type MuninnRpc = typeof Muninn
+
+/** The handler map `ctx.rpc.register(Muninn, …)` expects, derived from the
+ * method schemas above so the server boundary can wrap handlers (reply
+ * hygiene) without losing their per-method input/output typing. */
+export type MuninnHandlers = {
+  readonly [K in keyof (typeof Muninn)["methods"]]: (
+    input: Rpc.Output<(typeof Muninn)["methods"][K]["input"]>,
+  ) => Promise<Rpc.HandlerOutput<(typeof Muninn)["methods"][K]["output"]>>
+}
