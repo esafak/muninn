@@ -175,6 +175,11 @@ describe("baseCheckoutDecision", () => {
       move: false,
       message: "git failed: timeout",
     })
+    expect(baseCheckoutDecision({ ...ready, onBaseBranch: undefined })).toEqual({
+      move: false,
+      retryable: true,
+      message: "canonical checkout branch could not be verified; worktree left intact",
+    })
     expect(baseCheckoutDecision({ ...ready, onBaseBranch: false, cleanMessage: "git failed: timeout" })).toEqual({
       move: false,
       message: "canonical checkout is not on the PR base branch; worktree left intact",

@@ -1117,11 +1117,18 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
 /** Tracked-only cleanliness for the worktree-flow canonical gate. Untracked
  * files never count; any command failure is fail-closed (clean false) so a
  * missing checkout cannot pass the gate. */
-const checkClean = async (directory: string) => {
+const checkClean = async (directory: string): Promise<{ clean: boolean; branch?: string | null; message?: string }> => {
   try {
+    const branch = await exec("git", ["-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], { timeout: 5_000 })
+      .then((res) => gitOutputLine(res.stdout) || undefined)
+      .catch((error: unknown) => {
+        // With -q, git exits 1 on detached HEAD regardless of locale; signalled/timeout/other codes stay undefined (unavailable).
+        if (symbolicProbeExitCode(error) === 1) return null
+        return undefined
+      })
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
-    if (!isCleanStatus(status)) return { clean: false, message: "canonical checkout has changes; worktree left intact" }
-    return { clean: true }
+    if (!isCleanStatus(status)) return { clean: false, ...(branch !== undefined ? { branch } : {}), message: "canonical checkout has changes; worktree left intact" }
+    return { clean: true, ...(branch !== undefined ? { branch } : {}) }
   } catch (error) {
     return { clean: false, message: error instanceof Error ? error.message : String(error) }
   }

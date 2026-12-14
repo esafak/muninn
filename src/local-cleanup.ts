@@ -268,8 +268,9 @@ export const MAX_AUTO_RESUME_WAITS = 20
 export const shouldAutoResumeMerge = (checks: { sessionCurrent: boolean; waitsUsed: number }): boolean =>
   checks.sessionCurrent && checks.waitsUsed < MAX_AUTO_RESUME_WAITS
 
-export const baseCheckoutDecision = (checks: { differentTree: boolean; onBaseBranch: boolean; clean: boolean; cleanMessage?: string }): { move: boolean; message?: string } => {
+export const baseCheckoutDecision = (checks: { differentTree: boolean; onBaseBranch: boolean | undefined; clean: boolean; cleanMessage?: string }): { move: boolean; retryable?: boolean; message?: string } => {
   if (!checks.differentTree) return { move: false, message: "worktree is the canonical checkout; left it intact" }
+  if (checks.onBaseBranch === undefined) return { move: false, retryable: true, message: "canonical checkout branch could not be verified; worktree left intact" }
   if (!checks.onBaseBranch) return { move: false, message: "canonical checkout is not on the PR base branch; worktree left intact" }
   if (!checks.clean) return { move: false, message: checks.cleanMessage ?? "canonical checkout has changes; worktree left intact" }
   return { move: true }

@@ -3448,18 +3448,21 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         facts.identityVerified = linkedInfo !== null && linkedInfo.root === root
         facts.linkageVerified = linkedInfo !== null && linkedInfo.linked && linkedInfo.root === root && linkedInfo.identityVerified === true
         if (!current.moved && current.deleteBranch) {
-          const base = await client.vcs.get({ location: { directory: env.canonicalHost ?? located.canonical } }).catch(() => undefined)
           const baseClean = await client.rpc(Muninn).checkClean({ directory: located.canonical }).catch(() => undefined)
+          const baseBranch = baseClean?.branch !== undefined
+            ? baseClean.branch
+            : (await client.vcs.get({ location: { directory: env.canonicalHost ?? located.canonical } }).catch(() => undefined))?.data.branch?.current
           const baseDecision = baseCheckoutDecision({
             differentTree: located.canonical !== rootPhysical,
-            onBaseBranch: base?.data.branch?.current === pull.baseBranch,
+            onBaseBranch: baseBranch === undefined ? undefined : baseBranch === pull.baseBranch,
             clean: cleanFromCheck(baseClean),
             cleanMessage: baseClean?.message,
           })
           facts.baseReady = baseDecision.move
           if (!baseDecision.move && baseDecision.message !== undefined) {
             facts.blocker = baseDecision.message
-            facts.blockerTerminal = gitKind !== "unavailable"
+            facts.blockerRetryable = gitKind === "unavailable" || baseDecision.retryable === true
+            facts.blockerTerminal = !facts.blockerRetryable
           }
         } else {
           facts.baseReady = true
