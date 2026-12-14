@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { advanceCleanupAttempt, armSubmissionOutcome, attemptFromPendingRecord, AUTO_CLEANUP_RETRY_MS, autoCleanupRetryDue, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupWakeDecision, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, deferredPendingStep, deriveArmedState, disarmOutcomeDecision, disarmStatusFor, fastForwardDecision, fastForwardOutcomeOf, formatLeftoverEntries, gitOutputLine, isResumedCleanupRecord, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, jsonReady, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, leftoverManifestKey, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, nextCleanupAction, nextRetrySchedule, occupancyFacts, occupancyReadNeeded, originSessionInTree, PENDING_CLEANUP_CHECKPOINT_KEYS, pendingCleanupCheckpoint, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, pollSubmissionOutcome, pullStateKey, rebasedLeftoverPath, reconcileCleanupAttempt, deleteLeftoversReply, heldPlanMatches, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldResumePendingCleanup, stagedNodeContained, submissionSettlement, summarizeCleanupOutcome, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeKindOf, worktreeOccupancyDecision, wrapRpcMethods, type CleanupAttempt, type CleanupEffect, type CleanupEffectResult, type CleanupFacts, type CleanupFinalFacts, type CleanupOutcomeKind, type CleanupStep, type DisarmOutcomeDecision, type FastForwardOutcome } from "./local-cleanup"
+import { advanceCleanupAttempt, armSubmissionOutcome, attemptFromPendingRecord, AUTO_CLEANUP_RETRY_MS, autoCleanupRetryDue, baseCheckoutDecision, branchDeletePushArgs, buildStagedIdentityMap, classifiedCheckoutKind, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupWakeDecision, cleanupResultMessage, cleanupSessionMatches, collapseLeftoverEntries, containsPath, deferredPendingStep, deriveArmedState, disarmOutcomeDecision, disarmStatusFor, fastForwardDecision, fastForwardOutcomeOf, formatLeftoverEntries, refusedFastForwardOutcome, gitOutputLine, isResumedCleanupRecord, isCleanStatus, isSafeLeftoverPath, isSameRepo, isSymbolicBranchRef, jsonReady, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestEncoding, leftoverManifestKey, locateCheckout, locateCleanupProject, MAX_AUTO_RESUME_WAITS, nextCleanupAction, nextRetrySchedule, occupancyFacts, occupancyReadNeeded, originSessionInTree, PENDING_CLEANUP_CHECKPOINT_KEYS, pendingCleanupCheckpoint, parseLeftoverStatus, parseWorktreeList, PENDING_RESUME_WINDOW_MS, pendingCleanupFields, pollSubmissionOutcome, pullStateKey, rebasedLeftoverPath, reconcileCleanupAttempt, deleteLeftoversReply, heldPlanMatches, safeFastForward, selectCanonicalRemote, selectDirectRemote, sessionMoveConfirmed, shouldAutoResumeMerge, shouldFastForwardBase, shouldShowCleanupToast, shouldResumePendingCleanup, stagedNodeContained, submissionSettlement, summarizeCleanupOutcome, symbolicProbeExitCode, symbolicProbeOutcome, treeRemovedBranchUnconfirmedMessage, untrackedFilesArg, worktreeKindOf, worktreeOccupancyDecision, wrapRpcMethods, type CleanupAttempt, type CleanupEffect, type CleanupEffectResult, type CleanupFacts, type CleanupFinalFacts, type CleanupOutcomeKind, type CleanupStep, type DisarmOutcomeDecision, type FastForwardOutcome } from "./local-cleanup"
 
 describe("shouldResumePendingCleanup", () => {
   const now = 1_000_000_000_000
@@ -1161,7 +1161,7 @@ describe("submissionSettlement", () => {
 
 describe("armSubmissionOutcome", () => {
   const attemptId = "arm-1:abc"
-  const cases = [
+  const cases: readonly { name: string; result: Parameters<typeof armSubmissionOutcome>[0]; resumeOnly?: boolean; expected: ReturnType<typeof armSubmissionOutcome> }[] = [
     { name: "owned pending request is submitted", result: { pending: true, uuid: "u1", attemptId }, expected: "submitted" },
     { name: "completed merge carrying the attempt identity landed", result: { merged: true, attemptId }, expected: "landed" },
     { name: "queue admission is queued", result: { enqueued: true, attemptId }, expected: "queued" },
@@ -1170,8 +1170,10 @@ describe("armSubmissionOutcome", () => {
     { name: "external pending is not this arm's submission", result: { pending: true, uuid: "u1", attemptId, external: true }, expected: "failed" },
     { name: "plain failure is failed", result: { merged: false, attemptId }, expected: "failed" },
     { name: "empty result is failed", result: {}, expected: "failed" },
-  ] as const
-  for (const { name, result, expected } of cases) test(name, () => expect(armSubmissionOutcome(result, attemptId)).toBe(expected))
+    { name: "resume-only attemptGone preserves submitted marker so next tick cannot resubmit", result: { merged: false, attemptGone: true }, resumeOnly: true, expected: "submitted" },
+    { name: "non-resume attemptGone is failed", result: { merged: false, attemptGone: true }, resumeOnly: false, expected: "failed" },
+  ]
+  for (const { name, result, resumeOnly, expected } of cases) test(name, () => expect(armSubmissionOutcome(result, attemptId, resumeOnly)).toBe(expected))
 })
 
 describe("pollSubmissionOutcome", () => {
@@ -1303,6 +1305,8 @@ describe("nextCleanupAction", () => {
   const cases: readonly { name: string; state: CleanupAttempt; facts: CleanupFacts; expected: CleanupEffect }[] = [
     { name: "linked, leftovers not yet listed -> list", state: attempt(), facts: facts(), expected: { kind: "list-leftovers" } },
     { name: "linked, clean listed tree -> move", state: attempt(), facts: facts({ leftoversListed: true, leftovers: [] }), expected: { kind: "move-session" } },
+    { name: "post-move re-list with empty leftovers -> fast-forward (never move again)", state: attempt({ moved: true }), facts: facts({ leftoversListed: true, leftovers: [], sessionAtBase: true, sessionInOldTree: false }), expected: { kind: "fast-forward-base" } },
+    { name: "post-move re-list after recorded FF -> guarded removal", state: attempt({ moved: true, ffOutcome: "unknown" }), facts: facts({ leftoversListed: true, leftovers: [], sessionAtBase: true, sessionInOldTree: false }), expected: { kind: "remove-worktree" } },
     { name: "linked, dirty listed tree with busy origin -> immediate prompt (no idle pre-check)", state: attempt(), facts: facts({ leftoversListed: true, leftovers: [leftover], originIdle: false, originKnownBusy: true }), expected: { kind: "prompt-user" } },
     { name: "linked, dirty tree with exact consent -> delete", state: attempt({ consentedManifestKey: leftoverKey }), facts: facts({ leftoversListed: true, leftovers: [leftover] }), expected: { kind: "delete-leftovers" } },
     { name: "same warning busy-suppressed while origin busy -> settle", state: attempt({ promptBusySuppressedFor: leftoverKey }), facts: facts({ leftoversListed: true, leftovers: [leftover], originKnownBusy: true, originIdle: false }), expected: { kind: "settle" } },
@@ -1401,7 +1405,8 @@ describe("advanceCleanupAttempt", () => {
       attempt({ step: "delete-branch", moved: true, removed: true, ffOutcome: "retryable" }),
       { kind: "delete-branch" }, { ok: true },
     )
-    expect(next).toEqual(attempt({ step: "settle", moved: true, removed: true, ffOutcome: "retryable", branchDeleteAttempted: true, branchDeleted: true, ffOnly: true, dispatchedStep: undefined, failureMessage: undefined }))
+    expect(next).toEqual(attempt({ step: "settle", moved: true, removed: true, ffOutcome: "retryable", branchDeleteAttempted: true, branchDeleted: true, dispatchedStep: undefined, failureMessage: undefined }))
+    expect(next.ffOnly).toBeUndefined()
   })
   test("removal holding is recorded and deletion still follows", () => {
     const next = advanceCleanupAttempt(attempt({ step: "remove-worktree", moved: true }), { kind: "remove-worktree" }, { ok: true, holding: "/tmp/holding" })
@@ -1470,7 +1475,7 @@ describe("reconcileCleanupAttempt", () => {
     { name: "switch applied -> moved, FF step", state: attempt({ checkout: "canonical", step: "switch-base", dispatchedStep: "switch-base" }), reconciled: "applied", step: "fast-forward-base", extra: { moved: true } },
     { name: "remove applied -> removed, delete step (no replay)", state: attempt({ step: "remove-worktree", dispatchedStep: "remove-worktree", moved: true }), reconciled: "applied", step: "delete-branch", extra: { moved: true, removed: true } },
     { name: "delete-branch applied -> deleted, settle (no replay, no second toast)", state: attempt({ step: "delete-branch", dispatchedStep: "delete-branch", moved: true, removed: true }), reconciled: "applied", step: "settle", extra: { moved: true, removed: true, branchDeleted: true } },
-    { name: "delete-branch applied with retryable FF -> settle as ff-retry (backoff persisted, no in-run FF)", state: attempt({ step: "delete-branch", dispatchedStep: "delete-branch", moved: true, removed: true, ffOutcome: "retryable" }), reconciled: "applied", step: "settle", extra: { moved: true, removed: true, ffOutcome: "retryable", branchDeleted: true, outcome: "ff-retry" as const, ffOnly: true } },
+    { name: "delete-branch applied with retryable FF -> settle as ff-retry (backoff persisted, no in-run FF)", state: attempt({ step: "delete-branch", dispatchedStep: "delete-branch", moved: true, removed: true, ffOutcome: "retryable" }), reconciled: "applied", step: "settle", extra: { moved: true, removed: true, ffOutcome: "retryable", branchDeleted: true, outcome: "ff-retry" as const } },
     { name: "unknown -> settle unconfirmed for every step", state: attempt({ step: "remove-worktree", dispatchedStep: "remove-worktree", moved: true }), reconciled: "unknown", step: "settle", extra: { moved: true, outcome: "unconfirmed" } },
   ]
   for (const { name, state, reconciled, step, extra } of cases) {
@@ -1999,6 +2004,7 @@ describe("attemptFromPendingRecord", () => {
     const restored = attemptFromPendingRecord(record({ outcome: "ff-retry", retryAt: 99, branchDeleted: true, baseDirectory: "/work/main" }), identity, opts)
     expect(restored.step).toBe("fast-forward-base")
     expect(restored.ffOnly).toBe(true)
+    expect(restored.deleteBranch).toBe(false)
     expect(restored.outcome).toBe("ff-retry")
     expect(restored.retryAt).toBe(99)
     expect(restored.baseDirectory).toBe("/work/main")
@@ -2268,4 +2274,94 @@ describe("deferredPendingStep", () => {
     expect(state.branchDeleted).toBe(true)
     expect(summaryOf(state, 20_000).toast.description).toContain("local base fast-forward outcome unconfirmed")
   })
+})
+
+describe("refusedFastForwardOutcome", () => {
+  const cases = [
+    { name: "synced base (no local-only, no remote-only) is already-current", localOnly: 0, remoteOnly: 0, expected: "already-current" },
+    { name: "local-only commits ahead of forge are refused, never already-current", localOnly: 2, remoteOnly: 0, expected: "refused" },
+    { name: "single local-only commit ahead is refused", localOnly: 1, remoteOnly: 0, expected: "refused" },
+    { name: "diverged base is refused", localOnly: 1, remoteOnly: 2, expected: "refused" },
+  ] as const
+  for (const { name, localOnly, remoteOnly, expected } of cases)
+    test(name, () => expect(refusedFastForwardOutcome(localOnly, remoteOnly)).toBe(expected))
+})
+
+describe("full cleanup ending in ff-retry summarizes as branch-deleted success", () => {
+  test("ledger keeps branch-deleted and toast stays cleaned-up success", () => {
+    const { state, effects } = replay(attempt({ step: "remove-worktree", moved: true, ffOutcome: "retryable" }), [
+      { facts: postMoveFacts(), result: { ok: true } },
+      { facts: facts({ originGone: true, baseDirectory: "/work/main", identityVerified: true, occupancyVerified: false }), result: { ok: true } },
+      { facts: facts({ originGone: true, baseDirectory: "/work/main" }) },
+    ])
+    expect(effects).toEqual(["remove-worktree", "delete-branch", "settle"])
+    expect(state.ffOnly).toBeUndefined()
+    const summary = summaryOf(state, 9_000)
+    expect(summary.outcome).toBe("ff-retry")
+    expect(summary.ledger?.kind).toBe("branch-deleted")
+    expect(summary.toast.title).toBe("PR #80 cleaned up")
+    expect(summary.toast.variant).toBe("success")
+    expect(summary.toast.description).toContain("local base fast-forward will retry")
+  })
+})
+
+describe("dirty tree with idle non-origin session replay", () => {
+  test("leftover prompt -> Delete -> occupancy prompt -> accept -> delete leftovers", () => {
+    const busyList = facts({ leftoversListed: true, leftovers: [leftover], originIdle: false, originKnownBusy: true })
+    const deleteFacts = facts({ leftoversListed: true, leftovers: [leftover], otherSessionIDs: ["s2"], otherBusy: false })
+    // Machine decision at the delete step: uncovered idle occupant prompts
+    // for occupancy consent instead of settling.
+    const afterAccept = attempt({ step: "delete-leftovers", consentedManifestKey: leftoverKey, consentedOccupants: [] })
+    expect(nextCleanupAction(afterAccept, deleteFacts)).toEqual({ kind: "prompt-user", promptKind: "occupancy" })
+
+    const { state, effects } = replay(attempt(), [
+      { facts: facts() },
+      { facts: busyList, result: { ok: true, promptOutcome: "accepted", promptKind: "leftovers", manifestKey: leftoverKey, otherSessionIDs: [] } },
+      { facts: deleteFacts, result: { ok: true, promptOutcome: "accepted", promptKind: "occupancy", otherSessionIDs: ["s2"] } },
+      { facts: deleteFacts, result: { ok: true, deletedPaths: ["build/"] } },
+      { facts: facts({ leftoversListed: true, leftovers: [] }), result: { ok: true } },
+      { facts: postMoveFacts(), result: { ok: true, ffOutcome: "fast-forwarded" } },
+      { facts: postMoveFacts(), result: { ok: true } },
+      { facts: facts({ originGone: true, baseDirectory: "/work/main", identityVerified: true, occupancyVerified: false }), result: { ok: true } },
+      { facts: postMoveFacts() },
+    ])
+    expect(effects).toEqual([
+      "list-leftovers", "prompt-user", "prompt-user", "delete-leftovers", "move-session",
+      "fast-forward-base", "remove-worktree", "delete-branch", "settle",
+    ])
+    expect(state.branchDeleted).toBe(true)
+    expect(state.consentedOccupants).toEqual(["s2"])
+    expect(summaryOf(state, 9_000).ledger?.kind).toBe("branch-deleted")
+  })
+})
+
+describe("summarizeCleanupOutcome unconfirmed fallback", () => {
+  test("unconfirmed without a failure message uses the neutral fallback", () => {
+    const summary = summarizeCleanupOutcome({
+      number: 80, headBranch: "feature", baseBranch: "main", checkout: "linked", trigger: "observed-merge",
+      deleted: false, attempted: true, moved: true, removed: false, leftoversDeletedPaths: [],
+      unconfirmed: true,
+    }, 9_000)
+    expect(summary.outcome).toBe("unconfirmed")
+    expect(summary.toast.description).toBe("local cleanup outcome could not be confirmed; cleanup was not retried")
+    expect(summary.toast.description).not.toContain("tree and branch kept")
+  })
+})
+
+describe("shouldShowCleanupToast", () => {
+  const cases = [
+    { name: "explicit action always shows feedback even when the ledger dedupes", input: { trigger: "explicit-action" as const, outcome: "unconfirmed" as const, ledgerKind: "cleanup-failed", recorded: false }, expected: true },
+    { name: "explicit action shows feedback for a recorded failure too", input: { trigger: "explicit-action" as const, outcome: "failed" as const, ledgerKind: "cleanup-failed", recorded: true }, expected: true },
+    { name: "explicit action shows busy-deferral feedback", input: { trigger: "explicit-action" as const, outcome: "busy-suppressed" as const, ledgerKind: undefined, recorded: true }, expected: true },
+    { name: "observed wake deduplicates an already-recorded failure (no repeat toast)", input: { trigger: "observed-merge" as const, outcome: "deferred" as const, ledgerKind: "cleanup-failed", recorded: false }, expected: false },
+    { name: "observed wake shows a newly recorded failure once", input: { trigger: "observed-merge" as const, outcome: "deferred" as const, ledgerKind: "cleanup-failed", recorded: true }, expected: true },
+    { name: "observed wake stays silent while busy-suppressed", input: { trigger: "observed-merge" as const, outcome: "busy-suppressed" as const, ledgerKind: undefined, recorded: true }, expected: false },
+    { name: "observed success always shows", input: { trigger: "observed-merge" as const, outcome: "deleted" as const, ledgerKind: "branch-deleted", recorded: true }, expected: true },
+    { name: "manual merge caller path shows non-ledger outcomes", input: { trigger: "manual-merge" as const, outcome: "failed" as const, ledgerKind: undefined, recorded: false }, expected: true },
+    { name: "observed unconfirmed without a ledger entry never repeats on wakes", input: { trigger: "observed-merge" as const, outcome: "unconfirmed" as const, ledgerKind: undefined, recorded: true }, expected: false },
+    { name: "observed unconfirmed with a deduped ledger entry does not repeat", input: { trigger: "observed-merge" as const, outcome: "unconfirmed" as const, ledgerKind: "cleanup-failed", recorded: false }, expected: false },
+    { name: "observed unconfirmed shows once when newly recorded", input: { trigger: "observed-merge" as const, outcome: "unconfirmed" as const, ledgerKind: "cleanup-failed", recorded: true }, expected: true },
+    { name: "explicit unconfirmed always shows even without a ledger entry", input: { trigger: "explicit-action" as const, outcome: "unconfirmed" as const, ledgerKind: undefined, recorded: false }, expected: true },
+  ]
+  for (const { name, input, expected } of cases) test(name, () => expect(shouldShowCleanupToast(input)).toBe(expected))
 })

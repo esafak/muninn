@@ -10,7 +10,11 @@ import { mergeEvidenceSufficient, mergeReadyEvidence } from "./model"
 import {
   commitArmRequirements,
   commitArmRequirementsLocked,
+  clearSubmittedArm,
   markArmSubmittedLocked,
+  readSubmittedArm,
+  submittedMarkerBlocksDispatch,
+  submittedMarkerStale,
   settleArmSubmission,
   settleArmSubmissionLocked,
   hasPolicy,
@@ -227,6 +231,18 @@ export const createArmedScheduler = (
           }
 
           const head = pull.headSha
+          // A persisted submission marker whose submitted head has
+          // positively advanced would strand `disarm` on "submitted"
+          // forever on an open PR (the forge can no longer land the old
+          // SHA): clear the exact arm's marker under lock and proceed with
+          // a fresh dispatch. Lost local retained-attempt memory alone
+          // (server restart) proves nothing and never clears it; a live
+          // poll in flight owns the marker until it settles.
+          if (!pollingKeys.has(key)) {
+            const marker = await readSubmittedArm(ctx, arm.repo, arm.number).catch(() => undefined)
+            if (marker && submittedMarkerStale({ markerArmID: marker.armID, markerHeadSha: marker.headSha, armID: arm.armID, currentHeadSha: head }))
+              await clearSubmittedArm(ctx, arm).catch(() => undefined)
+          }
           if (needsRequirementRepair(arm, required) || required!.headSha !== head) {
             // Establish or repair requirements from verified server evidence.
             // A complete empty discovery is authoritative and reaches the gate.
@@ -285,6 +301,29 @@ export const createArmedScheduler = (
               return { merged: false, message: "evidence no longer ready" }
             const beforePut = (generation: number): boolean =>
               !disposed && generation === recheck.generation && current.armID === arm.armID
+            // Durable-marker guard under the lock: this exact arm already
+            // submitted at this head and no terminal outcome settled it.
+            // A marker READ ERROR fails closed (defer without submitting —
+            // never treat it as "no marker"). When the exact request is
+            // still retained in memory, fall through to the dispatch below
+            // with `resumeOnly: true`: the provider can then NEVER issue a
+            // fresh PUT if the retained request disappears during the auth
+            // handoff — it returns the retained pending request (or a
+            // confirmed attempt-gone terminal outcome, which the
+            // classification below settles as failed) and launchPoll
+            // resumes polling it. Only when it is NOT retained (e.g.
+            // after a server restart, while the forge may still own the
+            // request) do we preserve the marker and defer without
+            // submitting a duplicate; the stale-marker clear above
+            // (positive head advance) or a terminal outcome settles it.
+            const markerRead = await readSubmittedArm(ctx, arm.repo, arm.number)
+              .then((marker) => ({ ok: true as const, marker }), () => ({ ok: false as const, marker: undefined }))
+            if (!markerRead.ok)
+              return { merged: false, pending: true, message: "could not verify prior submission state; awaiting its outcome" }
+            const retainedRequest = submittedMarkerBlocksDispatch(markerRead.marker, arm.armID, head) &&
+              source.retainedAttempt?.(arm.repo, arm.number, dispatchAttemptId, head) === true
+            if (submittedMarkerBlocksDispatch(markerRead.marker, arm.armID, head) && !retainedRequest)
+              return { merged: false, pending: true, message: "merge already submitted for this head; awaiting its outcome" }
             // Submit only, under the locks: an accepted request is polled
             // after they release (launchPoll below). No stack consent is
             // ever inferred for an arm — a submission that would also merge
@@ -293,7 +332,7 @@ export const createArmedScheduler = (
             const submitted = await coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId }),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId, ...(retainedRequest ? { resumeOnly: true } : {}) }),
             )
             // Submission evidence is recorded/settled BEFORE the arm lock
             // releases: a pending owned request marks this exact arm
@@ -304,8 +343,8 @@ export const createArmedScheduler = (
             // result proves nothing about the forge request, so the marker
             // is left untouched for the deferred retry to resolve.
             if (!("unavailable" in submitted && submitted.unavailable)) {
-              const outcome = armSubmissionOutcome(submitted, dispatchAttemptId)
-              if (outcome === "submitted") await markArmSubmittedLocked(ctx, arm)
+              const outcome = armSubmissionOutcome(submitted, dispatchAttemptId, retainedRequest)
+              if (outcome === "submitted") await markArmSubmittedLocked(ctx, arm, head)
               else await settleArmSubmissionLocked(ctx, arm, outcome)
             }
             return submitted

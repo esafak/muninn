@@ -235,6 +235,7 @@ export const definition = Plugin.define({
              * anything, even on a clean tree. Cleared on confirmation or
              * by a verified arm-time write. */
             confirmationRequired: Schema.optional(Schema.Boolean),
+            confirmationAccepted: Schema.optional(Schema.Boolean),
             /** Unified cleanup-attempt step (local-cleanup.ts CleanupStep):
              * persisted across reloads together with `dispatchedStep`,
              * `baseDirectory`, and `retryAt` — never deletion consent.

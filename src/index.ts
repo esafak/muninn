@@ -12,7 +12,7 @@ import { mergeEvidenceSufficient, mergeReadyEvidence, mergeWhy, refKey } from ".
 import type { SourceProvider } from "./providers/types"
 import { parseRemoteUrl, readRemote } from "./remote"
 import { Muninn, type MuninnHandlers } from "./rpc"
-import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, deleteLeftoversReply, fastForwardDecision, gitOutputLine, heldPlanMatches, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, rebasedLeftoverPath, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf, wrapRpcMethods, type HeldPlanNode } from "./local-cleanup"
+import { branchDeletePushArgs, buildStagedIdentityMap, collapseLeftoverEntries, deleteLeftoversReply, fastForwardDecision, refusedFastForwardOutcome, gitOutputLine, heldPlanMatches, isCleanStatus, isSafeLeftoverPath, leftoverManifestEncoding, parseLeftoverStatus, parseWorktreeList, rebasedLeftoverPath, selectCanonicalRemote, selectDirectRemote, stagedNodeContained, symbolicProbeExitCode, symbolicProbeOutcome, untrackedFilesArg, worktreeKindOf, wrapRpcMethods, type HeldPlanNode } from "./local-cleanup"
 import { candidateCacheKey, createCandidateCache } from "./candidates/cache"
 import { DECISION_TIMEOUT_MS, KEEP_THRESHOLD } from "./candidates/constants"
 import { defaultModelForProvider, decisionProviderLabel, isAuthoritativeProvider, knownModelsForProvider } from "./providers/decision-catalog"
@@ -1198,7 +1198,7 @@ const fastForwardBase = async (
       remoteOnly: counts[1]!,
     })
     if (!decision.advance)
-      return { fastForwarded: false, outcome: counts[1] === 0 ? "already-current" as const : "refused" as const, message: decision.message }
+      return { fastForwarded: false, outcome: refusedFastForwardOutcome(counts[0]!, counts[1]!), message: decision.message }
 
     const recheckBranch = (await exec("git", ["-C", directory, "branch", "--show-current"], { timeout: 5_000 })).stdout.trim()
     const recheckStatus = (await exec("git", ["-C", directory, "status", "--porcelain", "--untracked-files=no"], { timeout: 5_000 })).stdout

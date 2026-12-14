@@ -63,8 +63,38 @@ interface SubmittedArm {
   armID: string
   repo: RepoRef
   number: number
+  /** Head the submission was made at. Absent on markers written before
+   * this field existed (legacy markers stay readable). */
+  headSha?: string
   at: number
 }
+
+/** Whether a persisted submission marker is provably stale for the live
+ * arm: the open PR's head has positively advanced past the submitted head,
+ * so the forge can no longer land the old SHA. Lost local retained-attempt
+ * memory (e.g. after a server restart) proves nothing — the forge may
+ * still own the in-flight request — and legacy markers without a head
+ * never clear on this evidence. */
+/** Whether a durable submission marker blocks a fresh dispatch for this
+ * arm at this head: the exact arm already has a request submitted at the
+ * same head with no confirmed terminal outcome, so submitting again could
+ * duplicate the forge request (e.g. after a server restart lost the
+ * in-memory retained-attempt registry). The marker is preserved and the
+ * tick defers instead. */
+export const submittedMarkerBlocksDispatch = (
+  marker: { armID: string; headSha?: string } | undefined,
+  armID: string,
+  headSha: string,
+): boolean => marker?.armID === armID && marker.headSha === headSha
+
+export const submittedMarkerStale = (args: {
+  markerArmID?: string
+  markerHeadSha?: string
+  armID: string
+  currentHeadSha: string
+}): boolean =>
+  args.markerArmID === args.armID &&
+  args.markerHeadSha !== undefined && args.markerHeadSha !== args.currentHeadSha
 const POLICY_KEY = "arms/policy"
 
 /** Durable evidence of which arm landed a merge, written before the arm
@@ -148,7 +178,8 @@ const isSubmittedArm = (value: unknown): value is SubmittedArm => {
   if (!value || typeof value !== "object") return false
   const candidate = value as Record<string, unknown>
   return typeof candidate.armID === "string" && candidate.armID !== "" && isRepoRef(candidate.repo) &&
-    typeof candidate.number === "number" && typeof candidate.at === "number"
+    typeof candidate.number === "number" && typeof candidate.at === "number" &&
+    (candidate.headSha === undefined || typeof candidate.headSha === "string")
 }
 
 /** Caller must already hold the arm lock. */
@@ -162,11 +193,24 @@ const clearSubmittedArmLocked = async (ctx: Plugin.Context, repo: RepoRef, numbe
  * before the submission (removed — the dispatch re-checks the arm under
  * the lock) or observes the marker afterwards (`submitted`). Only the
  * still-live arm may be marked. Caller must already hold the arm lock. */
-export const markArmSubmittedLocked = async (ctx: Plugin.Context, arm: Pick<ArmRecord, "repo" | "number" | "armID">): Promise<void> => {
+export const markArmSubmittedLocked = async (ctx: Plugin.Context, arm: Pick<ArmRecord, "repo" | "number" | "armID">, headSha: string): Promise<void> => {
   const value = await ctx.storage.get(armKey(arm.repo, arm.number))
   if (!isArm(value) || value.armID !== arm.armID) return
-  await ctx.storage.set(submittedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, at: Date.now() }))
+  await ctx.storage.set(submittedKey(arm.repo, arm.number), compact({ armID: arm.armID, repo: arm.repo, number: arm.number, headSha, at: Date.now() }))
 }
+
+export const readSubmittedArm = async (ctx: Plugin.Context, repo: RepoRef, number: number): Promise<SubmittedArm | undefined> => {
+  const value = await ctx.storage.get(submittedKey(repo, number))
+  return isSubmittedArm(value) ? value : undefined
+}
+
+/** Clears the exact arm's submission marker under the per-PR lock (stale
+ * marker cleanup from the scheduler tick). */
+export const clearSubmittedArm = (
+  ctx: Plugin.Context,
+  arm: Pick<ArmRecord, "repo" | "number" | "armID">,
+): Promise<void> =>
+  withArmLock(arm.repo, arm.number, () => clearSubmittedArmLocked(ctx, arm.repo, arm.number, arm.armID))
 
 /** Settles the exact arm's submission marker under the per-PR lock for one
  * completion outcome (see submissionSettlement): landed writes the tombstone

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import type { ArmRecord } from "./armed-store"
-import { canCommitArm, mergeRunSet, needsRequirementRepair, nextPolicyRecord, nextRequired, policyEqual } from "./armed-store"
+import { canCommitArm, mergeRunSet, needsRequirementRepair, nextPolicyRecord, nextRequired, policyEqual, submittedMarkerBlocksDispatch, submittedMarkerStale } from "./armed-store"
 
 const repo = { host: "github.com", owner: "sst", repo: "opencode" }
 const arm = (over: Partial<ArmRecord> = {}): ArmRecord => ({
@@ -91,4 +91,28 @@ describe("policyEqual", () => {
     expect(policyEqual(base, { ...base, requireResolvedThreads: true })).toBe(false)
     expect(policyEqual(base, { ...base, mergeMethod: "merge" })).toBe(false)
   })
+})
+
+describe("submittedMarkerStale", () => {
+  const cases = [
+    { name: "same head is live (retained or not)", input: { markerArmID: "a1", markerHeadSha: "h1", armID: "a1", currentHeadSha: "h1" }, expected: false },
+    { name: "head positively advanced past the submitted head is stale", input: { markerArmID: "a1", markerHeadSha: "h1", armID: "a1", currentHeadSha: "h2" }, expected: true },
+    { name: "head advanced with a legacy-shape marker still stale when headSha present", input: { markerArmID: "a1", markerHeadSha: "h1", armID: "a1", currentHeadSha: "h9" }, expected: true },
+    { name: "legacy marker without headSha never clears (advance cannot be proven)", input: { markerArmID: "a1", armID: "a1", currentHeadSha: "h9" }, expected: false },
+    { name: "marker for a different arm is never stale for this arm", input: { markerArmID: "a0", markerHeadSha: "h1", armID: "a1", currentHeadSha: "h2" }, expected: false },
+    { name: "no marker is never stale", input: { armID: "a1", currentHeadSha: "h1" }, expected: false },
+  ]
+  for (const { name, input, expected } of cases) test(name, () => expect(submittedMarkerStale(input)).toBe(expected))
+})
+
+describe("submittedMarkerBlocksDispatch", () => {
+  const cases = [
+    { name: "exact arm+head marker blocks a duplicate dispatch", marker: { armID: "a1", headSha: "h1" }, armID: "a1", headSha: "h1", expected: true },
+    { name: "marker at a previous head does not block the new head", marker: { armID: "a1", headSha: "h1" }, armID: "a1", headSha: "h2", expected: false },
+    { name: "marker for a different arm does not block", marker: { armID: "a0", headSha: "h1" }, armID: "a1", headSha: "h1", expected: false },
+    { name: "legacy marker without headSha cannot prove same-head and does not block", marker: { armID: "a1" }, armID: "a1", headSha: "h1", expected: false },
+    { name: "no marker does not block", marker: undefined, armID: "a1", headSha: "h1", expected: false },
+  ]
+  for (const { name, marker, armID, headSha, expected } of cases)
+    test(name, () => expect(submittedMarkerBlocksDispatch(marker, armID, headSha)).toBe(expected))
 })

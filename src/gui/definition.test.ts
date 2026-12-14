@@ -131,7 +131,7 @@ describe("pendingCleanups schema", () => {
       ...legacy, step: "fast-forward-base" as const, dispatchedStep: "remove-worktree" as const, outcome: "ff-retry" as const,
       checkout: "linked" as const, trigger: "observed-merge" as const, baseDirectory: "/work/main", rootDirectory: "/work/app",
       physicalRoot: "/real/app", retryAt: 999, moved: true, removed: true, branchDeleted: true,
-      ffOnly: true, ffOutcome: "retryable" as const, consentedManifestKey: "build/@m1", promptBusySuppressedFor: "build/@m1", leftoversDeletedPaths: ["build/"], leftoversChanged: true,
+      ffOnly: true, confirmationAccepted: true, ffOutcome: "retryable" as const, consentedManifestKey: "build/@m1", promptBusySuppressedFor: "build/@m1", leftoversDeletedPaths: ["build/"], leftoversChanged: true,
       failureMessage: "fetch failed",
     }
     const decoded = decode({ entries: [attempt] })

@@ -360,6 +360,12 @@ export interface FastForwardResult {
 }
 
 /** Outcome of a fast-forward reply that predates the typed server outcome. */
+/** Typed outcome of a refused (non-advancing) base comparison: only a
+ * fully synced base (no local-only AND no remote-only commits) is
+ * already-current; local-only commits ahead of the forge are refused. */
+export const refusedFastForwardOutcome = (localOnly: number, remoteOnly: number): "already-current" | "refused" =>
+  localOnly === 0 && remoteOnly === 0 ? "already-current" : "refused"
+
 export const fastForwardOutcomeOf = (reply: { fastForwarded: boolean; outcome?: FastForwardOutcome; message?: string }): FastForwardOutcome => {
   if (reply.outcome !== undefined) return reply.outcome
   if (reply.fastForwarded) return "fast-forwarded"
@@ -930,11 +936,12 @@ interface ArmMergeResultFacts {
  * is this arm's landing; forge queue admission and unattributed completions
  * (already handled / merged by others) settle without a tombstone; every
  * other result is a failed or disappeared submission. */
-export const armSubmissionOutcome = (result: ArmMergeResultFacts, attemptId: string): ArmSubmissionOutcome => {
+export const armSubmissionOutcome = (result: ArmMergeResultFacts, attemptId: string, resumeOnly = false): ArmSubmissionOutcome => {
   if (result.pending && result.uuid && result.attemptId === attemptId && result.external !== true) return "submitted"
   if (result.merged && result.attemptId === attemptId) return "landed"
   if (result.enqueued) return "queued"
   if (result.merged || result.alreadyHandled) return "unattributed"
+  if (resumeOnly && result.attemptGone) return "submitted"
   return "failed"
 }
 
@@ -1082,7 +1089,7 @@ export type CleanupStep =
 
 export type CleanupEffect =
   | { kind: "list-leftovers" }
-  | { kind: "prompt-user" }
+  | { kind: "prompt-user"; promptKind?: CleanupPromptKind }
   | { kind: "delete-leftovers" }
   | { kind: "move-session" }
   | { kind: "switch-base" }
@@ -1332,6 +1339,10 @@ export const nextCleanupAction = (state: CleanupAttempt, facts: CleanupFacts): C
       if (facts.cleanStrict !== true && !manualListedClean) return settle
       if (facts.occupancyVerified !== true) return settle
       if (state.trigger === "observed-merge" && facts.originIdle !== true) return settle
+      // Already relocated (e.g. wake re-listing after a crash post-move):
+      // never move again — resume at the post-move step.
+      if (state.moved === true)
+        return state.ffOutcome === undefined && state.fastForward ? { kind: "fast-forward-base" } : removalDecision()
       return { kind: "move-session" }
     }
     case "prompt-user": {
@@ -1357,7 +1368,11 @@ export const nextCleanupAction = (state: CleanupAttempt, facts: CleanupFacts): C
       // the linked-tree disposal: refuse by construction.
       if (state.checkout === "canonical") return settle
       if (facts.leftoversListed === true && manifestKey !== undefined && state.consentedManifestKey !== manifestKey) return { kind: "list-leftovers" }
-      if (facts.occupancyVerified !== true || facts.originIdle !== true || facts.otherBusy === true || !covered) return settle
+      if (facts.occupancyVerified !== true || facts.originIdle !== true || facts.otherBusy === true) return settle
+      // Uncovered IDLE occupants were never named to the user (the first
+      // warning does not wait on occupancy reads): ask occupancy consent
+      // explicitly instead of failing the confirmed deletion silently.
+      if (!covered) return { kind: "prompt-user", promptKind: "occupancy" }
       if (!preMoveGatesOk || facts.linkageVerified !== true) return settle
       return { kind: "delete-leftovers" }
     }
@@ -1426,7 +1441,10 @@ export const advanceCleanupAttempt = (state: CleanupAttempt, action: CleanupEffe
         if (kind === "occupancy")
           return {
             ...cleared, promptKind: "occupancy", consentedOccupants: result.otherSessionIDs ?? state.consentedOccupants,
-            step: state.moved === true ? (state.checkout === "linked" ? "remove-worktree" : "delete-branch") : state.checkout === "linked" ? "move-session" : "switch-base",
+            // Leftover consent already given (occupancy asked afterwards):
+            // return to the deletion instead of re-deciding relocation.
+            step: state.consentedManifestKey !== undefined && state.checkout === "linked" ? "delete-leftovers" :
+              state.moved === true ? (state.checkout === "linked" ? "remove-worktree" : "delete-branch") : state.checkout === "linked" ? "move-session" : "switch-base",
             failureMessage: undefined,
           }
         return { ...cleared, promptKind: "confirmation", confirmationRequired: false, confirmationAccepted: true, step: state.checkout === "linked" ? "move-session" : "switch-base", failureMessage: undefined }
@@ -1509,13 +1527,12 @@ export const advanceCleanupAttempt = (state: CleanupAttempt, action: CleanupEffe
     case "delete-branch": {
       const base: CleanupAttempt = { ...cleared, branchDeleteAttempted: true }
       if (result.ok !== true) return { ...base, step: "settle", failureMessage: result.message }
-      const ffRetryable = state.ffOutcome === "retryable"
       // Settle (do not loop into the FF step): the runner persists the
       // ff-retry outcome with a backoff `retryAt`; only a due wake-up runs
       // the FF-only retry at the verified base directory.
-      return ffRetryable
-        ? { ...base, branchDeleted: true, ffOnly: true, step: "settle", failureMessage: undefined }
-        : { ...base, branchDeleted: true, step: "settle", failureMessage: undefined }
+      // NOTE: ffOnly stays unset here — the runner persists it onto the
+      // pending record only when the settled outcome is ff-retry.
+      return { ...base, branchDeleted: true, step: "settle", failureMessage: undefined }
     }
     case "settle":
       return cleared
@@ -1547,8 +1564,11 @@ export const reconcileCleanupAttempt = (state: CleanupAttempt, reconciled: "appl
     case "remove-worktree":
       return { ...base, removed: true, step: "delete-branch" }
     case "delete-branch":
+      // ffOnly stays unset in-run (the runner persists it with the
+      // ff-retry outcome), so this run still summarizes as a completed
+      // branch deletion rather than an FF-only completion.
       return state.ffOutcome === "retryable"
-        ? { ...base, branchDeleted: true, ffOnly: true, step: "settle", outcome: "ff-retry" }
+        ? { ...base, branchDeleted: true, step: "settle", outcome: "ff-retry" }
         : { ...base, branchDeleted: true, step: "settle" }
     default:
       return { ...base, step: dispatched }
@@ -1589,6 +1609,27 @@ export interface CleanupFinalFacts {
   busySuppressed?: boolean
   unconfirmed?: boolean
   retryable?: boolean
+}
+
+/** Whether a settled cleanup run should show its toast. Explicit-action
+ * clicks ALWAYS surface feedback (their clicks must never be swallowed by
+ * ledger dedupe); background observed-merge wakes deduplicate
+ * cleanup-failed outcomes via `recorded`, stay silent while
+ * busy-suppressed, and never repeat unconfirmed toasts without a newly
+ * recorded ledger entry. */
+export const shouldShowCleanupToast = (args: {
+  trigger: CleanupTrigger
+  outcome: CleanupOutcomeKind
+  ledgerKind?: string
+  recorded: boolean
+}): boolean => {
+  if (args.outcome === "busy-suppressed" && args.trigger === "observed-merge") return false
+  if (args.trigger === "explicit-action") return true
+  // Background unconfirmed wakes never repeat a toast without a newly
+  // recorded ledger entry — with no ledger kind (or a deduped one) the
+  // same unconfirmed outcome would re-toast on every wake.
+  if (args.trigger === "observed-merge" && args.outcome === "unconfirmed" && (args.ledgerKind === undefined || !args.recorded)) return false
+  return args.ledgerKind !== "cleanup-failed" || args.recorded
 }
 
 export interface CleanupSummary {
@@ -1635,7 +1676,8 @@ export const summarizeCleanupOutcome = (facts: CleanupFinalFacts, now: number): 
     if (recoveryPaths.length > 0) notes.push(`recovery: files held at ${recoveryPaths.join(", ")}`)
     description = notes.join(" · ")
   } else {
-    description = facts.failureMessage ?? cleanupResultMessage(facts.removed, false, undefined, facts.moved)
+    description = facts.failureMessage ??
+      (facts.unconfirmed === true ? "local cleanup outcome could not be confirmed; cleanup was not retried" : cleanupResultMessage(facts.removed, false, undefined, facts.moved))
     if (recoveryPaths.length > 0 && !recoveryPaths.every((path) => description.includes(path)))
       description = `${description} · recovery: files held at ${recoveryPaths.join(", ")}`
   }
@@ -1804,6 +1846,7 @@ export interface PendingCleanupRecord {
   removalHolding?: string
   leftoversChanged?: boolean
   promptBusySuppressedFor?: string
+  failureMessage?: string
 }
 
 /** Whether a persisted record is a mid-flight attempt to resume (relocated,
@@ -1860,7 +1903,7 @@ export const attemptFromPendingRecord = (
     step,
     dispatchedStep: record.dispatchedStep,
     confirmationRequired: record.confirmationRequired,
-    deleteBranch: opts.deleteBranch,
+    deleteBranch: ffRetry ? false : opts.deleteBranch,
     fastForward: opts.fastForward,
     retryAt: record.retryAt,
     ...(ffRetry ? { ffOnly: true, outcome: "ff-retry" as const } : {}),
@@ -1875,6 +1918,7 @@ export const attemptFromPendingRecord = (
     removalHolding: record.removalHolding,
     leftoversChanged: record.leftoversChanged,
     promptBusySuppressedFor: record.promptBusySuppressedFor,
+    failureMessage: record.failureMessage,
   }
 }
 
