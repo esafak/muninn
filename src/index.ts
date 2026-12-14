@@ -1120,11 +1120,10 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
 const checkClean = async (directory: string): Promise<{ clean: boolean; branch?: string | null; message?: string }> => {
   try {
     const branch = await exec("git", ["-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], { timeout: 5_000 })
-      .then((res) => gitOutputLine(res.stdout) || null)
-      .catch((error) => {
-        const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : undefined
-        // With -q, git exits 1 on detached HEAD regardless of locale; other codes (e.g. 128) stay undefined (unavailable).
-        if (code === 1) return null
+      .then((res) => gitOutputLine(res.stdout) || undefined)
+      .catch((error: unknown) => {
+        // With -q, git exits 1 on detached HEAD regardless of locale; signalled/timeout/other codes stay undefined (unavailable).
+        if (symbolicProbeExitCode(error) === 1) return null
         return undefined
       })
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
