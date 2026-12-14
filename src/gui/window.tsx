@@ -3461,7 +3461,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           facts.baseReady = baseDecision.move
           if (!baseDecision.move && baseDecision.message !== undefined) {
             facts.blocker = baseDecision.message
-            facts.blockerTerminal = gitKind !== "unavailable" && baseDecision.retryable !== true
+            facts.blockerRetryable = gitKind === "unavailable" || baseDecision.retryable === true
+            facts.blockerTerminal = !facts.blockerRetryable
           }
         } else {
           facts.baseReady = true

@@ -1119,13 +1119,12 @@ const switchToBase = async (directory: string, branch: string, noOverwriteIgnore
  * missing checkout cannot pass the gate. */
 const checkClean = async (directory: string): Promise<{ clean: boolean; branch?: string | null; message?: string }> => {
   try {
-    const branch = await exec("git", ["-C", directory, "symbolic-ref", "--short", "HEAD"], { timeout: 5_000 })
+    const branch = await exec("git", ["-C", directory, "symbolic-ref", "--short", "-q", "HEAD"], { timeout: 5_000 })
       .then((res) => gitOutputLine(res.stdout) || null)
       .catch((error) => {
         const code = typeof error === "object" && error !== null && "code" in error ? (error as { code?: unknown }).code : undefined
-        const stderr = typeof error === "object" && error !== null && "stderr" in error ? String((error as { stderr?: unknown }).stderr ?? "") : ""
-        // Detached HEAD exits 128 with "not a symbolic ref"; other failures stay undefined (unavailable).
-        if (code === 128 && /not a symbolic ref/i.test(stderr)) return null
+        // With -q, git exits 1 on detached HEAD regardless of locale; other codes (e.g. 128) stay undefined (unavailable).
+        if (code === 1) return null
         return undefined
       })
     const status = (await exec("git", ["-C", directory, "status", "--porcelain", untrackedFilesArg(true)], { timeout: 5_000 })).stdout
