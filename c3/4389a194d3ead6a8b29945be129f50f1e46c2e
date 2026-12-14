@@ -1,0 +1,19 @@
+src/local-cleanup.test.ts
+  s_06556bd0ba263c::t_8fede1f15246ed 178-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "c34389a194d3ead6a8b29945be129f50f1e46c2e",
+  "prompts": {},
+  "sessions": {
+    "s_06556bd0ba263c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8e7d0655ffe3fDiIiYhh6swtA",
+        "model": "glm-5.4"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
