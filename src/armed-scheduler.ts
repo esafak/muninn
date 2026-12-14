@@ -306,12 +306,14 @@ export const createArmedScheduler = (
             // A marker READ ERROR fails closed (defer without submitting —
             // never treat it as "no marker"). When the exact request is
             // still retained in memory, fall through to the dispatch below
-            // with `resumeOnly: true`: the provider can then NEVER issue a
-            // fresh PUT if the retained request disappears during the auth
-            // handoff — it returns the retained pending request (or a
-            // confirmed attempt-gone terminal outcome, which the
-            // classification below settles as failed) and launchPoll
-            // resumes polling it. Only when it is NOT retained (e.g.
+            // with `resumeOnly: true` and `beforePut: undefined`: the
+            // provider can then NEVER issue a fresh PUT if the retained
+            // request disappears during the auth handoff, and a repo-wide
+            // epoch bump cannot falsely supersede the resume and wipe the
+            // live marker. It returns the retained pending request (so
+            // launchPoll resumes polling it) or `attemptGone`, which
+            // `armSubmissionOutcome` preserves as `"submitted"` so the
+            // next tick cannot resubmit. Only when it is NOT retained (e.g.
             // after a server restart, while the forge may still own the
             // request) do we preserve the marker and defer without
             // submitting a duplicate; the stale-marker clear above
@@ -332,7 +334,7 @@ export const createArmedScheduler = (
             const submitted = await coordinateMerge(
               `${arm.repo.host.toLowerCase()}/${arm.repo.owner.toLowerCase()}/${arm.repo.repo.toLowerCase()}#${arm.number}`,
               head,
-              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, beforePut, { origin: "armed", attemptId: dispatchAttemptId, ...(retainedRequest ? { resumeOnly: true } : {}) }),
+              () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, retainedRequest ? undefined : beforePut, { origin: "armed", attemptId: dispatchAttemptId, ...(retainedRequest ? { resumeOnly: true } : {}) }),
             )
             // Submission evidence is recorded/settled BEFORE the arm lock
             // releases: a pending owned request marks this exact arm
