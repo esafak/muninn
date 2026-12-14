@@ -310,7 +310,7 @@ export const Muninn = Rpc.define({
     /** Tracked-only cleanliness of a canonical checkout for the worktree-flow gate. Untracked files never count; failure is fail-closed (clean false). */
     checkClean: {
       input: z.object({ directory: z.string() }),
-      output: z.object({ clean: z.boolean(), message: z.string().optional() }),
+      output: z.object({ clean: z.boolean(), branch: z.string().nullable().optional(), message: z.string().optional() }),
     },
     /** Fast-forward a clean local base checkout to its forge's base branch. When `worktreeDirectory` is given, the server first verifies it shares the base checkout's git-common-dir, so a same-remote clone's canonical is never updated for another clone's tree. `noOverwriteIgnored` aborts the merge instead of clobbering colliding ignored files; manual callers omit it. */
     fastForwardBase: {
