@@ -297,7 +297,7 @@ export const createArmedScheduler = (
                 head,
                 () => source.submitMerge(arm.repo, arm.number, arm.method, head, auth, undefined, { origin: "armed", attemptId: dispatchAttemptId, resumeOnly: true }),
               )
-              if (!("unavailable" in resumed && resumed.unavailable)) {
+              if (!("unavailable" in resumed && resumed.unavailable) && !("inFlight" in resumed && resumed.inFlight)) {
                 const outcome = armSubmissionOutcome(resumed, dispatchAttemptId, true)
                 if (outcome === "submitted") await markArmSubmittedLocked(ctx, arm, head)
                 else await settleArmSubmissionLocked(ctx, arm, outcome)
