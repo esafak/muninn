@@ -1,0 +1,27 @@
+src/armed-store.test.ts
+  s_9779f897abba88::t_9ae97e41855ce8 3,95-118
+src/armed-store.ts
+  s_9779f897abba88::t_ceca7522954442 66-68,71-97,181-182,196,199,202-214
+src/gui/definition.test.ts
+  s_9779f897abba88::t_d8e752a9580c45 134
+src/gui/definition.ts
+  s_9779f897abba88::t_86e9e604d6b2c7 238
+src/index.ts
+  s_9779f897abba88::t_003f8da2f0b757 15,1201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "2884df66502e73c1ab6350a8cdd89b80a6d6ecf0",
+  "prompts": {},
+  "sessions": {
+    "s_9779f897abba88": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d8e76f0faffeYBNJvMQy5BxmjM",
+        "model": "muse-ember-1.1-free"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
