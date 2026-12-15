@@ -26,6 +26,17 @@ describe("scanDetailed", () => {
     expect(originOf(77)).toBe("bare")
   })
 
+  test("kind-word colon-bold hashes keep their typed kindword ref", () => {
+    const cases = [
+      { text: "Merge PR: **#1043**", kind: "pr", number: 1043 },
+      { text: "PR: **#1043**", kind: "pr", number: 1043 },
+      { text: "Issue: **#3**", kind: "issue", number: 3 },
+      { text: "Check run: **#123**", kind: "run", number: 123 },
+    ] as const
+    for (const { text, kind, number } of cases)
+      expect(scanDetailed(text, opencode, [githubLexicon])).toEqual([{ kind, number, repo: opencode, origin: "kindword" }])
+  })
+
   test("a kind word marks an explicitly referenced number as singled out — its origin wins", () => {
     const refs = scanDetailed("https://github.com/sst/opencode/actions/runs/906 — run 906 is the one", opencode, [githubLexicon])
     expect(refs).toEqual([{ number: 906, kind: "run", repo: opencode, origin: "kindword" }])
@@ -221,6 +232,15 @@ describe("scan", () => {
     expect(scanGh("thing: PR #1043", opencode)).toEqual([{ kind: "pr", number: 1043, repo: opencode }])
     expect(scanGh("Land **#1043** first", opencode)).toEqual([{ number: 1043, repo: opencode }])
     expect(scanGh("Merging #1043 once checks pass", opencode)).toEqual([{ number: 1043, repo: opencode }])
+  })
+
+  test("colon-bold without a kind word stays suppressed; a newline breaks the pairing", () => {
+    expect(scanGh("note: **#1043**", opencode)).toEqual([])
+    expect(scanGh("Merge: **#1043**", opencode)).toEqual([])
+    expect(scanGh("run: 3 items failed", opencode)).toEqual([])
+    expect(scanGh("PR: **3**", opencode)).toEqual([])
+    // Newline breaks kind-word pairing, but the standalone hash is not ordinal-suppressed.
+    expect(scanGh("PR:\n**#1043**", opencode)).toEqual([{ number: 1043, repo: opencode }])
   })
 
   test("ordinal suppression requires the separator (word spacing or colon)", () => {

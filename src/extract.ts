@@ -227,7 +227,10 @@ const VALUE_OPTIONS = new Set([
 
 // `[^\S\n]` — horizontal whitespace only: a kind word and its number must share a
 // line, so line-numbered tool output ("…via-pr\n6: …") can't fabricate references.
-const kindWordPattern = /\b(pull request|pr|issue|check run|run)[^\S\n]+#?(\d+)\b/gi
+// The colon-bold branch (`PR: **#1043**`) is the one other same-line separator:
+// without it the ordinal colon-bold rule below would drop the number entirely,
+// kind word and all.
+const kindWordPattern = /\b(pull request|pr|issue|check run|run)(?:[^\S\n]+#?(\d+)\b|[^\S\n]*:[^\S\n]+\*\*#(\d+)\*\*)/gi
 const bareHashPattern = /(?<![/\w&])#(\d+)\b/g
 // Ordinal/list references are not forge refs: "feedback #2", "thing: **#3**"
 // (the session's list-item incident). Same-line only, like kind words. The
@@ -316,7 +319,7 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
           ordinalHashPositions.add(match.index + match[0].lastIndexOf(match[1]))
       }
     for (const match of source.matchAll(kindWordPattern)) {
-      const number = Number(match[2])
+      const number = Number(match[2] ?? match[3])
       // A kind word singles its number out — even when an explicit URL already
       // carries it: then it only upgrades that ref's origin (no session-repo
       // phantom next to a ref that resolved to another repository).
