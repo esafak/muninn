@@ -227,10 +227,11 @@ const VALUE_OPTIONS = new Set([
 
 // `[^\S\n]` — horizontal whitespace only: a kind word and its number must share a
 // line, so line-numbered tool output ("…via-pr\n6: …") can't fabricate references.
-// The colon-bold branch (`PR: **#1043**`) is the one other same-line separator:
-// without it the ordinal colon-bold rule below would drop the number entirely,
-// kind word and all.
-const kindWordPattern = /\b(pull request|pr|issue|check run|run)(?:[^\S\n]+#?(\d+)\b|[^\S\n]*:[^\S\n]+\*\*#(\d+)\*\*)/gi
+// The colon-bold branch (`PR: **#1043**`, `**PR**: **#1043**`) is the one other
+// same-line separator: without it the ordinal colon-bold rule below would drop
+// the number entirely, kind word and all. Emphasis stars must hug the kind
+// word and the colon (`\*{1,2}:`), so `run **: **#3**` does not pair.
+const kindWordPattern = /\b(pull request|pr|issue|check run|run)(?:[^\S\n]+#?(\d+)\b|(?:[^\S\n]*:|\*{1,2}:)[^\S\n]+\*\*#(\d+)\*\*)/gi
 const bareHashPattern = /(?<![/\w&])#(\d+)\b/g
 // Ordinal/list references are not forge refs: "feedback #2", "thing: **#3**"
 // (the session's list-item incident). Same-line only, like kind words. The

@@ -32,6 +32,9 @@ describe("scanDetailed", () => {
       { text: "PR: **#1043**", kind: "pr", number: 1043 },
       { text: "Issue: **#3**", kind: "issue", number: 3 },
       { text: "Check run: **#123**", kind: "run", number: 123 },
+      { text: "**PR**: **#1043**", kind: "pr", number: 1043 },
+      { text: "*Issue*: **#3**", kind: "issue", number: 3 },
+      { text: "**Check run**: **#123**", kind: "run", number: 123 },
     ] as const
     for (const { text, kind, number } of cases)
       expect(scanDetailed(text, opencode, [githubLexicon])).toEqual([{ kind, number, repo: opencode, origin: "kindword" }])
@@ -239,6 +242,9 @@ describe("scan", () => {
     expect(scanGh("Merge: **#1043**", opencode)).toEqual([])
     expect(scanGh("run: 3 items failed", opencode)).toEqual([])
     expect(scanGh("PR: **3**", opencode)).toEqual([])
+    // Emphasis stars must hug the kind word and the colon to pair.
+    expect(scanGh("run **: **#3**", opencode)).toEqual([])
+    expect(scanGh("**PR** : **#1043**", opencode)).toEqual([])
     // Newline breaks kind-word pairing, but the standalone hash is not ordinal-suppressed.
     expect(scanGh("PR:\n**#1043**", opencode)).toEqual([{ number: 1043, repo: opencode }])
   })
