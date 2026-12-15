@@ -5,6 +5,24 @@
  * (`src/providers/decision-catalog.ts`) — never here.
  */
 
+/**
+ * Window a snippet around the ref's own occurrence instead of cutting at a
+ * fixed head slice: a long prose block once hid its only `#3` at char 1560
+ * of 1565 from the judge. Explicit shapes (`#N`, a path segment like
+ * `pull/4821`) win over a bare number; an absent number falls back to the
+ * head slice.
+ */
+export const snippetWindow = (snippet: string, number: number, max = 800): string => {
+  if (snippet.length <= max) return snippet
+  // Hash first, then a path segment (`pull/4821` — a leading letter keeps
+  // dates like `2024/3` from masquerading as the ref), then a bare number.
+  const patterns = [new RegExp(`#${number}\\b`), new RegExp(`[A-Za-z][\\w-]*/${number}\\b`), new RegExp(`\\b${number}\\b`)]
+  const index = patterns.map((pattern) => snippet.search(pattern)).find((found) => found >= 0) ?? -1
+  if (index < 0) return snippet.slice(0, max)
+  const start = Math.min(Math.max(0, index - Math.floor(max / 2)), snippet.length - max)
+  return snippet.slice(start, start + max)
+}
+
 /** Noul instruction builder: one atomic judgment per candidate. */
 export const trackInstruction = (input: {
   number: number
@@ -21,7 +39,7 @@ export const trackInstruction = (input: {
   return (
     `Does this excerpt show the session working on ${kind} #${input.number}${where}, ` +
     `rather than merely listing or encountering it in passing? ` +
-    `Excerpt (${input.tier}): """${input.snippet.slice(0, 800)}""".${hydrated} ` +
+    `Excerpt (${input.tier}): """${snippetWindow(input.snippet, input.number)}""".${hydrated} ` +
     `Answer yes only when the excerpt singles this ${kind} out as work to track.`
   )
 }

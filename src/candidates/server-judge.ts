@@ -14,7 +14,7 @@
  */
 
 import { refKey } from "../model"
-import { trackInstruction } from "./constants"
+import { snippetWindow, trackInstruction } from "./constants"
 import type { JudgeInput } from "./types"
 
 interface ServerJudgeQuestion {
@@ -60,7 +60,7 @@ export const buildServerJudgeRequest = (inputs: readonly JudgeInput[]): ServerJu
       number: input.ref.number,
       tier: input.ref.tier,
       command: input.command ?? null,
-      snippet: input.snippet.slice(0, 800),
+      snippet: snippetWindow(input.snippet, input.ref.number),
       title: input.title ?? null,
       state: input.state ?? null,
     })),

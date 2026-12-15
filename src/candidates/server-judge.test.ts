@@ -61,6 +61,14 @@ describe("buildServerJudgeRequest", () => {
     expect(built.questions[0]!.instructions).toContain("Big fix")
   })
 
+  test("long snippets window around the ref occurrence in state and question", () => {
+    const snippet = `${"word ".repeat(400)}see #123 tail-marker`
+    const built = buildServerJudgeRequest([input({ snippet })])
+    const state = built.input[0]!.value as { candidates: { snippet: string }[] }
+    expect(state.candidates[0]!.snippet).toContain("see #123 tail-marker")
+    expect(built.questions[0]!.instructions).toContain("see #123 tail-marker")
+  })
+
   test("repo-less refs still build (transport name stays bounded)", () => {
     const bare = input({ ref: { number: 9, tier: "output" } })
     const built = buildServerJudgeRequest([bare])
