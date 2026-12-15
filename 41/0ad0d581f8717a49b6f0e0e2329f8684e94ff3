@@ -1,0 +1,28 @@
+src/candidates/candidates.test.ts
+  h_ea91e2db23540f 135-142
+src/candidates/codecs/jev.ts
+  h_ea91e2db23540f 3,21
+src/candidates/constants.test.ts
+  h_ea91e2db23540f 1-76
+src/candidates/constants.ts
+  h_ea91e2db23540f 8-25,42
+src/candidates/server-judge.test.ts
+  h_ea91e2db23540f 64-71
+src/candidates/server-judge.ts
+  h_ea91e2db23540f 17,63
+src/extract.test.ts
+  h_ea91e2db23540f 213-231
+src/extract.ts
+  h_ea91e2db23540f 232-238,312-317
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "410ad0d581f8717a49b6f0e0e2329f8684e94ff3",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
