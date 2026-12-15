@@ -229,7 +229,13 @@ const VALUE_OPTIONS = new Set([
 // line, so line-numbered tool output ("…via-pr\n6: …") can't fabricate references.
 const kindWordPattern = /\b(pull request|pr|issue|check run|run)[^\S\n]+#?(\d+)\b/gi
 const bareHashPattern = /(?<![/\w&])#(\d+)\b/g
-const ordinalHashPattern = /\b(?:feedback|finding|comment|step|item|option|point)[^\S\n]+(#\d+)\b/gi
+// Ordinal/list references are not forge refs: "feedback #2", "thing: **#3**"
+// (the session's list-item incident). Same-line only, like kind words. The
+// colon-bold shape covers an enumerated item pointed at after a colon.
+const ordinalHashPatterns = [
+  /\b(?:feedback|finding|comment|step|item|option|point|thing)(?:[^\S\n]*:[^\S\n]*|[^\S\n]+)\*{0,2}(#\d+)\b/gi,
+  /:[^\S\n]+\*\*(#\d+)\*\*/g,
+]
 
 const kindWordMap = {
   "pull request": "pr",
@@ -303,10 +309,12 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
 
   if (repo) {
     const ordinalHashPositions = new Set<number>()
-    for (const match of source.matchAll(ordinalHashPattern)) {
-      if (match.index !== undefined && match[1])
-        ordinalHashPositions.add(match.index + match[0].length - match[1].length)
-    }
+    for (const pattern of ordinalHashPatterns)
+      for (const match of source.matchAll(pattern)) {
+        // The hash group need not end the match (colon-bold trails "**").
+        if (match.index !== undefined && match[1])
+          ordinalHashPositions.add(match.index + match[0].lastIndexOf(match[1]))
+      }
     for (const match of source.matchAll(kindWordPattern)) {
       const number = Number(match[2])
       // A kind word singles its number out — even when an explicit URL already

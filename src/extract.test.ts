@@ -210,6 +210,25 @@ describe("scan", () => {
     expect(scanGh("feedback\n#2", opencode)).toEqual([{ number: 2, repo: opencode }])
   })
 
+  test("list-item references after a colon are not forge references", () => {
+    // The session incident: "**#3**" pointed at item 3 of a numbered list.
+    expect(scanGh("If you only do one thing: **#3**.", opencode)).toEqual([])
+    expect(scanGh("Recommendation: **#2** — do #1043 instead", opencode)).toEqual([{ number: 1043, repo: opencode }])
+    expect(scanGh("note: **#1043**", opencode)).toEqual([])
+  })
+
+  test("ordinal suppression never touches kind words or standalone bold refs", () => {
+    expect(scanGh("thing: PR #1043", opencode)).toEqual([{ kind: "pr", number: 1043, repo: opencode }])
+    expect(scanGh("Land **#1043** first", opencode)).toEqual([{ number: 1043, repo: opencode }])
+    expect(scanGh("Merging #1043 once checks pass", opencode)).toEqual([{ number: 1043, repo: opencode }])
+  })
+
+  test("ordinal suppression requires the separator (word spacing or colon)", () => {
+    expect(scanGh("thing #3 in the list, but ship #1043", opencode)).toEqual([{ number: 1043, repo: opencode }])
+    expect(scanGh("thing**#3**", opencode)).toEqual([{ number: 3, repo: opencode }])
+    expect(scanGh("Recommendation #1043 stands", opencode)).toEqual([{ number: 1043, repo: opencode }])
+  })
+
   test("a kind word cannot pair with a line-numbered tool-output line", () => {
     expect(scanGh("…via-pr\n6: something else", opencode)).toEqual([])
   })

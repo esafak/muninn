@@ -132,6 +132,14 @@ describe("decision codecs", () => {
     expect(() => jevCodec.parse({ answers: { [key]: { type: "noul", noul: -0.1 } } }, [key])).toThrow()
   })
 
+  test("jev windows long snippets around the ref occurrence", () => {
+    const long = { ...input, snippet: `${"word ".repeat(400)}merge PR 4821 tail-marker` }
+    const built = jevCodec.build([long])
+    const payload = built.payload as { state: { candidates: { snippet: string }[] }; questions: Record<string, { instructions: string }> }
+    expect(payload.state.candidates[0]!.snippet).toContain("PR 4821 tail-marker")
+    expect(Object.values(payload.questions)[0]!.instructions).toContain("PR 4821 tail-marker")
+  })
+
   test("jev accepts the Gemini-native shape (noul plus confidence)", () => {
     const built = jevCodec.build([input])
     const key = built.questionKeys[0]!
