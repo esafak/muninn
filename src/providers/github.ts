@@ -161,20 +161,29 @@ const secondaryStreaks = new Map<string, number>()
 
 export const armCooldown = (error: RateLimitError, now = Date.now(), rand: () => number = Math.random): Cooldown => {
   const key = cooldownKey(error.resource, error.credential)
+  const armed = cooldowns.get(key)
+  const activeUntil = armed && armed.until > now ? armed.until : undefined
+  const hasHeader = error.retryAfterSeconds !== undefined && Number.isFinite(error.retryAfterSeconds)
   let retry: number
   if (error.reason === "secondary") {
-    const streak = (secondaryStreaks.get(key) ?? 0) + 1
+    // One streak step per incident: while a cooldown for this key is already
+    // active, further rejections (distinct in-flight siblings) are the same
+    // incident and keep the streak. The probe still bumps — claim deleted
+    // its record — as does the first rejection after an abandoned handoff
+    // marker expires (its until is already past, so never "active" here).
+    const previous = secondaryStreaks.get(key) ?? 0
+    const streak = activeUntil !== undefined ? Math.max(1, previous) : previous + 1
     secondaryStreaks.set(key, streak)
     // GitHub: wait at least a minute after a secondary limit. Exponential
     // across consecutive secondaries, jittered upward so concurrent callers
     // do not all retry on the same instant; Retry-After wins when sent.
     // Never the primary reset: a secondary has no relation to the hourly window.
-    retry = error.retryAfterSeconds !== undefined && Number.isFinite(error.retryAfterSeconds)
-      ? error.retryAfterSeconds * 1_000
+    retry = hasHeader
+      ? (error.retryAfterSeconds as number) * 1_000
       : Math.min(MAX_COOLDOWN_MS, SECONDARY_BASE_MS * 2 ** (streak - 1)) * (1 + rand() * 0.25)
   } else {
     secondaryStreaks.delete(key)
-    retry = error.retryAfterSeconds !== undefined && Number.isFinite(error.retryAfterSeconds)
+    retry = hasHeader && error.retryAfterSeconds !== undefined
       ? error.retryAfterSeconds * 1_000
       : error.resetAt !== undefined && Number.isFinite(error.resetAt)
         ? error.resetAt * 1_000 - now
@@ -182,8 +191,14 @@ export const armCooldown = (error: RateLimitError, now = Date.now(), rand: () =>
   }
   // A bounded probe after expiry clears a stale deadline without depending on
   // a blocked fetch; a missing or past reset cannot wedge the provider forever.
-  const until = now + Math.min(MAX_COOLDOWN_MS, Math.max(1_000, retry))
-  const cooldown = { until, reason: error.reason }
+  // Never move admission earlier than an already-active deadline: a headerless
+  // secondary sibling retains it exactly, a Retry-After only extends past it,
+  // and a secondary never undercuts an active primary reset (or vice versa).
+  const candidate = now + Math.min(MAX_COOLDOWN_MS, Math.max(1_000, retry))
+  const until = activeUntil === undefined ? candidate
+    : error.reason === "secondary" && !hasHeader ? activeUntil
+    : Math.max(candidate, activeUntil)
+  const cooldown = { until, reason: until === activeUntil && armed ? armed.reason : error.reason }
   cooldowns.set(key, cooldown)
   error.deadline = until
   return cooldown

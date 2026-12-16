@@ -29,11 +29,34 @@ describe("armCooldown", () => {
   test("secondary without Retry-After backs off exponentially from 60s, never the primary reset", () => {
     const credential = "secondary-backoff-token"
     const resetFar = Math.floor((NOW + 3_600_000) / 1_000)
-    const error = new RateLimitError("core", resetFar, undefined, credential, "secondary")
-    expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(60_000)
-    expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(120_000)
+    const make = (): RateLimitError => new RateLimitError("core", resetFar, undefined, credential, "secondary")
+    expect(armCooldown(make(), NOW, () => 0).until - NOW).toBe(60_000)
+    // Each step starts after the previous deadline: a new incident, bumped once.
+    expect(armCooldown(make(), NOW + 61_000, () => 0).until - (NOW + 61_000)).toBe(120_000)
     // Jitter is upward only: rand 0.5 -> +12.5% on the 240s step.
-    expect(armCooldown(error, NOW, () => 0.5).until - NOW).toBe(270_000)
+    expect(armCooldown(make(), NOW + 182_000, () => 0.5).until - (NOW + 182_000)).toBe(270_000)
+  })
+
+  test("siblings inside an active window keep the streak and never shorten the deadline", () => {
+    const credential = "sibling-incident-token"
+    const first = new RateLimitError("core", undefined, undefined, credential, "secondary")
+    const firstCooldown = armCooldown(first, NOW, () => 0)
+    expect(firstCooldown.until - NOW).toBe(60_000)
+    expect(first.deadline).toBe(firstCooldown.until)
+    // Distinct sibling, no header: same incident, same absolute deadline.
+    const sibling = new RateLimitError("core", undefined, undefined, credential, "secondary")
+    expect(armCooldown(sibling, NOW + 50_000, () => 0).until).toBe(firstCooldown.until)
+    expect(sibling.deadline).toBe(firstCooldown.until)
+    // A shorter Retry-After cannot shorten the live cooldown.
+    const short = new RateLimitError("core", undefined, 1, credential, "secondary")
+    expect(armCooldown(short, NOW + 10_000, () => 0).until).toBe(firstCooldown.until)
+    // A longer Retry-After extends it.
+    const long = new RateLimitError("core", undefined, 300, credential, "secondary")
+    const extended = armCooldown(long, NOW + 10_000, () => 0)
+    expect(extended.until).toBe(NOW + 310_000)
+    // The next incident after the extended deadline bumps exactly once.
+    const next = new RateLimitError("core", undefined, undefined, credential, "secondary")
+    expect(armCooldown(next, extended.until + 1, () => 0).until - (extended.until + 1)).toBe(120_000)
   })
 
   test("secondary Retry-After wins over the backoff", () => {
@@ -114,11 +137,13 @@ describe("acquireFetch", () => {
     const owner = await acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
     const follower = acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
     await new Promise((resolve) => setTimeout(resolve, 20))
-    armCooldown(new RateLimitError("core-probe-limited", undefined, 30, "anonymous", "secondary"))
+    armCooldown(new RateLimitError("core-probe-limited", undefined, undefined, "anonymous", "secondary"), Date.now(), () => 0)
     owner.release(true)
     const settled = await follower.then(() => null, (error: unknown) => error)
     expect(settled).toBeInstanceOf(RateLimitError)
     expect((settled as RateLimitError).reason).toBe("secondary")
+    // The failed probe is the second consecutive incident: 120s, not 60s.
+    expect((settled as RateLimitError).retryAfterSeconds).toBe(120)
   })
 
   test("an active cooldown blocks acquire with the recorded reason", async () => {
