@@ -74,6 +74,17 @@ describe("armCooldown", () => {
     const late = armCooldown(new RateLimitError("core", undefined, undefined, longCredential, "secondary"), NOW + 1_000, () => 0)
     expect(late.until).toBe(primary.until)
     expect(late.reason).toBe("primary")
+    // Reverse: a nearer primary reset during an active secondary window never
+    // shortens it — and the primary arm breaks the secondary streak even
+    // though the window stays secondary-labelled, so the next secondary
+    // incident restarts at 60s rather than continuing the streak.
+    const reverseCredential = "mixed-mode-reverse-token"
+    const active = armCooldown(new RateLimitError("core", undefined, undefined, reverseCredential, "secondary"), NOW, () => 0)
+    const earlier = armCooldown(new RateLimitError("core", Math.floor((NOW + 10_000) / 1_000), undefined, reverseCredential, "primary"), NOW + 1_000, () => 0)
+    expect(earlier.until).toBe(active.until)
+    expect(earlier.reason).toBe("secondary")
+    const restarted = armCooldown(new RateLimitError("core", undefined, undefined, reverseCredential, "secondary"), active.until + 1, () => 0)
+    expect(restarted.until - (active.until + 1)).toBe(60_000)
   })
 
   test("secondary Retry-After wins over the backoff", () => {
