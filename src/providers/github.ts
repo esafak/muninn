@@ -195,8 +195,11 @@ export const armCooldown = (error: RateLimitError, now = Date.now(), rand: () =>
   // secondary sibling retains it exactly, a Retry-After only extends past it,
   // and a secondary never undercuts an active primary reset (or vice versa).
   const candidate = now + Math.min(MAX_COOLDOWN_MS, Math.max(1_000, retry))
+  // Retain-exactly applies only inside an active secondary window: during a
+  // primary window a headerless secondary still waits its own backoff, and
+  // neither direction may move admission earlier than the active deadline.
   const until = activeUntil === undefined ? candidate
-    : error.reason === "secondary" && !hasHeader ? activeUntil
+    : error.reason === "secondary" && !hasHeader && armed?.reason === "secondary" ? activeUntil
     : Math.max(candidate, activeUntil)
   const cooldown = { until, reason: until === activeUntil && armed ? armed.reason : error.reason }
   cooldowns.set(key, cooldown)

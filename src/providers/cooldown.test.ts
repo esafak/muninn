@@ -59,6 +59,23 @@ describe("armCooldown", () => {
     expect(armCooldown(next, extended.until + 1, () => 0).until - (extended.until + 1)).toBe(120_000)
   })
 
+  test("a headerless secondary during a primary window waits the later of both deadlines", () => {
+    // Primary expiring in 2s: the secondary still waits its full 60s backoff.
+    const shortCredential = "mixed-mode-short-token"
+    armCooldown(new RateLimitError("core", Math.floor((NOW + 2_000) / 1_000), undefined, shortCredential, "primary"), NOW, () => 0)
+    const secondary = new RateLimitError("core", undefined, undefined, shortCredential, "secondary")
+    const shortened = armCooldown(secondary, NOW + 1_000, () => 0)
+    expect(shortened.until).toBe(NOW + 61_000)
+    expect(shortened.reason).toBe("secondary")
+    expect(secondary.deadline).toBe(NOW + 61_000)
+    // Primary far in the future: the secondary never moves admission earlier.
+    const longCredential = "mixed-mode-long-token"
+    const primary = armCooldown(new RateLimitError("core", Math.floor((NOW + 600_000) / 1_000), undefined, longCredential, "primary"), NOW, () => 0)
+    const late = armCooldown(new RateLimitError("core", undefined, undefined, longCredential, "secondary"), NOW + 1_000, () => 0)
+    expect(late.until).toBe(primary.until)
+    expect(late.reason).toBe("primary")
+  })
+
   test("secondary Retry-After wins over the backoff", () => {
     const error = new RateLimitError("core", undefined, 42, "secondary-retry-token", "secondary")
     expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(42_000)
@@ -137,13 +154,15 @@ describe("acquireFetch", () => {
     const owner = await acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
     const follower = acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
     await new Promise((resolve) => setTimeout(resolve, 20))
-    armCooldown(new RateLimitError("core-probe-limited", undefined, undefined, "anonymous", "secondary"), Date.now(), () => 0)
+    const armNow = Date.now()
+    const armed = armCooldown(new RateLimitError("core-probe-limited", undefined, undefined, "anonymous", "secondary"), armNow, () => 0)
+    // The failed probe is the second consecutive incident: 120s, not 60s.
+    expect(armed.until - armNow).toBe(120_000)
     owner.release(true)
     const settled = await follower.then(() => null, (error: unknown) => error)
     expect(settled).toBeInstanceOf(RateLimitError)
     expect((settled as RateLimitError).reason).toBe("secondary")
-    // The failed probe is the second consecutive incident: 120s, not 60s.
-    expect((settled as RateLimitError).retryAfterSeconds).toBe(120)
+    expect((settled as RateLimitError).deadline).toBe(armed.until)
   })
 
   test("an active cooldown blocks acquire with the recorded reason", async () => {
