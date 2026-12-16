@@ -1,0 +1,16 @@
+src/providers/cooldown.test.ts
+  h_ea91e2db23540f 32-35,37-59,140,145-146
+src/providers/github.ts
+  h_ea91e2db23540f 164-166,169-175,181-182,186,194-201
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cfae71968f1aa2403b6a6021edd7d35f6c864f10",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
