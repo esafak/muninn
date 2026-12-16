@@ -94,8 +94,9 @@ export const decodeStatusPage = <T>(response: unknown, field?: string): readonly
 }
 
 /** Hard page bound: a truncated read is `undefined` (fail-closed for merge
- * evidence), never a silently partial snapshot. 5 pages × 100 rows caps the
- * per-SHA fan-out without affecting realistic check counts. */
+ * evidence), never a silently partial snapshot. 5 pages × 100 rows is a
+ * deliberate budget bound — commits with more contexts/check-runs (matrix CI)
+ * read as unavailable and are reported distinctly by `loadPages`. */
 export const STATUS_MAX_PAGES = 5
 
 export const collectStatusPages = async <T>(fetchPage: (page: number) => Promise<readonly T[] | undefined>, maxPages: number = STATUS_MAX_PAGES): Promise<T[] | undefined> => {

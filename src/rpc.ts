@@ -46,7 +46,7 @@ const TelemetryRow = z.object({
   durationMs: z.number().optional(),
   status: z.number().optional(),
   reason: z.enum(["primary", "secondary"]).optional(),
-  retryAfter: z.number().optional(),
+  retryAfterSeconds: z.number().optional(),
   inFlight: z.number().optional(),
   limit: z.number().optional(),
   used: z.number().optional(),

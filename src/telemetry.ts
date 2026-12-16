@@ -53,7 +53,7 @@ export interface TelemetryEvent {
   durationMs?: number
   status?: number
   reason?: "primary" | "secondary"
-  retryAfter?: number
+  retryAfterSeconds?: number
   inFlight?: number
   limit?: number
   used?: number

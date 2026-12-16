@@ -112,7 +112,7 @@ describe("record", () => {
   test("counters split by operation and credential, detail carries quota fields", () => {
     const state = createTelemetry(1, 0)
     withTelemetry({ operation: "hydrate", trigger: "poll", cadence: "normal" }, () =>
-      record(state, event({ credential: "cred-a", status: 403, reason: "secondary", retryAfter: 60, inFlight: 3 }), NOW))
+      record(state, event({ credential: "cred-a", status: 403, reason: "secondary", retryAfterSeconds: 60, inFlight: 3 }), NOW))
     withTelemetry({ operation: "branchRuns", trigger: "poll", cadence: "normal" }, () =>
       record(state, event({ credential: "cred-a" }), NOW))
     record(state, event({ credential: "cred-b" }), NOW)
@@ -121,7 +121,7 @@ describe("record", () => {
     expect(snapshot.counters.find((row) => row.operation === "hydrate")).toMatchObject({ credential: "cred-a", count: 1 })
     expect(snapshot.counters.find((row) => row.operation === "branchRuns")).toMatchObject({ credential: "cred-a", count: 1 })
     expect(snapshot.counters.find((row) => row.operation === "")).toMatchObject({ credential: "cred-b", count: 1 })
-    expect(snapshot.detail[0]).toMatchObject({ status: 403, reason: "secondary", retryAfter: 60, inFlight: 3 })
+    expect(snapshot.detail[0]).toMatchObject({ status: 403, reason: "secondary", retryAfterSeconds: 60, inFlight: 3 })
   })
 
   test("summary snapshots omit the detail ring", () => {
