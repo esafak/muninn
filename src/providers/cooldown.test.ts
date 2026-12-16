@@ -1,26 +1,117 @@
 import { describe, expect, test } from "bun:test"
-import { armCooldown, fetchGate, RateLimitError, unavailable } from "./github"
+import { acquireFetch, armCooldown, createTokenBucket, rateLimitedError, RateLimitError, takeTokens, unavailable } from "./github"
 
-describe("fetchGate", () => {
-  test("healthy parallel reads neither block nor acquire a probe slot", () => {
-    const first = fetchGate("core", "healthy-token-a")
-    const second = fetchGate("core", "healthy-token-a")
-    expect(first.blocked).toBeUndefined()
-    expect(second.blocked).toBeUndefined()
-    expect(first.release).toBeUndefined()
-    expect(second.release).toBeUndefined()
+const NOW = 1_700_000_000_000
+
+describe("takeTokens", () => {
+  test("serves burst capacity immediately, then schedules by refill", () => {
+    // 60,000/min = exactly 1 token/ms: integer arithmetic, no float edges.
+    const bucket = createTokenBucket(16, 0)
+    expect(takeTokens(bucket, 16, 16, 60_000, 0)).toBe(0)
+    expect(bucket.tokens).toBe(0)
+    expect(takeTokens(bucket, 1, 16, 60_000, 0)).toBe(1)
+    expect(bucket.tokens).toBe(-1)
+    // 1000ms later: 1000 tokens refilled, capped at capacity.
+    expect(takeTokens(bucket, 1, 16, 60_000, 1000)).toBe(0)
+    expect(bucket.tokens).toBe(15)
   })
 
-  test("a different credential has an independent gate", () => {
-    expect(fetchGate("core", "healthy-token-b").blocked).toBeUndefined()
-    expect(fetchGate("graphql", "healthy-token-a").blocked).toBeUndefined()
+  test("caps refill at capacity after a long idle gap", () => {
+    const bucket = createTokenBucket(8, 0)
+    expect(takeTokens(bucket, 8, 8, 60_000, 0)).toBe(0)
+    expect(takeTokens(bucket, 8, 8, 60_000, 60_000)).toBe(0)
+    expect(bucket.tokens).toBe(0)
+  })
+})
+
+describe("armCooldown", () => {
+  test("secondary without Retry-After backs off exponentially from 60s, never the primary reset", () => {
+    const credential = "secondary-backoff-token"
+    const resetFar = Math.floor((NOW + 3_600_000) / 1_000)
+    const error = new RateLimitError("core", resetFar, undefined, credential, "secondary")
+    expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(60_000)
+    expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(120_000)
+    // Jitter is upward only: rand 0.5 -> +12.5% on the 240s step.
+    expect(armCooldown(error, NOW, () => 0.5).until - NOW).toBe(270_000)
   })
 
-  test("a nested quota failure reports the recorded deadline, not a synthetic minute", () => {
-    const now = Date.now()
-    const error = new RateLimitError("core", Math.floor((now + 600_000) / 1_000), undefined, "deadline-token")
-    const cooldown = armCooldown(error, now)
+  test("secondary Retry-After wins over the backoff", () => {
+    const error = new RateLimitError("core", undefined, 42, "secondary-retry-token", "secondary")
+    expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(42_000)
+  })
+
+  test("primary uses the quota reset, and a nested failure reports the recorded deadline", () => {
+    const error = new RateLimitError("core", Math.floor((NOW + 600_000) / 1_000), undefined, "deadline-token")
+    const cooldown = armCooldown(error, NOW)
+    expect(cooldown.until - NOW).toBe(600_000)
     expect(unavailable(error).retryAfter).toBe(cooldown.until)
-    expect(cooldown.until - now).toBeGreaterThan(60_000)
+  })
+})
+
+describe("rateLimitedError", () => {
+  const cases: { name: string; status: number; remaining: number | undefined; retryAfter: number | undefined; message: string | undefined; reason: "primary" | "secondary" | undefined }[] = [
+    { name: "remaining 0 with a plain quota message is primary", status: 403, remaining: 0, retryAfter: undefined, message: "API rate limit exceeded for user ID 1", reason: "primary" },
+    { name: "Retry-After is secondary even with quota remaining", status: 403, remaining: 4000, retryAfter: 60, message: undefined, reason: "secondary" },
+    { name: "scraping wording is secondary even with forced remaining 0", status: 403, remaining: 0, retryAfter: undefined, message: "API rate limit exceeded for user ID 3928300. If you reach out to GitHub Support, please include the request ID and review our terms on scraping GitHub", reason: "secondary" },
+    { name: "429 is secondary", status: 429, remaining: undefined, retryAfter: undefined, message: undefined, reason: "secondary" },
+    { name: "ordinary 403 with quota remaining is not limited", status: 403, remaining: 4000, retryAfter: undefined, message: "Forbidden", reason: undefined },
+    { name: "500 is never limited", status: 500, remaining: 0, retryAfter: undefined, message: "boom", reason: undefined },
+  ]
+  for (const entry of cases)
+    test(entry.name, () => {
+      const error = rateLimitedError("core", entry.status, entry.remaining, undefined, entry.retryAfter, entry.message, "cred")
+      if (entry.reason === undefined) expect(error).toBeUndefined()
+      else expect(error?.reason).toBe(entry.reason)
+    })
+})
+
+describe("acquireFetch", () => {
+  const armExpired = (resource: string): void => {
+    // Credential "anonymous" matches acquireFetch with no telemetry installed.
+    armCooldown(new RateLimitError(resource, undefined, undefined, "anonymous", "secondary"), Date.now() - 120_000, () => 0)
+  }
+
+  test("healthy parallel reads acquire slots and release independently", async () => {
+    const first = await acquireFetch("core-healthy", undefined, { kind: "rest", points: 1 })
+    const second = await acquireFetch("core-healthy", undefined, { kind: "rest", points: 1 })
+    expect(first.inFlight).toBe(1)
+    expect(second.inFlight).toBe(2)
+    first.release(false)
+    second.release(false)
+    const third = await acquireFetch("graphql-healthy", undefined, { kind: "graphql", points: 1 })
+    expect(third.inFlight).toBe(1)
+    third.release(false)
+  })
+
+  test("a follower waits for the probe outcome instead of failing synthetically", async () => {
+    armExpired("core-probe-wait")
+    const owner = await acquireFetch("core-probe-wait", undefined, { kind: "rest", points: 1 })
+    let settled = false
+    const follower = acquireFetch("core-probe-wait", undefined, { kind: "rest", points: 1 }).then((gate) => { settled = true; return gate })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(settled).toBe(false)
+    owner.release(false)
+    const gate = await follower
+    expect(settled).toBe(true)
+    gate.release(false)
+  })
+
+  test("a follower of a limited probe fails with the freshly armed cooldown", async () => {
+    armExpired("core-probe-limited")
+    const owner = await acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
+    const follower = acquireFetch("core-probe-limited", undefined, { kind: "rest", points: 1 })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    armCooldown(new RateLimitError("core-probe-limited", undefined, 30, "anonymous", "secondary"))
+    owner.release(true)
+    const settled = await follower.then(() => null, (error: unknown) => error)
+    expect(settled).toBeInstanceOf(RateLimitError)
+    expect((settled as RateLimitError).reason).toBe("secondary")
+  })
+
+  test("an active cooldown blocks acquire with the recorded reason", async () => {
+    armCooldown(new RateLimitError("core-blocked", undefined, 30, "anonymous", "secondary"))
+    const settled = await acquireFetch("core-blocked", undefined, { kind: "rest", points: 1 }).then(() => null, (error: unknown) => error)
+    expect(settled).toBeInstanceOf(RateLimitError)
+    expect((settled as RateLimitError).reason).toBe("secondary")
   })
 })

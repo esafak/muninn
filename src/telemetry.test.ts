@@ -55,7 +55,7 @@ describe("record", () => {
     })
     const counters = telemetrySnapshot(state, NOW).counters
     expect(counters).toHaveLength(2)
-    expect(counters.find((row) => row.cadence === "fast")?.trigger).toBe("poll")
+    expect(counters.find((row) => row.cadence === "fast")).toMatchObject({ trigger: "poll", operation: "hydrate", credential: "anonymous" })
     expect(counters.find((row) => row.cadence === "normal")?.count).toBe(1)
     expect(telemetrySnapshot(state, NOW).attribution).toEqual([{ windowId: "w1", sessionId: "s1", count: 2 }])
   })
@@ -107,6 +107,21 @@ describe("record", () => {
     }, [])
     expect(joined).toEqual(sink)
     expect(joined[0]!.retryAfter).toBe(NOW + 600_000)
+  })
+
+  test("counters split by operation and credential, detail carries quota fields", () => {
+    const state = createTelemetry(1, 0)
+    withTelemetry({ operation: "hydrate", trigger: "poll", cadence: "normal" }, () =>
+      record(state, event({ credential: "cred-a", status: 403, reason: "secondary", retryAfter: 60, inFlight: 3 }), NOW))
+    withTelemetry({ operation: "branchRuns", trigger: "poll", cadence: "normal" }, () =>
+      record(state, event({ credential: "cred-a" }), NOW))
+    record(state, event({ credential: "cred-b" }), NOW)
+    const snapshot = telemetrySnapshot(state, NOW)
+    expect(snapshot.counters).toHaveLength(3)
+    expect(snapshot.counters.find((row) => row.operation === "hydrate")).toMatchObject({ credential: "cred-a", count: 1 })
+    expect(snapshot.counters.find((row) => row.operation === "branchRuns")).toMatchObject({ credential: "cred-a", count: 1 })
+    expect(snapshot.counters.find((row) => row.operation === "")).toMatchObject({ credential: "cred-b", count: 1 })
+    expect(snapshot.detail[0]).toMatchObject({ status: 403, reason: "secondary", retryAfter: 60, inFlight: 3 })
   })
 
   test("summary snapshots omit the detail ring", () => {

@@ -51,6 +51,10 @@ export interface TelemetryEvent {
   route: string
   outcome: TelemetryOutcome
   durationMs?: number
+  status?: number
+  reason?: "primary" | "secondary"
+  retryAfter?: number
+  inFlight?: number
   limit?: number
   used?: number
   remaining?: number
@@ -68,6 +72,8 @@ interface TelemetryCounter {
   resource: string
   method: string
   route: string
+  operation: string
+  credential: string
   trigger: string
   cadence: string
   kind: TelemetryKind
@@ -187,7 +193,7 @@ export const setTelemetry = (state: TelemetryState | undefined): void => { activ
 export const activeTelemetry = (): TelemetryState | undefined => active
 
 const counterKey = (row: Omit<TelemetryCounter, "count">): string =>
-  JSON.stringify([row.provider, row.resource, row.method, row.route, row.trigger, row.cadence, row.kind, row.outcome])
+  JSON.stringify([row.provider, row.resource, row.method, row.route, row.operation, row.credential, row.trigger, row.cadence, row.kind, row.outcome])
 
 /** Pure aggregation used by tests and by the snapshot. Buckets are minute-keyed
  * so a full hour survives independently of the bounded detail ring. */
@@ -240,6 +246,8 @@ export const record = (state: TelemetryState, event: TelemetryEvent, now = Date.
     resource: full.resource,
     method: full.method,
     route: full.route,
+    operation: full.operation ?? "",
+    credential: full.credential ?? "anonymous",
     trigger,
     cadence,
     kind: full.kind,

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { asyncMergeResponse, asyncMergePollDelayMs, ASYNC_MERGE_MAX_POLLS, downstackFromStacks } from "./github-merge-response"
-import { checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, statusCheckCacheKey, statusSnapshotCacheKey, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot } from "./github-status"
+import { checkStatus, statusCheckSnapshot, combineStatusCheckResults, decodeStatusPage, collectStatusPages, STATUS_MAX_PAGES, statusCheckCacheKey, statusSnapshotCacheKey, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, branchPullSnapshot } from "./github-status"
 import { toPullEntity, runEntity, toIssueEntity, cachedPromise, tokenAuth, repoMetadataCacheKey, directRunKeys, shouldFetchBranchJobs, withCachedChecks, invalidatePullCacheEntries, entityTtlFor, repoFromUrl, repoFromFullName, unresolvedThreadCount } from "./github"
 import { PullEntity, RunEntity as RunEntitySchema } from "../rpc"
 
@@ -432,6 +432,10 @@ describe("statusCheckSnapshot", () => {
     const all = await collectStatusPages(async (page) => (page === 1 ? first : last))
     expect(all).toHaveLength(101)
     expect(await collectStatusPages(async (page) => (page === 1 ? first : undefined))).toBeUndefined()
+    // Endless full pages hit the cap: truncated reads fail closed (undefined).
+    let pages = 0
+    expect(await collectStatusPages(async () => { pages++; return first })).toBeUndefined()
+    expect(pages).toBe(STATUS_MAX_PAGES)
   })
 
   test("does not mark partial API discovery available, but accepts two complete empty results", () => {
