@@ -200,8 +200,13 @@ interface Probe {
   reason: "primary" | "secondary"
 }
 const probing = new Map<string, Probe>()
-const blockedError = (resource: string, credential: string, active: Cooldown): RateLimitError =>
-  new RateLimitError(resource, undefined, Math.ceil((active.until - Date.now()) / 1_000), credential, active.reason)
+const blockedError = (resource: string, credential: string, active: Cooldown): RateLimitError => {
+  const error = new RateLimitError(resource, undefined, Math.ceil((active.until - Date.now()) / 1_000), credential, active.reason)
+  // Carry the deadline without arming: reporting this rejection after a
+  // probe claims (and deletes) the map record must not invent a fresh delay.
+  error.deadline = active.until
+  return error
+}
 
 interface OutboundState {
   inFlight: number
@@ -365,12 +370,16 @@ const acquireNoted = async (
 }
 
 export const unavailable = (error: RateLimitError | Cooldown) => {
-  // Prefer the live record (newest); fall back to the deadline this error
-  // instance armed with, so reporting survives probe-claim deletion of the
-  // map entry while an operation still holds the error.
-  const recorded = "until" in error
-    ? error.until
-    : cooldowns.get(cooldownKey(error.resource, error.credential))?.until ?? error.deadline
+  // Prefer a live record (newest); fall back to the deadline this error
+  // instance carries, so reporting survives probe-claim deletion of the map
+  // entry while an operation still holds the error. An expired record (e.g.
+  // an abandoned probe's handoff marker) never overrides the carried one.
+  let recorded: number | undefined
+  if ("until" in error) recorded = error.until
+  else {
+    const live = cooldowns.get(cooldownKey(error.resource, error.credential))
+    recorded = live && live.until > Date.now() ? live.until : error.deadline ?? live?.until
+  }
   return {
     unavailable: true as const,
     reason: error.reason,

@@ -128,6 +128,19 @@ describe("acquireFetch", () => {
     expect((settled as RateLimitError).reason).toBe("secondary")
   })
 
+  test("a gate rejection reports its deadline after a probe claims the record, past an expired handoff marker", async () => {
+    const resource = "core-blocked-deadline"
+    const cooldown = armCooldown(new RateLimitError(resource, undefined, 1, "anonymous", "secondary"))
+    const blocked = await acquireFetch(resource, undefined, { kind: "graphql", points: 1 }).then(() => null, (error: unknown) => error)
+    expect(blocked).toBeInstanceOf(RateLimitError)
+    expect((blocked as RateLimitError).deadline).toBe(cooldown.until)
+    await new Promise((resolve) => setTimeout(resolve, 1_100))
+    const owner = await acquireFetch(resource, undefined, { kind: "graphql", points: 1 })
+    expect(unavailable(blocked as RateLimitError).retryAfter).toBe(cooldown.until)
+    owner.release(false, true)
+    expect(unavailable(blocked as RateLimitError).retryAfter).toBe(cooldown.until)
+  })
+
   test("an abandoned probe hands off to a follower without clearing the streak", async () => {
     armExpired("core-abandoned")
     const owner = await acquireFetch("core-abandoned", undefined, { kind: "rest", points: 1 })
