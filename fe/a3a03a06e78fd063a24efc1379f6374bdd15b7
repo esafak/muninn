@@ -1,0 +1,20 @@
+src/providers/github-status.ts
+  h_ea91e2db23540f 97-99
+src/rpc.ts
+  h_ea91e2db23540f 49
+src/telemetry.test.ts
+  h_ea91e2db23540f 115,124
+src/telemetry.ts
+  h_ea91e2db23540f 56
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "fea3a03a06e78fd063a24efc1379f6374bdd15b7",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
