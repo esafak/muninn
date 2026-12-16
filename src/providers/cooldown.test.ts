@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { acquireFetch, armCooldown, createTokenBucket, rateLimitedError, RateLimitError, takeTokens, unavailable } from "./github"
+import { credentialAlias, createTelemetry, setTelemetry } from "../telemetry"
 
 const NOW = 1_700_000_000_000
 
@@ -38,6 +39,18 @@ describe("armCooldown", () => {
   test("secondary Retry-After wins over the backoff", () => {
     const error = new RateLimitError("core", undefined, 42, "secondary-retry-token", "secondary")
     expect(armCooldown(error, NOW, () => 0).until - NOW).toBe(42_000)
+  })
+
+  test("an armed error carries its deadline past probe-claim deletion of the map record", async () => {
+    const resource = "core-deadline"
+    const error = new RateLimitError(resource, undefined, undefined, "anonymous", "secondary")
+    const cooldown = armCooldown(error, Date.now() - 120_000, () => 0)
+    expect(error.deadline).toBe(cooldown.until)
+    // The probe claim deletes the map entry; reporting an operation that
+    // still holds the error reads the carried deadline, not a fresh minute.
+    const owner = await acquireFetch(resource, undefined, { kind: "graphql", points: 1 })
+    expect(unavailable(error).retryAfter).toBe(cooldown.until)
+    owner.release(false)
   })
 
   test("primary uses the quota reset, and a nested failure reports the recorded deadline", () => {
@@ -113,5 +126,49 @@ describe("acquireFetch", () => {
     const settled = await acquireFetch("core-blocked", undefined, { kind: "rest", points: 1 }).then(() => null, (error: unknown) => error)
     expect(settled).toBeInstanceOf(RateLimitError)
     expect((settled as RateLimitError).reason).toBe("secondary")
+  })
+
+  test("an abandoned probe hands off to a follower without clearing the streak", async () => {
+    armExpired("core-abandoned")
+    const owner = await acquireFetch("core-abandoned", undefined, { kind: "rest", points: 1 })
+    let settled = false
+    const follower = acquireFetch("core-abandoned", undefined, { kind: "rest", points: 1 }).then((gate) => { settled = true; return gate })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(settled).toBe(false)
+    owner.release(false, true)
+    const gate = await follower
+    expect(settled).toBe(true)
+    gate.release(false, true)
+    const now = Date.now()
+    const error = new RateLimitError("core-abandoned", undefined, undefined, "anonymous", "secondary")
+    expect(armCooldown(error, now, () => 0).until - now).toBe(120_000)
+  })
+
+  test("a caller queued before expiry does not dispatch alongside the probe", async () => {
+    const telemetry = createTelemetry(7, 0)
+    setTelemetry(telemetry)
+    try {
+      const token = "race-token"
+      const credential = credentialAlias(telemetry, token)
+      const resource = "core-race"
+      const held = await Promise.all(Array.from({ length: 8 }, () => acquireFetch(resource, token, { kind: "rest", points: 1 })))
+      let aSettled = false
+      const aPromise = acquireFetch(resource, token, { kind: "rest", points: 1 }).then((gate) => { aSettled = true; return gate })
+      // A passed admission (no cooldown yet) and is queued for a slot. Now an
+      // already-expired cooldown lands, and B arrives and claims the probe.
+      armCooldown(new RateLimitError(resource, undefined, undefined, credential, "secondary"), Date.now() - 120_000, () => 0)
+      const bPromise = acquireFetch(resource, token, { kind: "rest", points: 1 })
+      held[0]!.release(false)
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      const bGate = await bPromise
+      expect(aSettled).toBe(false)
+      bGate.release(false)
+      const aGate = await aPromise
+      expect(aSettled).toBe(true)
+      aGate.release(false)
+      for (const gate of held.slice(1)) gate.release(false)
+    } finally {
+      setTelemetry(undefined)
+    }
   })
 })

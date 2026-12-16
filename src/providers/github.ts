@@ -13,7 +13,7 @@ import { promisify } from "node:util"
 import { activeTelemetry, collectedQuota, credentialAlias, normalizeRoute, record, signalQuota, withQuotaCollector, type QuotaSignal, type TelemetryEvent, type TelemetryKind, type TelemetryOutcome } from "../telemetry"
 import { asyncMergeResponse, ASYNC_MERGE_MAX_POLLS, asyncMergePollDelayMs, downstackFromStacks } from "./github-merge-response"
 import type { AsyncMergeStatus } from "./github-merge-response"
-import { branchPullSnapshot, checkStatus, closingIssues, collectStatusPages, combineStatusCheckResults, decodeStatusPage, epoch, runStatus, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, statusSnapshotCacheKey, unavailableStatusChecks } from "./github-status"
+import { branchPullSnapshot, checkStatus, closingIssues, collectStatusPages, combineStatusCheckResults, decodeStatusPage, epoch, runStatus, shouldLoadStatusChecks, shouldPreferCompletedOverQueued, STATUS_MAX_PAGES, statusSnapshotCacheKey, unavailableStatusChecks } from "./github-status"
 import type { CheckRunJson, CommitStatusJson, RunJson } from "./github-status"
 
 const exec = promisify(execFile)
@@ -89,6 +89,11 @@ const noteQuota = (headers: Headers, token: string | undefined, resource: string
  * engages a cooldown, and it carries the quota resource so core exhaustion
  * never suppresses GraphQL or a different credential. */
 export class RateLimitError extends Error {
+  /** Absolute cooldown deadline (epoch ms) recorded by `armCooldown` for this
+   * instance. Lets reporting survive the probe-claim race where the map entry
+   * is deleted while an operation still holds the error; `unavailable`
+   * prefers a newer active record when one exists. */
+  deadline: number | undefined = undefined
   constructor(
     readonly resource: string,
     readonly resetAt: number | undefined,
@@ -180,6 +185,7 @@ export const armCooldown = (error: RateLimitError, now = Date.now(), rand: () =>
   const until = now + Math.min(MAX_COOLDOWN_MS, Math.max(1_000, retry))
   const cooldown = { until, reason: error.reason }
   cooldowns.set(key, cooldown)
+  error.deadline = until
   return cooldown
 }
 
@@ -191,6 +197,7 @@ export const armCooldown = (error: RateLimitError, now = Date.now(), rand: () =>
 interface Probe {
   promise: Promise<boolean>
   resolve: (limited: boolean) => void
+  reason: "primary" | "secondary"
 }
 const probing = new Map<string, Probe>()
 const blockedError = (resource: string, credential: string, active: Cooldown): RateLimitError =>
@@ -238,16 +245,23 @@ const releaseSlot = (state: OutboundState, mutation: boolean): void => {
 
 export interface FetchAcquisition {
   inFlight: number
-  release: (limited: boolean) => void
+  /** `limited` = the response was a rate limit (arms already applied by the
+   * caller). `abandoned` = cancelled before dispatch: no quota evidence, so
+   * a held probe hands off to a follower without clearing the streak. */
+  release: (limited: boolean, abandoned?: boolean) => void
 }
 
-/** The single outbound gate every fetch site passes through: cooldown check
- * (active → throw; expired → claim the one probe) → token-bucket pacing
- * (per resource kind) → shared per-credential concurrency slot (mutations
- * additionally serialized and spaced ≥1s). Pacing is reserved synchronously
- * in arrival order; slots are FIFO. The caller releases after classifying
+/** The single outbound gate every fetch site passes through. Admission
+ * (cooldown active → throw; expired → claim the one probe; probe in flight →
+ * wait) comes FIRST, so blocked callers spend no pacing budget. Only once
+ * admitted does the caller reserve its token-bucket pacing (once, retained
+ * across loop iterations) and take a shared per-credential concurrency slot
+ * (mutations additionally serialized and spaced ≥1s). After the slot wait a
+ * revalidation pass releases and re-enters admission if a cooldown armed and
+ * expired or another caller claimed the probe meanwhile — dispatching then
+ * would race the single-probe rule. The caller releases after classifying
  * its response: `limited=true` only for a rate-limit outcome, which resolves
- * any probe followers into the freshly armed cooldown. */
+ * probe followers into the freshly armed cooldown. */
 export const acquireFetch = async (
   resource: string,
   token: string | undefined,
@@ -257,16 +271,9 @@ export const acquireFetch = async (
   const key = cooldownKey(resource, credential)
   const state = outboundStateFor(credential)
   const mutation = options.mutation ?? false
-  const now = Date.now()
-  let waitMs = options.kind === "rest"
-    ? takeTokens(state.rest, options.points, REST_BURST_POINTS, REST_POINTS_PER_MINUTE, now)
-    : takeTokens(state.graphql, options.points, GRAPHQL_BURST_POINTS, GRAPHQL_POINTS_PER_MINUTE, now)
-  if (mutation) {
-    const scheduled = Math.max(now, state.lastMutationAt + MUTATION_SPACING_MS)
-    state.lastMutationAt = scheduled
-    waitMs = Math.max(waitMs, scheduled - now)
-  }
   let probe: Probe | undefined
+  let waitMs = 0
+  let reserved = false
   for (;;) {
     const active = cooldowns.get(key)
     if (active && active.until > Date.now()) {
@@ -282,8 +289,20 @@ export const acquireFetch = async (
       cooldowns.delete(key)
       let resolve!: (limited: boolean) => void
       const promise = new Promise<boolean>((res) => { resolve = res })
-      probe = { promise, resolve }
+      probe = { promise, resolve, reason: active.reason }
       probing.set(key, probe)
+    }
+    if (!reserved) {
+      reserved = true
+      const now = Date.now()
+      waitMs = options.kind === "rest"
+        ? takeTokens(state.rest, options.points, REST_BURST_POINTS, REST_POINTS_PER_MINUTE, now)
+        : takeTokens(state.graphql, options.points, GRAPHQL_BURST_POINTS, GRAPHQL_POINTS_PER_MINUTE, now)
+      if (mutation) {
+        const scheduled = Math.max(now, state.lastMutationAt + MUTATION_SPACING_MS)
+        state.lastMutationAt = scheduled
+        waitMs = Math.max(waitMs, scheduled - now)
+      }
     }
     if (waitMs > 0) { await sleep(waitMs); waitMs = 0 }
     await new Promise<void>((resolve) => { state.queue.push({ mutation, resolve }); pumpOutbound(state) })
@@ -293,28 +312,65 @@ export const acquireFetch = async (
       if (probe && probing.get(key) === probe) { probing.delete(key); probe.resolve(true) }
       throw blockedError(resource, credential, rearmed)
     }
+    const currentProbe = probing.get(key)
+    if ((currentProbe && currentProbe !== probe) || (rearmed && !probe)) {
+      releaseSlot(state, mutation)
+      continue
+    }
+    if (rearmed && probe) cooldowns.delete(key)
     break
   }
   let released = false
   return {
     inFlight: state.inFlight,
-    release: (limited: boolean) => {
+    release: (limited: boolean, abandoned = false) => {
       if (released) return
       released = true
       releaseSlot(state, mutation)
       if (probe && probing.get(key) === probe) {
         probing.delete(key)
-        if (!limited) secondaryStreaks.delete(key)
-        probe.resolve(limited)
+        if (abandoned) {
+          // Cancelled before dispatch (e.g. consent lost): no quota evidence
+          // either way. Hand the expired probe to a follower — reinsert the
+          // expired record unless a newer cooldown already landed — without
+          // clearing the secondary streak.
+          if (!cooldowns.has(key)) cooldowns.set(key, { until: Date.now() - 1, reason: probe.reason })
+          probe.resolve(true)
+        } else {
+          if (!limited) secondaryStreaks.delete(key)
+          probe.resolve(limited)
+        }
       }
     },
   }
 }
 
+/** `acquireFetch` plus the cooldown-skip telemetry note, shared by all four
+ * fetch sites so gate rejections are attributable everywhere. Non-quota
+ * failures propagate untouched; the note records only `RateLimitError`. */
+const acquireNoted = async (
+  resource: string,
+  token: string | undefined,
+  route: string,
+  method: string,
+  options: { kind: "rest" | "graphql"; points: number; mutation?: boolean },
+): Promise<FetchAcquisition> => {
+  try {
+    return await acquireFetch(resource, token, options)
+  } catch (error) {
+    if (error instanceof RateLimitError)
+      note("cooldown-skip", resource, method, route, "skipped", token, { reason: error.reason, retryAfterSeconds: error.retryAfterSeconds })
+    throw error
+  }
+}
+
 export const unavailable = (error: RateLimitError | Cooldown) => {
+  // Prefer the live record (newest); fall back to the deadline this error
+  // instance armed with, so reporting survives probe-claim deletion of the
+  // map entry while an operation still holds the error.
   const recorded = "until" in error
     ? error.until
-    : cooldowns.get(cooldownKey(error.resource, error.credential))?.until
+    : cooldowns.get(cooldownKey(error.resource, error.credential))?.until ?? error.deadline
   return {
     unavailable: true as const,
     reason: error.reason,
@@ -458,14 +514,7 @@ const responseMessage = async (response: Response): Promise<string | undefined> 
 const request = async <T>(path: string, auth: Auth): Promise<T | undefined> => {
   const token = await auth()
   const route = normalizeRoute(path, "github")
-  let gate: FetchAcquisition
-  try {
-    gate = await acquireFetch("core", token, { kind: "rest", points: 1 })
-  } catch (error) {
-    if (error instanceof RateLimitError)
-      note("cooldown-skip", "core", "GET", route, "skipped", token, { reason: error.reason, retryAfter: error.retryAfterSeconds })
-    throw error
-  }
+  const gate = await acquireNoted("core", token, route, "GET", { kind: "rest", points: 1 })
   const started = Date.now()
   const headers = {
     accept: "application/vnd.github+json",
@@ -493,7 +542,7 @@ const request = async <T>(path: string, auth: Auth): Promise<T | undefined> => {
     const message = await responseMessage(response)
     const error = rateLimitedError("core", response.status, observed.remaining, observed.reset, retrySeconds(response.headers.get("retry-after")), message, credentialAlias(activeTelemetry(), token))
     if (error) {
-      note("fetch", "core", "GET", route, "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfter: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
+      note("fetch", "core", "GET", route, "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfterSeconds: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
       armCooldown(error)
       gate.release(true)
       throw error
@@ -513,7 +562,7 @@ const graphql = async <T>(query: string, variables: Record<string, unknown>, aut
   const token = await auth()
   const credential = credentialAlias(activeTelemetry(), token)
   const mutation = /^\s*mutation\b/.test(query)
-  const gate = await acquireFetch("graphql", token, { kind: "graphql", points: mutation ? 5 : 1, mutation })
+  const gate = await acquireNoted("graphql", token, "graphql", "POST", { kind: "graphql", points: mutation ? 5 : 1, mutation })
   const started = Date.now()
   const response = await fetch(`${API}/graphql`, {
     method: "POST",
@@ -537,7 +586,7 @@ const graphql = async <T>(query: string, variables: Record<string, unknown>, aut
     const message = await responseMessage(response)
     const error = rateLimitedError("graphql", response.status, observed.remaining, observed.reset, retryAfter, message, credential)
     if (error) {
-      note("fetch", "graphql", "POST", "graphql", "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfter: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
+      note("fetch", "graphql", "POST", "graphql", "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfterSeconds: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
       armCooldown(error)
       gate.release(true)
       throw error
@@ -546,9 +595,20 @@ const graphql = async <T>(query: string, variables: Record<string, unknown>, aut
     note("fetch", "graphql", "POST", "graphql", "error", token, { durationMs, status: response.status, inFlight: gate.inFlight, ...observed })
     throw new Error(`GitHub GraphQL ${response.status}`)
   }
-  const body = (await response.json()) as { data?: T; errors?: { message: string }[] }
-  if (body.errors?.length) {
-    const joined = body.errors.map((error) => error.message).join("; ")
+  // Parse defensively: the slot (and any probe followers) must be released
+  // on every path past classification. An undecodable body or malformed
+  // errors envelope is an ordinary error, never quota evidence.
+  const body = (await response.json().catch(() => undefined)) as { data?: T; errors?: unknown } | undefined
+  const rawErrors = body?.errors
+  const malformed = rawErrors !== undefined && !(Array.isArray(rawErrors) && rawErrors.every((entry) => typeof entry === "object" && entry !== null && "message" in entry && typeof entry.message === "string"))
+  if (!body || malformed) {
+    gate.release(false)
+    note("fetch", "graphql", "POST", "graphql", "error", token, { durationMs: Date.now() - started, status: response.status, inFlight: gate.inFlight, ...observed })
+    throw new Error("GitHub GraphQL returned an undecodable body")
+  }
+  const messages = Array.isArray(rawErrors) ? rawErrors.map((entry) => (entry as { message: string }).message) : []
+  if (messages.length > 0) {
+    const joined = messages.join("; ")
     // GraphQL reports quota exhaustion in-body on HTTP 200 (primary points
     // exhausted, or a secondary rejection). Classify with the same signals:
     // secondary wording/Retry-After (or quota still remaining) outranks a
@@ -556,7 +616,7 @@ const graphql = async <T>(query: string, variables: Record<string, unknown>, aut
     if (/rate.?limit|too many requests/i.test(joined)) {
       const reason = isSecondaryMessage(joined) || retryAfter !== undefined || observed.remaining !== 0 ? "secondary" : "primary"
       const error = new RateLimitError("graphql", observed.reset, retryAfter, credential, reason)
-      note("fetch", "graphql", "POST", "graphql", "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfter: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
+      note("fetch", "graphql", "POST", "graphql", "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfterSeconds: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
       armCooldown(error)
       gate.release(true)
       throw error
@@ -611,11 +671,21 @@ const loadUnresolvedThreads = async (nodeId: string, auth: Auth): Promise<number
 
 const loadPages = async <T>(path: string, field: "statuses" | "check_runs", auth: Auth): Promise<T[] | undefined> => {
   try {
-    return await collectStatusPages(async (page) => {
+    let pages = 0
+    let lastCount = 0
+    const result = await collectStatusPages(async (page) => {
+      pages = page
       const separator = path.includes("?") ? "&" : "?"
       const response = await request<unknown>(`${path}${separator}per_page=100&page=${page}`, auth)
-      return decodeStatusPage<T>(response, field === "statuses" ? undefined : field)
+      const rows = decodeStatusPage<T>(response, field === "statuses" ? undefined : field)
+      lastCount = rows?.length ?? 0
+      return rows
     })
+    // Truncation (cap hit with a full final page) must be diagnosable, not
+    // indistinguishable from a transport failure in the server log.
+    if (result === undefined && pages >= STATUS_MAX_PAGES && lastCount >= 100)
+      console.warn("[muninn] status pages truncated at cap", { route: normalizeRoute(path, "github"), field })
+    return result
   } catch (cause) {
     signalRateLimit(cause)
     return undefined
@@ -1188,7 +1258,7 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
     )
   } catch (error) {
     if (error instanceof RateLimitError)
-      return { runs: [], prs: [], unavailable: unavailable(armCooldown(error)) }
+      return { runs: [], prs: [], unavailable: unavailable(error) }
     runs = undefined
   }
   // A failed runs request (e.g. 404 on a private repo without access) is
@@ -1226,14 +1296,14 @@ const loadBranchRuns = async (repo: RepoRef, branch: string, auth: Auth, retries
       }),
     )
   ).filter((entity): entity is RunEntity => entity !== undefined)
-  if (limited) return { runs: [], prs: [], unavailable: unavailable(armCooldown(limited)) }
+  if (limited) return { runs: [], prs: [], unavailable: unavailable(limited) }
   // Branch runs are push-triggered: their pull_requests array comes back empty,
   // so query the branch's open PRs and let the GUI associate by head SHA.
   const pulls = await pullsForBranch(repo, branch, auth).catch((error: unknown) => {
     if (error instanceof RateLimitError) limited ??= error
     return [] as PullEntity[]
   })
-  if (limited) return { runs: [], prs: [], unavailable: unavailable(armCooldown(limited)) }
+  if (limited) return { runs: [], prs: [], unavailable: unavailable(limited) }
   // Branch-listed PRs are association-only: a full detail fan-out (pull,
   // reviews, statuses, threads) here duplicates hydration and is thrown away
   // in the GUI whenever a direct identity is hydrated. Return list rows and
@@ -1275,8 +1345,8 @@ const retainedMergeKey = (repo: RepoRef, number: number): string =>
  * scope (undecodable response); rate limits throw `RateLimitError` so
  * submitters can fail closed as unavailable. */
 const fetchDownstackNumbers = async (repo: RepoRef, number: number, token: string | undefined): Promise<number[] | undefined> => {
-  const gate = await acquireFetch("core", token, { kind: "rest", points: 1 })
   const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/stacks`, "github")
+  const gate = await acquireNoted("core", token, route, "GET", { kind: "rest", points: 1 })
   const started = Date.now()
   let response: Response
   try {
@@ -1306,7 +1376,7 @@ const fetchDownstackNumbers = async (repo: RepoRef, number: number, token: strin
     const message = await responseMessage(response)
     const error = rateLimitedError("core", response.status, observed.remaining, observed.reset, retrySeconds(response.headers.get("retry-after")), message, credentialAlias(activeTelemetry(), token))
     if (error) {
-      note("fetch", "core", "GET", route, "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfter: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
+      note("fetch", "core", "GET", route, "rate-limited", token, { durationMs, status: response.status, reason: error.reason, retryAfterSeconds: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
       armCooldown(error)
       gate.release(true)
       throw error
@@ -1377,7 +1447,7 @@ const pollAsyncMerge = async (repo: RepoRef, number: number, uuid: string, expec
       result = asyncMergeResponse(body)
     } catch (error) {
       if (error instanceof RateLimitError)
-        return { merged: false, unavailable: unavailable(armCooldown(error)), pending: true, uuid, attempted: known, ...external, ...intent }
+        return { merged: false, unavailable: unavailable(error), pending: true, uuid, attempted: known, ...external, ...intent }
       throw error
     }
     if (result.status === "pending") continue
@@ -1443,7 +1513,7 @@ const submitAsyncMerge = async (
   try {
     downstack = await fetchDownstackNumbers(repo, number, token)
   } catch (error) {
-    if (error instanceof RateLimitError) return { merged: false, unavailable: unavailable(armCooldown(error)) }
+    if (error instanceof RateLimitError) return { merged: false, unavailable: unavailable(error) }
     return { merged: false, message: `Could not verify the stack scope for PR #${number}; refusing to merge without it` }
   }
   if (downstack === undefined)
@@ -1459,14 +1529,18 @@ const submitAsyncMerge = async (
       } below it in the stack; confirm the full stack scope to merge it`,
     }
   if (!consented()) return superseded
+  const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, "github")
   let gate: FetchAcquisition
   try {
-    gate = await acquireFetch("core", token, { kind: "rest", points: 5, mutation: true })
+    gate = await acquireNoted("core", token, route, "PUT", { kind: "rest", points: 5, mutation: true })
   } catch (error) {
     if (error instanceof RateLimitError) return { merged: false, unavailable: unavailable(error) }
     throw error
   }
-  const route = normalizeRoute(`/repos/${repo.owner}/${repo.repo}/pulls/${number}/merge-async`, "github")
+  // Consent is a dispatch-boundary contract: the gate wait can span seconds
+  // (spacing/pacing/FIFO), so re-check immediately before the PUT. Abandoned
+  // release hands any held probe to a follower without clearing the streak.
+  if (!consented()) { gate.release(false, true); return superseded }
   const headers = {
     accept: "application/vnd.github+json",
     "user-agent": "muninn",
@@ -1490,7 +1564,7 @@ const submitAsyncMerge = async (
   if (!submit.ok) {
     const error = rateLimitedError("core", submit.status, observed.remaining, observed.reset, retrySeconds(submit.headers.get("retry-after")), apiErrorMessage(body), credentialAlias(activeTelemetry(), token))
     if (error) {
-      note("fetch", "core", "PUT", route, "rate-limited", token, { durationMs, status: submit.status, reason: error.reason, retryAfter: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
+      note("fetch", "core", "PUT", route, "rate-limited", token, { durationMs, status: submit.status, reason: error.reason, retryAfterSeconds: error.retryAfterSeconds, inFlight: gate.inFlight, ...observed })
       armCooldown(error)
       gate.release(true)
       return { merged: false, unavailable: unavailable(error) }
@@ -1721,7 +1795,7 @@ export const github: SourceProvider = {
       const entity = toPullEntity(repo, pull)
       return { headSha: entity.headSha, state: entity.state }
     } catch (error) {
-      if (error instanceof RateLimitError) return { unavailable: unavailable(armCooldown(error)) }
+      if (error instanceof RateLimitError) return { unavailable: unavailable(error) }
       throw error
     }
   },
@@ -1747,7 +1821,7 @@ export const github: SourceProvider = {
       }
       return { runIds, complete: false }
     } catch (error) {
-      if (error instanceof RateLimitError) return { runIds: [], complete: false, unavailable: unavailable(armCooldown(error)) }
+      if (error instanceof RateLimitError) return { runIds: [], complete: false, unavailable: unavailable(error) }
       return { runIds: [], complete: false }
     }
   },
@@ -1793,7 +1867,7 @@ export const github: SourceProvider = {
         ...(collectedQuota()[0] ? { unavailable: { unavailable: true as const, ...collectedQuota()[0]! } } : {}),
       }
     } catch (error) {
-      if (error instanceof RateLimitError) return { runs: [], missingRunIds: [...requiredRunIds], generation, unavailable: unavailable(armCooldown(error)) }
+      if (error instanceof RateLimitError) return { runs: [], missingRunIds: [...requiredRunIds], generation, unavailable: unavailable(error) }
       throw error
     }
   }),
