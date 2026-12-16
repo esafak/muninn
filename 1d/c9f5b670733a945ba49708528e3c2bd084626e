@@ -1,0 +1,26 @@
+src/providers/cooldown.test.ts
+  h_ea91e2db23540f 2,4-16,19-23,25,27-46,48-115
+src/providers/github-status.ts
+  h_ea91e2db23540f 96-101,103,109
+src/providers/github.test.ts
+  h_ea91e2db23540f 3,435-438
+src/providers/github.ts
+  h_ea91e2db23540f 115,120-177,180,182,186-255,258-311,339,417-457,461-467,480-481,488-489,493-502,505-506,510-511,515-516,528-529,535,537-540,542,545-546,551-566,568-569,1278,1293-1294,1301-1302,1306-1309,1311,1314-1315,1318-1319,1462-1468,1482-1483,1491-1496,1498-1499,1526-1527
+src/rpc.ts
+  h_ea91e2db23540f 47-50,74-75
+src/telemetry.test.ts
+  h_ea91e2db23540f 58,112-126
+src/telemetry.ts
+  h_ea91e2db23540f 54-57,75-76,196,249-250
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "1dc9f5b670733a945ba49708528e3c2bd084626e",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
