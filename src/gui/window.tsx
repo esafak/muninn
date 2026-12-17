@@ -14,6 +14,7 @@ import {
   isOperationCurrent,
   isRefreshCurrent,
   pollInterval,
+  quotaUnavailableMessage,
   POLL_FAST_MS,
   POLL_NORMAL_MS,
   partitionRefs,
@@ -1097,6 +1098,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // the same set rather than overwriting hydrate's.
         const freshKeys = new Set<string>()
         let hydrateError: string | undefined
+        // Quota cooldowns get their own first-wins slot: the message names the
+        // reason (primary hourly wallet vs secondary burst penalty) and the
+        // armed deadline, which the provider's generic `core quota exhausted`
+        // error string cannot express. Published ahead of hydrateError below.
+        let quotaError: string | undefined
         const allEntities: Entity[] = []
         // Merged rows this operation actually returned (direct hydration
         // first, branch discovery appended): the only automatic-cleanup
@@ -1116,8 +1122,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
             throw error
           }
           for (const result of results) {
+            if (result.unavailable) quotaError ??= quotaUnavailableMessage(result.unavailable, "hydration")
             hydrateError ??= result.error
-            if (result.unavailable) hydrateError ??= "Forge quota exhausted; hydration will resume after the reset."
           }
           const completed = settleHydration({
             admission,
@@ -1156,7 +1162,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (branch && !isFreshBaseSession(branch ?? "", found.length)) {
           const branchResult = await stage("branch-runs", () => client.rpc(Muninn).branchRuns({ directory: current.directory, branch, trace: traceFor("branchRuns", trigger, cadence) }))
           const { runs: branchRuns, prs } = branchResult
-          if (branchResult.unavailable) hydrateError ??= "Forge quota exhausted; branch runs will resume after the reset."
+          if (branchResult.unavailable) quotaError ??= quotaUnavailableMessage(branchResult.unavailable, "branch runs")
           // Branch runs are fetched by a separate RPC, not by the hydrate
           // operation: a newer hydrate op (e.g. the message debounce firing
           // right after this refresh's hydrate) does not invalidate them.
@@ -1202,7 +1208,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           resumeInFlightBranch = undefined
           return false
         }
-        setMeta("error", hydrateError ?? null)
+        setMeta("error", quotaError ?? hydrateError ?? null)
         await judgeFound(current.id, current.directory, found, epoch)
         // Re-verify after the async judgment (operation token included): a newer
         // hydrate operation may have started while judging. Publish this
