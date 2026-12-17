@@ -7,26 +7,26 @@
   "exports": {
     ".": "./src/index.ts",
     "./rpc": "./src/rpc.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
+  "files": [
+    "src",
+    "gui"
+  ],
   "scripts": {
-    "build": "vite build",
-    "watch": "vite build --watch",
+    "build": "bun run script/build-gui.ts",
+    "watch": "bun run script/watch-gui.ts",
     "check": "tsc --noEmit",
     "test": "bun test"
   },
   "dependencies": {
-    "@opencode/plugin": "^2.2.6",
+    "@opencode/plugin": "2.6.2",
     "zod": "^4"
   },
   "devDependencies": {
     "@types/bun": "latest",
     "@types/node": "latest",
-    "effect": "^4.1.0",
-    "solid-js": "^1.9.0",
     "tsrs": "0.23.0-ts7.1.0-beta",
-    "typescript": "latest",
-    "vite": "^7.0.0",
-    "vite-plugin-solid": "^2.11.0"
+    "typescript": "latest"
   }
 }

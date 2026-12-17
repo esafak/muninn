@@ -12,8 +12,17 @@ interface AuditEntry {
   detail?: string
 }
 
-export const time = (epoch: number): string =>
-  new Date(epoch).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+/**
+ * Row clock time, truncated to the minute and formatted manually: locale
+ * options are not honored everywhere (rows showed seconds). Dates are
+ * local wall time.
+ */
+export const time = (epoch: number): string => {
+  const quantized = Math.floor(epoch / 60_000) * 60_000
+  const date = new Date(quantized)
+  const pad = (value: number): string => String(value).padStart(2, "0")
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
 
 /**
  * What Muninn actually did to one PR — merge, branch deletion, failures —

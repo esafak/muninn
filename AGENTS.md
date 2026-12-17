@@ -10,20 +10,22 @@
 
 - `bun run check` — canonical verification (`tsc --noEmit`). Never run `tsc` with other flags.
 - `bun test` — tests are colocated (`*.test.ts` beside sources), pure logic only: no network, no mocks.
-- `bun run build` / `bun run watch` — the GUI bundle (`dist/gui-experimental.cjs`). The server part is
-  loaded as TypeScript source; it is never built.
+- `bun run build` / `bun run watch` — the Psychoscript GUI bundle (`gui/init.js`, committed;
+  `./gui-experimental` exports `gui/plugin.toml`). The server part is loaded as TypeScript
+  source; it is never built.
 
 ## Architecture rules
 
 - `src/model.ts`, `src/rpc.ts`, `src/associate.ts`, `src/extract.ts` (core), and everything in `src/gui/`
-  must stay provider-agnostic: generic kinds (`issue | pr | run`), statuses, repo slugs, and provider
-  ids/marks resolved through registries. Never import a provider's network module from the GUI.
+  and `src/gui-psy/` must stay provider-agnostic: generic kinds (`issue | pr | run`), statuses, repo slugs,
+  and provider ids/marks resolved through registries. Never import a provider's network module from the GUI.
 - Provider-specific code lives only in `src/providers/<name>/` (server: auth, hydration, merge settings,
   branch runs) and its lexicon (pure, bundled into windows).
 - The RPC contract (`src/rpc.ts`) is the only shared runtime token between the two runtimes. Zod schemas
   there define the shapes; keep `src/model.ts` types aligned with them (zod infers mutable arrays).
-- Validation is split by runtime: Effect `Schema` decodes GUI stores, zod validates the RPC contract
-  (Standard Schema). Keep store shapes in `src/gui/definition.ts` aligned with `src/rpc.ts`.
+- Validation is split by runtime: zod validates the RPC contract (Standard Schema); GUI stores are
+  plain-data shapes in `src/gui-psy/stores.ts` (the host persists them unvalidated), aligned with
+  `src/rpc.ts`. The window half loads through the host's CommonJS `require` (see `src/gui-psy/host.ts`).
 
 ## Style
 

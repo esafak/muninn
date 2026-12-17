@@ -1,7 +1,14 @@
-import { createEffect, createMemo, createResource, createSignal, onCleanup, untrack, For, Show } from "solid-js"
-import type { JSX } from "solid-js"
-import { createStore } from "solid-js/store"
-import { Command, ComposerPill, MenuItem, Panel, SettingsPage, createKeyed, usePlugin, type ComposerPillMenuProps, type IconName, type Plugin, type ToastOptions } from "@opencode/plugin/gui"
+/**
+ * Muninn's Psychoscript window half: the controller ported from the old
+ * Electron/Solid GUI (`src/gui/window.tsx`). Solid's reactive primitives are
+ * replaced by plain state plus a `changed` signal the render memos key on;
+ * timers run on the host `task` scheduler; stores are draft-clone updates
+ * over the host Store service; server calls go through `client` (see
+ * ./client.ts). Pure decision logic is reused unchanged from ../model,
+ * ../local-cleanup, ./hydration-policy (src/gui) and friends.
+ */
+import type { Rpc } from "@opencode/plugin/rpc"
+import type { MuninnRpc } from "../rpc"
 import { associate } from "../associate"
 import { messageBuckets, WIRE_REF_CAP, wireRefs } from "../extract"
 import type { TieredRef } from "../extract"
@@ -25,8 +32,8 @@ import {
   type DiscoveryLedger,
   type DiscoveryPlan,
   type FreshSafety,
-} from "./hydration-policy"
-import { heuristicExtract } from "../candidates/heuristic"
+} from "../gui/hydration-policy"
+import { heuristicExtract, heuristicExtractAsync } from "../candidates/heuristic"
 import { bareKindKept, bareSurvives } from "../candidates/filtering"
 import {
   decisionProviderIds,
@@ -34,66 +41,137 @@ import {
   DEFAULT_DECISION_PROVIDER_ID,
   defaultModelForProvider,
 } from "../providers/decision-catalog"
-import { CUSTOM_PROVIDER, mergeProviderOptions, resolveCustomCommit } from "./provider-options"
+import { CUSTOM_PROVIDER, mergeProviderOptions, resolveCustomCommit } from "../gui/provider-options"
 import { validateModelSyntax } from "../candidates/model-id"
 import type { ArmedEntry, Chain, Entity, PillReason, Pin, PullEntity, RepoRef, RunEntity, RunStatus } from "../model"
 import { chainTone, sessionAttemptCurrent, pillPick, pillDisplay, pillEligible, eligibilityProvenances, pillLeadOf, pinnedChain, pinForChain, rememberCreated, isFreshBaseSession, mergeDisplayState, mergeReady, mergeWhy, pendingReviewNotice, preservePrEvidence, evidenceWasCarried, latestRun, pullForRun, pullsForRun, prConflicted, refKey, repoKey, entityKey } from "../model"
 import { mentionEvidence } from "../candidates/mention-evidence"
-import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "../candidates/created"
+import { prCreateBranchLinks, prCreateBranchLinksAsync, prCreateRefs, prCreateRefsAsync, validateCreateLinks } from "../candidates/created"
 import { githubLexicon } from "../providers/github/lexicon"
-import { advanceCleanupAttempt, attemptFromPendingRecord, AUTO_CLEANUP_RETRY_MS, autoCleanupRetryDue, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupSessionMatches, cleanupWakeDecision, deferredPendingStep, deriveArmedState, disarmOutcomeDecision, formatLeftoverEntries, isResumedCleanupRecord, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestKey, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, nextCleanupAction, occupancyFacts, occupancyReadNeeded, originSessionInTree, PENDING_CLEANUP_CHECKPOINT_KEYS, pendingCleanupCheckpoint, pendingCleanupFields, pullStateKey, reconcileCleanupAttempt, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldShowCleanupToast, summarizeCleanupOutcome, treeRemovedBranchUnconfirmedMessage, worktreeOccupancyDecision, type CleanupAttempt, type CleanupCheckoutKind, type CleanupEffect, type CleanupEffectResult, type CleanupFacts, type CleanupFinalFacts, type CleanupPromptKind, type CleanupSummary, type CleanupTrigger, type GitWorktreeKind } from "../local-cleanup"
+import { advanceCleanupAttempt, attemptFromPendingRecord, AUTO_CLEANUP_RETRY_MS, autoCleanupRetryDue, baseCheckoutDecision, cleanFromCheck, cleanupActionAvailable, cleanupActionFresh, cleanupDecision, cleanupOutcomeRecorded, cleanupSessionMatches, cleanupWakeDecision, deferredPendingStep, deriveArmedState, disarmOutcomeDecision, formatLeftoverEntries, isResumedCleanupRecord, leftoverCleanupOccupancyDecision, leftoverEntriesEqual, leftoverManifestKey, locateCleanupProject, MAX_AUTO_RESUME_WAITS, MAX_CONFIRMABLE_LEFTOVER_PATHS, nextCleanupAction, occupancyFacts, occupancyReadNeeded, originSessionInTree, PENDING_CLEANUP_CHECKPOINT_KEYS, pendingCleanupCheckpoint, pendingCleanupFields, pullStateKey, reconcileCleanupAttempt, safeFastForward, shouldResumePendingCleanup, shouldAutoResumeMerge, shouldFastForwardBase, shouldShowCleanupToast, summarizeCleanupOutcome, treeRemovedBranchUnconfirmedMessage, worktreeOccupancyDecision, type CleanupAttempt, type CleanupCheckoutKind, type CleanupFacts, type CleanupEffect, type CleanupEffectResult, type CleanupFinalFacts, type CleanupPromptKind, type CleanupSummary, type CleanupTrigger, type GitWorktreeKind } from "../local-cleanup"
 import type { CheckoutKind, LeftoverEntry } from "../local-cleanup"
-import { Muninn } from "../rpc"
-import type { definition } from "./definition"
-import { History, MergeButton } from "./history"
-import { CancelledGlyph, CheckGlyph, CopyGlyph, CrossGlyph, IssueGlyph, MergeGlyph, MergedGlyph, PullConflictGlyph, PullGlyph, QueuedGlyph, UnknownGlyph } from "./icons"
-import { pillIcon } from "./marks"
-import { applyDismissal, lastMenuIndex, mergedActionView, overflowCount, overflowLabel, pickableChains, pillViewForPick, type PillView } from "./pill-view"
-import { pillPullDiagnostics } from "./pill-diagnostics"
-import { mergeGlyphDisplay } from "./pill-status"
-import { refreshKeyFor, shouldClearActiveRefresh, shouldRunAutoRefresh } from "./refresh-guard"
-import { injectStyles } from "./window-styles"
+import { pillIcon, markIcon } from "./marks"
+import { applyDismissal, lastMenuIndex, mergedActionView, overflowCount, overflowLabel, pickableChains, pillViewForPick, type PillView } from "../gui/pill-view"
+import { pillPullDiagnostics } from "../gui/pill-diagnostics"
+import { mergeGlyphDisplay } from "../gui/pill-status"
+import { refreshKeyFor, shouldClearActiveRefresh, shouldRunAutoRefresh } from "../gui/refresh-guard"
+import { renderHistory, mergeButton, type HistoryHandlers } from "./history"
+import {
+  plugin, ui,
+  type AppService,
+  type DialogService,
+  type I18nService,
+  type LayoutService,
+  type ServerService,
+  type SessionInfo,
+  type SessionsService,
+  type StoreService,
+  type SystemService,
+  type TaskHandle,
+  type ToastHandle,
+  type ToastService,
+  type ToastSpec,
+  type UiEvent,
+  type UiNode,
+  type WindowContext,
+} from "./host"
+import { createClient } from "./client"
+import { fetchBlocked, initialFetchRetryState, recordFetchFailure } from "./fetch-retry"
+import { createStores, updateStore, type MuninnStores, type PendingCleanupEntry } from "./stores"
 
-/** Debounce for scan → hydrate while a message streams in. */
+type MuninnMethod = keyof MuninnRpc["methods"]
+type RpcOut<M extends MuninnMethod> = Rpc.Output<MuninnRpc["methods"][M]["output"]>
+
+declare const __MN_BUILD__: string
+
+/** Debounce for scan -> hydrate while a message streams in. */
 const HYDRATE_DEBOUNCE_MS = 600
-/** How long a forge-reported merge blocks retries while hydration catches up.
- * Matches the server dedupe TTL: long enough to collapse double-fires across
- * windows, short enough that an open-after-merged (eventual consistency)
- * retries without a restart. */
+/** How long a forge-reported merge blocks retries while hydration catches up. */
 const MERGE_CONFIRM_GRACE_MS = 60_000
-
-/** Shared empty set for sessions with no created-PR memory yet: referential
- * stability keeps the pill memo from recomputing on every read. */
 const EMPTY_CREATED: ReadonlySet<string> = new Set()
-
 type TraceTrigger = "poll" | "message" | "visibility" | "explicit" | "recovery"
 type TraceCadence = "normal" | "fast" | "single"
 
-export const setup: Plugin.Setup<typeof definition> = (ctx) => {
-  injectStyles()
+export const setup = (ctx: WindowContext): void => {
+  const Sessions = ctx.GetService<SessionsService>("Sessions")
+  const Server = ctx.GetService<ServerService>("Server")
+  const storeService = ctx.GetService<StoreService>("Store")
+  const Toast = ctx.GetService<ToastService>("Toast")
+  const Dialog = ctx.GetService<DialogService>("Dialog")
+  const Layout = ctx.GetService<LayoutService>("Layout")
+  const sys = ctx.GetService<SystemService>("System")
+  const I18n = ctx.GetService<I18nService>("I18n")
+  const App = ctx.GetService<AppService>("App")
+  const stores: MuninnStores = createStores(storeService)
+  const client = createClient(Server)
+  const rpcCall = <M extends MuninnMethod>(method: M, input?: unknown): Promise<RpcOut<M>> =>
+    client.rpc<RpcOut<M>>(method, input)
+  const t = (key: string, args?: Record<string, string | number>): string => I18n.T(key, args)
+  const plural = (key: string, count: number): string => I18n.T(key, { count })
+
+  /** Redraw signal: every state mutation fires it; render memos key on its version. */
+  const changed = ctx.CreateSignal()
+  let disposed = false
+  const disposers: Array<() => void> = []
+  const onCleanup = (dispose: () => void): void => {
+    disposers.push(dispose)
+  }
+  ctx.Disposing.Connect(() => {
+    disposed = true
+    for (const dispose of disposers) dispose()
+  })
+  let windowVisibleState = true
+  /** Signal shim for the old Solid `createSignal`: a getter/setter pair that
+   * fires `changed` on every write (the setter accepts an updater function). */
+  const signal = <T,>(initial: T): [() => T, (next: T | ((previous: T) => T)) => void] => {
+    let value = initial
+    return [
+      () => value,
+      (next) => {
+        value = typeof next === "function" ? (next as (previous: T) => T)(value) : next
+        changed.Fire()
+      },
+    ]
+  }
+  /** Memo shim: memos become plain functions computed on read. Render memos
+   * (keyed on `changed.Version()` plus store versions) keep frame cost low. */
+  const createMemo = <T,>(read: () => T): (() => T) => read
+  const later = ((run: () => void | Promise<void>, ms: number): TaskHandle =>
+    task.delay(ms / 1000, () => {
+      void run()
+    })) as {
+    (run: () => void | Promise<void>, ms: number): TaskHandle
+    (run: (value: unknown) => void, ms: number): TaskHandle
+  }
+  const cancelLater = (handle: TaskHandle | undefined): void => {
+    handle?.cancel()
+  }
+  /** Projected session messages from the last fetch, keyed by session id. */
+  let projectedMessages: readonly unknown[] = []
+  let projectedFor = ""
   /** Opaque per-window identity for server-side quota attribution. */
-  const windowId = crypto.randomUUID()
+  const windowId = sys.RandomId()
   /** A hidden window does no automatic forge work; it catches up once on return. */
-  const windowVisible = (): boolean => typeof document === "undefined" || document.visibilityState !== "hidden"
+  const windowVisible = (): boolean => windowVisibleState
   /** Full telemetry is deliberately not requested during refreshes: pull it
    * on demand from the command palette and copy the JSON for debugging. */
-  ctx.add(Command, () => ({
+  ctx.AddCommand({
     id: "api-telemetry",
-    title: ctx.t("command.apiTelemetry"),
+    title: t("command.apiTelemetry"),
     run: async () => {
-      const snapshot = await ctx.client.rpc(Muninn).telemetry({}).catch(() => undefined)
+      const snapshot = await rpcCall<"telemetry">("telemetry", {}).catch(() => undefined)
       if (!snapshot) {
         toast({ title: "API telemetry unavailable", description: "The server could not be reached.", variant: "error" })
         return
       }
-      await ctx.system.copy(JSON.stringify(snapshot, null, 2)).catch(() => undefined)
+      sys.CopyText(JSON.stringify(snapshot, null, 2))
       toast({
         title: "API telemetry copied",
         description: `${snapshot.counters.reduce((sum, row) => sum + row.count, 0)} calls · ${snapshot.detail.length} rows · ${snapshot.partial ? "partial sample" : "complete"}`,
         variant: "success",
       })
     },
-  }))
+  })
   const traceFor = (operation: string, trigger: TraceTrigger, cadence: TraceCadence = "single") => ({
     operation,
     trigger,
@@ -102,28 +180,47 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     ...(session()?.id ? { sessionId: session()!.id } : {}),
   })
 
-  const [meta, setMeta] = createStore({
+  interface MetaState {
+    sessionID: string
+    repo: RepoRef | null
+    provider: string | null
+    branch: string
+    headSha: string | null
+    authenticated: boolean
+    unresolved: number
+    error: string | null
+    debug: string | null
+    api: string | null
+    stats: string | null
+  }
+  let meta: MetaState = {
     sessionID: "",
-    repo: null as RepoRef | null,
-    provider: null as string | null,
+    repo: null,
+    provider: null,
     branch: "",
-    headSha: null as string | null,
+    headSha: null,
     authenticated: false,
     unresolved: 0,
-    error: null as string | null,
-    debug: null as string | null,
-    api: null as string | null,
-    stats: null as string | null,
-  })
+    error: null,
+    debug: null,
+    api: null,
+    stats: null,
+  }
+  const setMeta = (arg: Partial<MetaState> | ((previous: MetaState) => Partial<MetaState>) | string, value?: unknown): void => {
+    if (typeof arg === "string") meta = { ...meta, [arg]: value }
+    else if (typeof arg === "function") meta = { ...meta, ...arg(meta) }
+    else meta = { ...meta, ...arg }
+    changed.Fire()
+  }
   const DAY_MS = 24 * 60 * 60 * 1000
   // Hydrated entities, seeded from the durable cache (global stores load before
   // setup) and written through on every merge, so session reopen renders instantly.
   // Entries live for the configured retention days, then the lifecycle prunes them.
-  const retentionMs = () => Math.max(1, Math.round(ctx.stores.settings.value.retentionDays)) * DAY_MS
+  const retentionMs = () => Math.max(1, Math.round(stores.settings.Get().retentionDays)) * DAY_MS
   const cached = (): Record<string, Entity> => {
     // The store decodes the readonly flavor; entities are only ever read here.
-    const entries = ctx.stores.cache.value.entries as Record<string, Entity>
-    const { at } = ctx.stores.cache.value
+    const entries = stores.cache.Get().entries as Record<string, Entity>
+    const { at } = stores.cache.Get()
     const cutoff = Date.now() - retentionMs()
     const fresh: Record<string, Entity> = {}
     // Entries written before the `at` stamps existed (schema migration) read as
@@ -131,13 +228,30 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     for (const [key, entity] of Object.entries(entries)) if ((at[key] ?? Date.now()) > cutoff) fresh[key] = entity
     return fresh
   }
-  const [entities, setEntities] = createStore<Record<string, Entity>>(cached())
+  let entities: Record<string, Entity> = cached()
+  const setEntities = (next: Record<string, Entity> | ((previous: Record<string, Entity>) => Record<string, Entity>)): void => {
+    entities = typeof next === "function" ? next(entities) : next
+    changed.Fire()
+  }
 
   /** List-only rows are association evidence: they can add a row but never
    * replace a hydrated detail entity with the same identity. */
   const ordinary = (entity: Entity): boolean =>
     !(entity.kind === "pr" && entity.associationOnly === true)
   const merge = (hydrated: readonly Entity[]) => {
+    if (hydrated.length === 0) {
+      const cache = stores.cache.Get()
+      const cutoff = Date.now() - retentionMs()
+      if (Object.values(cache.at).some((stamped) => stamped < cutoff))
+        updateStore(stores.cache, (draft) => {
+          for (const [key, stamped] of Object.entries(draft.at))
+            if (stamped < cutoff) {
+              delete draft.entries[key]
+              delete draft.at[key]
+            }
+        })
+      return
+    }
     // A fresh hydrate that omits same-head evidence (a throttled thread,
     // review, or check read) must not erase the known values already on
     // display — see preservePrEvidence.
@@ -151,7 +265,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       return next
     })
-    ctx.stores.cache.update((draft) => {
+    updateStore(stores.cache, (draft) => {
       const cutoff = Date.now() - retentionMs()
       for (const [key, stamped] of Object.entries(draft.at)) if (stamped < cutoff) { delete draft.entries[key]; delete draft.at[key] }
       for (const entity of hydrated) {
@@ -179,7 +293,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const notePendingCleanup = (pull: PullEntity, opts: { origin?: { id: string; directory: string }; armID?: string; insertOnly?: boolean; confirmationRequired?: boolean }): void => {
     const current = opts.origin ?? session()
     if (!current) return
-    ctx.stores.pendingCleanups.update((draft) => {
+    updateStore(stores.pendingCleanups, (draft) => {
       const cutoff = Date.now() - retentionMs()
       const entries = draft.entries.filter((entry) => entry.at >= cutoff)
       const existing = entries.find((entry) =>
@@ -210,7 +324,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * decline still blocks unattended cleanup globally via
    * `autoCleanupDeclined`, so a lingering record elsewhere can only poll.) */
   const dropPendingCleanup = (pull: PullEntity, origin: { id: string; directory: string }): void => {
-    ctx.stores.pendingCleanups.update((draft) => {
+    updateStore(stores.pendingCleanups, (draft) => {
       draft.entries = draft.entries.filter((entry) =>
         entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo) ||
         entry.sessionID !== origin.id || entry.directory !== origin.directory)
@@ -220,7 +334,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * created it: the arm is repo-scoped, so a disarm clicked in another
    * session clears the creating session's record too. */
   const dropPendingCleanupForArm = (pull: PullEntity, armID: string): void => {
-    ctx.stores.pendingCleanups.update((draft) => {
+    updateStore(stores.pendingCleanups, (draft) => {
       draft.entries = draft.entries.filter((entry) =>
         entry.armID !== armID || entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo))
     })
@@ -230,7 +344,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * for this PR — including other sessions' records — are revoked.
    * Transition records (no armID, never consent-bearing) are untouched. */
   const dropSupersededArmGrants = (pull: PullEntity, keepArmID: string): void => {
-    ctx.stores.pendingCleanups.update((draft) => {
+    updateStore(stores.pendingCleanups, (draft) => {
       draft.entries = draft.entries.filter((entry) =>
         entry.number !== pull.number || repoKey(entry.repo) !== repoKey(pull.repo) ||
         entry.armID === undefined || entry.armID === keepArmID)
@@ -251,7 +365,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * session+directory match and within retention. Expiry bounds both the
    * retrigger. */
   const pendingFor = (pull: PullEntity, origin: { id: string; directory: string }) =>
-    ctx.stores.pendingCleanups.value.entries.find((entry) =>
+    stores.pendingCleanups.Get().entries.find((entry) =>
       entry.sessionID === origin.id && entry.directory === origin.directory &&
       entry.number === pull.number && repoKey(entry.repo) === repoKey(pull.repo) &&
       entry.at >= Date.now() - retentionMs())
@@ -259,7 +373,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * (session moved to base, canonical switched) the record's directory is
    * the pre-move spelling, so wake-up resume must find it by session. */
   const pendingEntryForSession = (pull: PullEntity, sessionID: string) =>
-    ctx.stores.pendingCleanups.value.entries.find((entry) =>
+    stores.pendingCleanups.Get().entries.find((entry) =>
       entry.sessionID === sessionID &&
       entry.number === pull.number && repoKey(entry.repo) === repoKey(pull.repo) &&
       entry.at >= Date.now() - retentionMs())
@@ -357,7 +471,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         landedPresent: landedByKey.has(key),
         pullMerged: true,
         liveMatch: true,
-        cacheStamp: ctx.stores.cache.value.at[entityKey(entity)],
+        cacheStamp: stores.cache.Get().at[entityKey(entity)],
         now,
       })) notePendingCleanup(entity, { origin: args.origin, confirmationRequired: true })
     }
@@ -372,8 +486,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // Branch runs are durable too, keyed by repo+branch (the RPC is branch-scoped).
   const branchRunsKey = (repo: RepoRef, branch: string): string => `${repoKey(repo)}#${branch}`
   const cachedRuns = (): Record<string, readonly RunEntity[]> => {
-    const entries = ctx.stores.branchRuns.value.entries as Record<string, readonly RunEntity[]>
-    const { at } = ctx.stores.branchRuns.value
+    const entries = stores.branchRuns.Get().entries as Record<string, readonly RunEntity[]>
+    const { at } = stores.branchRuns.Get()
     const cutoff = Date.now() - retentionMs()
     const fresh: Record<string, readonly RunEntity[]> = {}
     for (const [key, runs] of Object.entries(entries)) if ((at[key] ?? Date.now()) > cutoff) fresh[key] = runs
@@ -381,29 +495,36 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
   const saveRuns = (repo: RepoRef, branch: string, runs: readonly RunEntity[]): void => {
     const key = branchRunsKey(repo, branch)
-    ctx.stores.branchRuns.update((draft) => {
+    updateStore(stores.branchRuns, (draft) => {
       const cutoff = Date.now() - retentionMs()
       for (const [stored, stamped] of Object.entries(draft.at)) if (stamped < cutoff) { delete draft.entries[stored]; delete draft.at[stored] }
       draft.entries[key] = runs.slice()
       draft.at[key] = Date.now()
     })
   }
-  const [runs, setRuns] = createStore<Record<string, readonly RunEntity[]>>(cachedRuns())
-  const [chains, setChains] = createSignal<readonly Chain[]>([])
-  const [sessionReady, setSessionReady] = createSignal(false)
+  let runs: Record<string, readonly RunEntity[]> = cachedRuns()
+  const setRuns = (
+    arg: Record<string, readonly RunEntity[]> | string,
+    value?: readonly RunEntity[],
+  ): void => {
+    runs = typeof arg === "string" ? { ...runs, [arg]: value ?? [] } : arg
+    changed.Fire()
+  }
+  const [chains, setChains] = signal<readonly Chain[]>([])
+  const [sessionReady, setSessionReady] = signal(false)
   /** Sticky memory of PRs each session owned (branch/SHA matched while live):
    * sequential multi-PR sessions keep every created PR pilled after moving to
    * the next branch, and navigating away and back never drops them. Keyed by
    * session identity + directory (the same key that reseeds the session);
    * oldest sessions evicted past the cap. Keys are repo-scoped entity keys. */
-  const createdKeyFor = (): string => `${session()?.key ?? session()?.id ?? ""}\n${session()?.directory ?? ""}`
-  const [createdBySession, setCreatedBySession] = createSignal<ReadonlyMap<string, ReadonlySet<string>>>(new Map())
+  const createdKeyFor = (): string => `${session()?.id ?? ""}\n${session()?.directory ?? ""}`
+  const [createdBySession, setCreatedBySession] = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map())
   const createdKeys = (): ReadonlySet<string> => createdBySession().get(createdKeyFor()) ?? EMPTY_CREATED
   /** Chains removed from the composer row via unpin (pill popover or sidebar
    * share `togglePin`), keyed like created memory (session identity +
    * directory). Unpinning records the dismissal; pinning clears it, so the
    * sidebar pin re-adds the pill. */
-  const [dismissedBySession, setDismissedBySession] = createSignal<ReadonlyMap<string, ReadonlySet<string>>>(new Map())
+  const [dismissedBySession, setDismissedBySession] = signal<ReadonlyMap<string, ReadonlySet<string>>>(new Map())
   const dismissedKeys = (): ReadonlySet<string> => dismissedBySession().get(createdKeyFor()) ?? EMPTY_CREATED
   /** Output-tier discovery ledgers, keyed like created memory (session identity
    * + directory). Plain Maps — ledger reads/writes never need reactivity, and
@@ -462,7 +583,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       else
         for (const [runKey, ref] of entry.runs) existing.runs.set(runKey, ref)
     }
-    const armedKeys = new Set(ctx.stores.armed.value.entries.map((entry) => mergeKey(entry.repo, entry.number)))
+    const armedKeys = new Set(stores.armed.Get().entries.map((entry) => mergeKey(entry.repo, entry.number)))
     for (const prKey of requiredArmedRuns.keys())
       if (!armedKeys.has(prKey)) requiredArmedRuns.delete(prKey)
     trackMissingArmedRuns(required)
@@ -479,7 +600,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   ): void => {
     const evidence = freshSafety
     if (!evidence) return
-    for (const arm of ctx.stores.armed.value.entries) {
+    for (const arm of stores.armed.Get().entries) {
       const prKey = mergeKey(arm.repo, arm.number)
       // Only runs this operation actually requested can be "missing" from it.
       const requirement = required.get(prKey)
@@ -563,24 +684,24 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const prKey = mergeKey(original.repo, original.number)
     // A late completion for a superseded arm must not erase a replacement
     // arm's run ledger or its notice state.
-    const current = ctx.stores.armed.value.entries.find((entry) => mergeKey(entry.repo, entry.number) === prKey)
+    const current = stores.armed.Get().entries.find((entry) => mergeKey(entry.repo, entry.number) === prKey)
     if (!current || sameArm(current, original)) {
       requiredArmedRuns.delete(prKey)
       clearMissingRunNotices(prKey)
     }
-    ctx.stores.armed.update((draft) => {
+    updateStore(stores.armed, (draft) => {
       draft.entries = draft.entries.filter((entry) => !sameArm(entry, original))
     })
   }
   const removeArmsForPR = (repo: RepoRef, number: number): void => {
     clearMissingRunNotices(mergeKey(repo, number))
     requiredArmedRuns.delete(mergeKey(repo, number))
-    ctx.stores.armed.update((draft) => {
+    updateStore(stores.armed, (draft) => {
       draft.entries = draft.entries.filter((entry) => mergeKey(entry.repo, entry.number) !== mergeKey(repo, number))
     })
   }
 
-  const session = () => ctx.sessions.current()
+  const session = (): SessionInfo | undefined => Sessions.Routed() ?? undefined
 
   /** This window's still-pending confirmed attempt for a pull, when it is
    * bound to the live session/checkout and the pull's current head. */
@@ -593,31 +714,97 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
 
   /** The projected messages of the mounted session — the only text Muninn scans. */
-  const messageList = () => {
+  const messageList = (): readonly unknown[] => {
     const current = session()
-    return current ? current.server.data.session.message.list(current.id) : []
+    return current && projectedFor === current.id ? projectedMessages : []
   }
 
   /** Provenance buckets: what the user typed vs what the agent's tools dragged
    * through, so incidental discoveries never become candidates. */
-  const buckets = createMemo(() => messageBuckets(messageList()))
+  // The old Solid memos recomputed only when their tracked reads changed;
+  // these read the fetched projection on every call, so cache by identity:
+  // the projection array is replaced wholesale on each fetch.
+  let bucketsCache: { messages: readonly unknown[]; value: ReturnType<typeof messageBuckets> } | undefined
+  const buckets = createMemo(() => {
+    const messages = messageList()
+    if (bucketsCache && bucketsCache.messages === messages) return bucketsCache.value
+    const value = messageBuckets(messages)
+    bucketsCache = { messages, value }
+    return value
+  })
 
   /** Toggle for the one-shot decision-model judge; off keeps heuristic tier rules. */
-  const decisionModelsEnabled = () => ctx.stores.settings.value.decisionModelsEnabled === true
+  const decisionModelsEnabled = () => stores.settings.Get().decisionModelsEnabled === true
   /** Model.Ref providerID: the stored value verbatim (or the default when
    * blank). Unknown IDs are never coerced here — they flow to resolveModel's
    * footer warning and fail-open judging. */
   const candidateProviderID = () => {
-    const stored = ctx.stores.settings.value.candidateProviderID as string | undefined
+    const stored = stores.settings.Get().candidateProviderID as string | undefined
     return stored?.trim() || DEFAULT_DECISION_PROVIDER_ID
   }
-  const candidateModel = () => ctx.stores.settings.value.candidateModel
+  const candidateModel = () => stores.settings.Get().candidateModel
 
   /** One extraction: refs plus their evidence snippets. A single scan feeds
    * both the tiers and the judge — the two never diverge. */
-  const extracted = createMemo(() =>
-    heuristicExtract(buckets(), meta.repo ?? undefined, [githubLexicon], decisionModelsEnabled() ? "permissive" : "strict"),
-  )
+  // Extraction is the one synchronous stretch that can outrun the host's
+  // 250ms CPU slice on long transcripts ("ran longer than 250ms without
+  // awaiting" stops the call and blanks the panel). It therefore only runs
+  // through `ensureExtracted`, chunked across awaits, from the async
+  // pipelines below; the synchronous accessor reads the cache (empty until
+  // the chunked pass lands, never stale across buckets/repo/mode changes).
+  type ExtractedValue = ReturnType<typeof heuristicExtract>
+  const EMPTY_EXTRACTED: ExtractedValue = { refs: [], snippets: new Map() }
+  interface ExtractedKey {
+    buckets: ReturnType<typeof buckets>
+    repoKey: string
+    permissive: boolean
+  }
+  let extractedCache: (ExtractedKey & { value: ExtractedValue }) | undefined
+  let extractedInFlight: (ExtractedKey & { promise: Promise<ExtractedValue> }) | undefined
+  const extractedKeyNow = (): ExtractedKey & { repo: RepoRef | undefined } => {
+    const repo = meta.repo ?? undefined
+    return { buckets: buckets(), repo, repoKey: repo ? repoKey(repo) : "", permissive: decisionModelsEnabled() }
+  }
+  const extracted = createMemo((): ExtractedValue => {
+    const current = extractedKeyNow()
+    return extractedCache &&
+      extractedCache.buckets === current.buckets &&
+      extractedCache.repoKey === current.repoKey &&
+      extractedCache.permissive === current.permissive
+      ? extractedCache.value
+      : EMPTY_EXTRACTED
+  })
+  const ensureExtracted = async (): Promise<ExtractedValue> => {
+    const current = extractedKeyNow()
+    if (
+      extractedCache &&
+      extractedCache.buckets === current.buckets &&
+      extractedCache.repoKey === current.repoKey &&
+      extractedCache.permissive === current.permissive
+    )
+      return extractedCache.value
+    if (
+      extractedInFlight &&
+      extractedInFlight.buckets === current.buckets &&
+      extractedInFlight.repoKey === current.repoKey &&
+      extractedInFlight.permissive === current.permissive
+    )
+      return extractedInFlight.promise
+    const promise = heuristicExtractAsync(current.buckets, current.repo, [githubLexicon], current.permissive ? "permissive" : "strict", () =>
+      task.wait(0),
+    ).then((value) => {
+      const now = extractedKeyNow()
+      if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive)
+        extractedCache = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, value }
+      return value
+    })
+    extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise }
+    try {
+      return await promise
+    } finally {
+      if (extractedInFlight?.promise === promise) extractedInFlight = undefined
+    }
+  }
   const refs = () => extracted().refs
 
   /** Snippets for the DecisionModel: first bucket string (+command) per ref. */
@@ -629,10 +816,41 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * extraction drops the output URL. Command-tier evidence (the invocation
    * names the branch); deduped against the base refs by entity key.
    */
+  // prCreate* scans re-walk every output command/text; like extraction they
+  // run only through the chunked async `ensureCreateScan` (a synchronous
+  // first pass over a long transcript can outrun the host CPU slice), are
+  // memoized per buckets identity, and read as empty until computed.
+  type CreateScan = { links: ReturnType<typeof prCreateBranchLinks>; refs: ReturnType<typeof prCreateRefs> }
+  const EMPTY_CREATE_SCAN: CreateScan = { links: [], refs: [] }
+  let createScanCache: ({ buckets: ReturnType<typeof buckets> } & CreateScan) | undefined
+  let createScanInFlight: { buckets: ReturnType<typeof buckets>; promise: Promise<CreateScan> } | undefined
+  const createScan = (): CreateScan => {
+    const current = buckets()
+    return createScanCache && createScanCache.buckets === current ? createScanCache : EMPTY_CREATE_SCAN
+  }
+  const ensureCreateScan = async (): Promise<CreateScan> => {
+    const current = buckets()
+    if (createScanCache && createScanCache.buckets === current) return createScanCache
+    if (createScanInFlight && createScanInFlight.buckets === current) return createScanInFlight.promise
+    const promise = (async (): Promise<CreateScan> => {
+      const links = await prCreateBranchLinksAsync(current, [githubLexicon], () => task.wait(0))
+      const refs = await prCreateRefsAsync(current, [githubLexicon], () => task.wait(0))
+      const value: CreateScan = { links, refs }
+      if (buckets() === current) createScanCache = { buckets: current, ...value }
+      return value
+    })()
+    createScanInFlight = { buckets: current, promise }
+    try {
+      return await promise
+    } finally {
+      if (createScanInFlight?.promise === promise) createScanInFlight = undefined
+    }
+  }
+
   const creationRequests = (base: readonly TieredRef[]): TieredRef[] => {
     const have = new Set(base.map((ref) => refKey(ref)))
     const extra: TieredRef[] = []
-    for (const link of prCreateBranchLinks(buckets(), [githubLexicon])) {
+    for (const link of createScan().links) {
       const candidate: TieredRef = { repo: link.repo, number: link.number, kind: "pr", tier: "command" }
       const key = refKey(candidate)
       if (!have.has(key)) {
@@ -655,7 +873,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     model?: string
     kept: Map<string, boolean>
   }
-  const [verdicts, setVerdicts] = createSignal<JudgeVerdicts | undefined>(undefined)
+  const [verdicts, setVerdicts] = signal<JudgeVerdicts | undefined>(undefined)
   /**
    * Operation epoch: refresh and the message debounce share it, and the
    * LATEST pipeline to start wins. Captured before any await — a slow
@@ -667,15 +885,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // Stale verdicts never apply across toggle/provider switches. Track ONLY the
   // toggle/provider/model here: rechain() reads verdicts, so running it tracked
   // would make every committed judgment immediately wipe itself.
-  createEffect(() => {
-    decisionModelsEnabled()
-    candidateProviderID()
-    candidateModel()
-    untrack(() => {
-      setVerdicts(undefined)
-      rechain()
-    })
-  })
 
   /** Verdicts only when they belong to this session, directory, toggle, provider, and model. */
   const verdictsForSession = (): Map<string, boolean> | undefined => {
@@ -692,11 +901,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * Bare-ref survival is judged over ACTUAL hydrated kinds (`bareSurvives`):
    * all-explicit-drops drops, anything unanswered fails open — so a sliced-off
    * kind can never silently kill its bare ref. */
-  const filteredRefs = createMemo(() => {
-    if (!decisionModelsEnabled()) return refs()
+  let filteredRefsCache:
+    | { extracted: ExtractedValue; judged: Map<string, boolean> | undefined; entities: Record<string, Entity>; value: TieredRef[] }
+    | undefined
+  const filteredRefs = createMemo((): TieredRef[] => {
+    const currentExtracted = extracted()
     const judged = verdictsForSession()
-    if (!judged) return refs()
-    return refs().filter((ref) => {
+    if (filteredRefsCache && filteredRefsCache.extracted === currentExtracted && filteredRefsCache.judged === judged && filteredRefsCache.entities === entities)
+      return filteredRefsCache.value
+    const value = computeFilteredRefs(currentExtracted, judged)
+    filteredRefsCache = { extracted: currentExtracted, judged, entities, value }
+    return value
+  })
+  const computeFilteredRefs = (currentExtracted: ExtractedValue, judged: Map<string, boolean> | undefined): TieredRef[] => {
+    if (!decisionModelsEnabled()) return currentExtracted.refs
+    if (!judged) return currentExtracted.refs
+    return currentExtracted.refs.filter((ref) => {
       if (ref.kind) return judged.get(refKey(ref)) !== false
       if (!ref.repo) return true
       const base = repoKey(ref.repo)
@@ -705,7 +925,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       )
       return bareSurvives(judged, base, ref.number, hydrated)
     })
-  })
+  }
 
   const fresh = createMemo(() => isFreshBaseSession(meta.branch, refs().length))
 
@@ -743,7 +963,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // Member identity (repo+number+kind) resolves run-series groups that
     // chain keys (JSON tuples) could never address.
     {
-      const pin = ctx.stores.pinned.value
+      const pin = stores.pinned.Get()
       const pinnedExtra: Entity[] = []
       if (pin.number !== undefined && pin.repo) {
         const peer = entities[`${repoKey(pin.repo)}#${pin.kind ?? "pr"}${pin.number}`]
@@ -780,7 +1000,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // links. Validation (repo + number + headBranch, still open) runs
     // against hydrated entities, never against transcript prose.
     if (repo) {
-      const links = prCreateBranchLinks(buckets(), [githubLexicon]).filter(
+      const links = createScan().links.filter(
         (link) => repoKey(link.repo) === repoKey(repo),
       )
       if (links.length > 0) {
@@ -795,12 +1015,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
     if (isFreshBaseSession(meta.branch, refs().length)) {
       setChains([])
+      pillState()
       return
     }
     // Directly hydrated armed-run snapshots go last so they win the equal-
     // timestamp dedupe over a replayed branch row carrying stale status.
     const next = associate([...relevant, ...related, ...sessionRuns, ...knownArmedRuns], [])
     setChains(next)
+    pillState()
     // Remember PRs this session owns right now (branch/SHA match): the sticky
     // session-created set behind multi-pill sessions. Later branch switches
     // must not drop earlier created PRs from the pills. A detached-HEAD
@@ -818,7 +1040,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           )
             owned.push(entityKey(pull))
         }
-      const createdViaCli = prCreateRefs(buckets(), [githubLexicon]).filter(
+      const createdViaCli = createScan().refs.filter(
         (ref) => ref.repo && repoKey(ref.repo) === repoKey(repo),
       )
       if (createdViaCli.length > 0) {
@@ -836,7 +1058,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Branch-linked compound creates (`git push … && gh pr create --head B`):
       // seed only after hydration confirms the PR's head branch equals `--head`
       // (same-repo; closed work drops out in the validator).
-      const branchLinks = prCreateBranchLinks(buckets(), [githubLexicon]).filter(
+      const branchLinks = createScan().links.filter(
         (link) => repoKey(link.repo) === repoKey(repo),
       )
       if (branchLinks.length > 0) {
@@ -852,7 +1074,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // Expiry: a pin whose chain is gone unpins so a stale override can't stick
     // the pill — but only in the session that owns it (legacy ownerless pins
     // keep the same-repo rule). Another session's refresh must never erase it.
-    const pin = ctx.stores.pinned.value
+    const pin = stores.pinned.Get()
     const currentId = session()?.id
     const pinOwnedHere = (() => {
       if (pin.repo === undefined && pin.key === undefined) return false
@@ -862,7 +1084,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       return pin.owner === undefined || (currentId !== undefined && pin.owner === currentId)
     })()
     if (pinOwnedHere && !pinnedChain(chains(), pin))
-      ctx.stores.pinned.update((draft) => {
+      updateStore(stores.pinned, (draft) => {
         delete draft.repo
         delete draft.number
         delete draft.kind
@@ -871,7 +1093,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       })
   }
 
-  const open = (url: string) => ctx.system.openExternal(url)
+  const open = (url: string) => sys.OpenExternal(url)
 
   /** Names the step that failed, in the panel message and the console: "the
    * forge is unreachable" is only ever one of several ways a refresh fails. */
@@ -946,9 +1168,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           state: entity.kind === "run" ? entity.status : entity.state,
         }))
       }).slice(0, 64)
-      const judged = await ctx.client
-        .rpc(Muninn)
-        .judge({ directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), candidates })
+      const judged = await rpcCall<"judge">("judge", { directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), candidates })
         .catch(() => undefined)
       // Commit or clear under the same freshness guard: a stale success must
       // not overwrite newer verdicts, and a failure must not retain stale drops.
@@ -995,11 +1215,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // Gate pills on this session before any network: identity is known up front.
     branchLoaded = false
     setMeta((previous) => ({ ...previous, sessionID: current.id, repo: null, provider: null, branch: "", headSha: null }))
-    const client = ctx.client
-
+    
     const refreshed = await (async (): Promise<boolean> => {
       try {
-        const info = await stage("repo", () => client.rpc(Muninn).repo({ directory: current.directory, trace: traceFor("repo", trigger, cadence) }))
+        const info = await stage("repo", () => rpcCall<"repo">("repo", { directory: current.directory, trace: traceFor("repo", trigger, cadence) }))
         if (!currentRefresh()) return false
         const repo = info.repo
         setMeta({
@@ -1019,8 +1238,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // Snapshot the pre-sync projection first: entries the server no
         // longer lists are resume evidence for merges that landed across
         // an upgrade (see resumeStalePendingCleanups).
-        const priorArmedKeys = new Set(ctx.stores.armed.value.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`))
-        const serverArms = await client.rpc(Muninn).arms({}).catch(() => undefined)
+        const priorArmedKeys = new Set(stores.armed.Get().entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`))
+        const serverArms = await rpcCall<"arms">("arms", {}).catch(() => undefined)
         // An unavailable read is not an empty arm list: keep the prior
         // projection and landed evidence untouched rather than syncing
         // against unknown state.
@@ -1030,23 +1249,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // arm ID is authoritative, and a landed matching armID is dropped
           // while a replacement armID is preserved.
           const projected = deriveArmedState({
-            current: ctx.stores.armed.value.entries,
+            current: stores.armed.Get().entries,
             serverArms: serverArms.entries,
             landedArms: serverArms.landed,
             pullStates: new Map(Object.values(entities).filter((entity): entity is PullEntity => entity.kind === "pr").map((pull) => [pullStateKey(pull.repo, pull.number), pull.state] as const)),
             unavailable: false,
           })
-          ctx.stores.armed.update((draft) => {
+          updateStore(stores.armed, (draft) => {
             draft.entries = projected
           })
           reconcilePendingArmGrants(serverArms.landed)
         }
 
-        const vcs = await client.vcs.get({ location: { directory: current.directory } }).catch(() => undefined)
+        const branch = await client.vcsBranch(current.directory).catch(() => undefined)
         // A session switch during the await must not let this stale
         // refresh write coordinates or drain another session's stash.
         if (!currentRefresh()) return false
-        const branch = vcs?.data?.branch?.current
         setMeta("branch", branch ?? "")
         branchLoaded = true
         // Fresh coordinates known: drain any debounce-stashed merge
@@ -1062,7 +1280,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           serverArmKeys: serverArms && !serverArms.unavailable ? new Set(serverArms.entries.map((entry) => `${repoKey(entry.repo)}#${entry.number}`)) : undefined,
         })
 
-        const found = refs()
+        const found = (await ensureExtracted()).refs
+        // Extraction is chunked across awaits: a session switch or newer refresh
+        // may have superseded this one meanwhile — never admit from a stale
+        // refresh (it would burn the shared op token for the live session).
+        if (!currentRefresh()) return false
+        await ensureCreateScan()
+        if (!currentRefresh()) return false
         const recoveryTargets: { repo: RepoRef; number: number }[] = []
         const requestedBase: TieredRef[] = [
           ...found,
@@ -1115,7 +1339,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           let results
           try {
             results = await stage("hydrate", () =>
-              Promise.all(batches.map((refs) => client.rpc(Muninn).hydrate({ directory: current.directory, refs, trace: traceFor("hydrate", trigger, cadence) }))),
+              Promise.all(batches.map((refs) => rpcCall<"hydrate">("hydrate", { directory: current.directory, refs, trace: traceFor("hydrate", trigger, cadence) }))),
             )
           } catch (error) {
             releaseReservations(ledger, opId)
@@ -1160,7 +1384,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           setMeta("stats", `${sendList.length} refs${batched} → ${allEntities.length} hydrated (${breakdown})${unresolved}${deferred}${frozen}${dropped}`)
         }
         if (branch && !isFreshBaseSession(branch ?? "", found.length)) {
-          const branchResult = await stage("branch-runs", () => client.rpc(Muninn).branchRuns({ directory: current.directory, branch, trace: traceFor("branchRuns", trigger, cadence) }))
+          const branchResult = await stage("branch-runs", () => rpcCall<"branchRuns">("branchRuns", { directory: current.directory, branch, trace: traceFor("branchRuns", trigger, cadence) }))
           const { runs: branchRuns, prs } = branchResult
           if (branchResult.unavailable) quotaError ??= quotaUnavailableMessage(branchResult.unavailable, "branch runs")
           // Branch runs are fetched by a separate RPC, not by the hydrate
@@ -1256,9 +1480,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
     })()
 
-    const dbg = await client.rpc(Muninn).debug({}).catch(() => null)
+    const dbg = await rpcCall<"debug">("debug", {}).catch(() => null)
     setMeta("debug", dbg ? `srv ${dbg.server}` : "srv ?")
-    const api = await client.rpc(Muninn).telemetry({ summary: true }).catch(() => null)
+    const api = await rpcCall<"telemetry">("telemetry", { summary: true }).catch(() => null)
     if (api) {
       const fetches = api.counters.filter((row) => row.kind === "fetch")
       const hourly = fetches.reduce((sum, row) => sum + row.count, 0)
@@ -1289,9 +1513,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
 
   // Session (or its directory) changed: re-read everything.
-  createKeyed(
-    () => createdKeyFor(),
-    () => {
+  const onSessionKeyChanged = (): void => {
       // Entities persist across sessions (they are repo-keyed): reseed from the
       // durable cache rather than clearing.
       setEntities(cached())
@@ -1307,24 +1529,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       resumeInFlightBranch = undefined
       branchLoaded = false
       void refresh({ full: true })
-    },
-  )
+  }
 
   // Messages changed re-hydrates after a short debounce, so streaming text settles.
   // Toggle/provider/model changes re-judge through the same path: the effect tracks
   // them, so a settled switch schedules exactly one judgment.
-  let timer: ReturnType<typeof setTimeout> | undefined
-  createEffect(() => {
-    const found = refs()
-    const enabled = decisionModelsEnabled()
-    const providerID = candidateProviderID()
-    const model = candidateModel()
-    void enabled
-    void providerID
-    void model
+  let timer: TaskHandle | undefined
+  const messageEffect = async (): Promise<void> => {
+    const found = (await ensureExtracted()).refs
     const isFresh = fresh()
     const hadTimer = timer !== undefined
-    clearTimeout(timer)
+    cancelLater(timer)
     timer = undefined
     if (hadTimer && resumePendingBranch !== undefined) resumePendingBranch = undefined
     if (isFresh) {
@@ -1351,7 +1566,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (found.length > 0 && isFreshBaseSession(meta.branch, 0) && branchRunsBranch !== meta.branch && resumePendingBranch !== meta.branch && resumeInFlightBranch !== meta.branch) {
       const generationAtSchedule = refreshGeneration
       resumePendingBranch = meta.branch
-      timer = setTimeout(() => {
+      timer = later(() => {
         timer = undefined
         if (!windowVisible()) {
           resumePendingBranch = undefined
@@ -1376,7 +1591,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       return
     }
     const generationAtSchedule = refreshGeneration
-    timer = setTimeout(async () => {
+    timer = later(async () => {
       timer = undefined
       if (!windowVisible()) return
       if (generationAtSchedule !== refreshGeneration) return
@@ -1386,6 +1601,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Same shared epoch: a debounce that fires later wins over an older refresh.
       const epoch = ++judgeEpoch
       const base = refs()
+      const bucketsAtCapture = buckets()
+      const extractedAtCapture = extracted()
+      await ensureCreateScan()
+      // The scan yielded: a session switch, hidden window, generation bump,
+      // a newer transcript fetch, or a decision-model settings toggle makes
+      // this admission stale — bail and let the newer pipeline run instead
+      // of burning its op token on captured refs.
+      if (!windowVisible() || generationAtSchedule !== refreshGeneration) return
+      if (session()?.id !== current.id || buckets() !== bucketsAtCapture || extracted() !== extractedAtCapture) return
       const creation = creationRequests(base)
       const admission = admitHydration({
         requested: [...base, ...creation],
@@ -1410,7 +1634,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       let results
       try {
-        results = await Promise.all(batches.map((refs) => ctx.client.rpc(Muninn).hydrate({ directory: current.directory, refs, trace: traceFor("hydrate", "message") })))
+        results = await Promise.all(batches.map((refs) => rpcCall<"hydrate">("hydrate", { directory: current.directory, refs, trace: traceFor("hydrate", "message") })))
       } catch {
         releaseReservations(ledger, opId)
         return
@@ -1446,23 +1670,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (entity.kind === "pr" && entity.state === "merged") void admitObservedCleanup(entity, current, observedRepo)
       }
     }, HYDRATE_DEBOUNCE_MS)
-  })
+  }
 
   // CI state changes upstream: poll while this session has anything to show.
   // Branch moves off base must also leave the fresh state without restart.
   // The extra arms below let a cold start self-heal without the sidebar:
   // a gate mismatch (refresh never started for this session), a missing repo
   // after a failed refresh, or candidates with no chains yet all retry.
-  let pollTimer: ReturnType<typeof setTimeout> | undefined
+  let pollTimer: TaskHandle | undefined
   let pollDisposed = false
   /** Coming back into view refreshes once so state catches up immediately. */
-  if (typeof document !== "undefined") {
-    const onVisible = (): void => {
-      if (document.visibilityState !== "hidden") requestAutoRefresh("visibility")
-    }
-    document.addEventListener("visibilitychange", onVisible)
-    onCleanup(() => document.removeEventListener("visibilitychange", onVisible))
-  }
+  App.VisibilityChanged.Connect((visible) => {
+    windowVisibleState = visible
+    if (visible) requestAutoRefresh("visibility")
+  })
   // Self-rescheduling: each tick re-arms in `.finally` from the current state,
   // so a rejected vcs.get cannot kill polling and cadence tracks run status.
   // The disposed guard stops an in-flight tick from re-arming after cleanup.
@@ -1473,7 +1694,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * or backed-off records don't drive fast refreshes — they'd otherwise
    * poll hot for the whole retention window. */
   const hasPendingCleanup = (current: { id: string; directory: string }): boolean =>
-    ctx.stores.pendingCleanups.value.entries.some((entry) =>
+    stores.pendingCleanups.Get().entries.some((entry) =>
       entry.sessionID === current.id && entry.at >= Date.now() - retentionMs())
 
   /** Fast-cadence predicate, stricter than poll-or-not. Fresh admissions
@@ -1484,14 +1705,14 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * due `retryAt` alone, at the verified base directory. */
   const hasActionablePendingCleanup = (current: { id: string; directory: string }): boolean => {
     const now = Date.now()
-    return ctx.stores.pendingCleanups.value.entries.some((entry) => {
+    return stores.pendingCleanups.Get().entries.some((entry) => {
       if (entry.sessionID !== current.id || entry.at < now - retentionMs()) return false
       if (entry.outcome === "failed" || entry.outcome === "declined") return false
       if (entry.outcome === "unconfirmed" && entry.dispatchedStep === undefined) return false
       const resumed = isResumedCleanupRecord(entry)
       if (!resumed && entry.directory !== current.directory) return false
-      if ((entry.outcome === "ff-retry" || entry.ffOnly === true) && ctx.stores.settings.value.fastForwardBase !== true) return false
-      if (entry.outcome !== "ff-retry" && !entry.ffOnly && ctx.stores.settings.value.deleteBranch !== true) return false
+      if ((entry.outcome === "ff-retry" || entry.ffOnly === true) && stores.settings.Get().fastForwardBase !== true) return false
+      if (entry.outcome !== "ff-retry" && !entry.ffOnly && stores.settings.Get().deleteBranch !== true) return false
       const entity = Object.values(entities).find((candidate): candidate is PullEntity => candidate.kind === "pr" && candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo))
       if (!resumed) {
         if (!entity || entity.state !== "merged") return false
@@ -1505,7 +1726,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
 
   const schedulePollAt = (ms: number): void => {
     if (pollDisposed) return
-    pollTimer = setTimeout(() => {
+    pollTimer = later(() => {
       if (pollDisposed) return
       if (!windowVisible()) {
         schedulePollAt(POLL_NORMAL_MS)
@@ -1518,10 +1739,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (current) {
         const cadence: TraceCadence = ms <= POLL_FAST_MS ? "fast" : "normal"
         const poll = (): void => requestAutoRefresh("poll", cadence)
-        void ctx.client.vcs
-          .get({ location: { directory: current.directory } })
-          .then((vcs) => {
-            const branch = vcs?.data?.branch?.current ?? ""
+        void client.vcsBranch(current.directory)
+          .then((branch) => {
             if (current.id !== meta.sessionID) poll()
             else if (meta.repo === null) poll()
             else if (meta.error !== null) poll()
@@ -1552,8 +1771,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   schedulePollAt(POLL_NORMAL_MS)
   onCleanup(() => {
     pollDisposed = true
-    clearTimeout(pollTimer)
-    clearTimeout(timer)
+    cancelLater(pollTimer)
+    cancelLater(timer)
   })
 
   // ── Component 1: pills above the composer ────────────────────────────────
@@ -1568,9 +1787,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // ready arming never recruits a pill on its own). Cross-repo mentions stay
   // in the sidebar; settled history never pills.
 
-  const waitForAllStatusChecks = () => ctx.stores.settings.value.waitForAllStatusChecks !== false
-  const requireApproval = () => ctx.stores.settings.value.requireApproval === true
-  const requireResolvedThreads = () => ctx.stores.settings.value.requireResolvedThreads === true
+  const waitForAllStatusChecks = () => stores.settings.Get().waitForAllStatusChecks !== false
+  const requireApproval = () => stores.settings.Get().requireApproval === true
+  const requireResolvedThreads = () => stores.settings.Get().requireResolvedThreads === true
   /** How many one-pill-per-pick slots the composer row holds: pinned first,
    * then `pillDisplay` order. Anything beyond the cap stays in the sidebar,
    * the debug census, and the last slot's overflow row. */
@@ -1602,8 +1821,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     safetyRefs({
       chains: chains(),
       eligibleKeys: new Set(pillState().eligible.map((chain) => chain.key)),
-      pinnedKey: pinnedChain(chains(), ctx.stores.pinned.value)?.key,
-      armed: ctx.stores.armed.value.entries,
+      pinnedKey: pinnedChain(chains(), stores.pinned.Get())?.key,
+      armed: stores.armed.Get().entries,
       recovery: input.recovery,
       creation: input.creation,
       target: input.target,
@@ -1612,17 +1831,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // busy-origin abort at async-merge landing time (see SafetyInput).
       // Records outlive the server arm (cleared when the merge lands) and
       // window reloads; historical merged rows have none and never ride.
-      cleanupTargets: session() === undefined ? [] : ctx.stores.pendingCleanups.value.entries
+      cleanupTargets: session() === undefined ? [] : stores.pendingCleanups.Get().entries
         .filter((entry) => entry.sessionID === session()!.id && (entry.directory === session()!.directory || isResumedCleanupRecord(entry)) && entry.at >= Date.now() - retentionMs())
         .map((entry) => ({ repo: entry.repo, number: entry.number })),
     })
   /** Repos whose output-tier run refs ride the live lane (armed PR repos). */
   const armedHydrationRepos = (): Set<string> =>
-    new Set(ctx.stores.armed.value.entries.map((entry) => repoKey(entry.repo)))
+    new Set(stores.armed.Get().entries.map((entry) => repoKey(entry.repo)))
   /** Current-head run keys the freshness gate must require for each armed PR. */
   const armedRunRequirements = (): Map<string, ArmedRunRequirement> => {
     const out = new Map<string, ArmedRunRequirement>()
-    for (const entry of ctx.stores.armed.value.entries) {
+    for (const entry of stores.armed.Get().entries) {
       const key = mergeKey(entry.repo, entry.number)
       for (const chain of chains()) {
         const pull = chain.prs.find(
@@ -1730,7 +1949,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     commitDiscovery(input.admission.ledger, input.admission.plan.admit, unresolved, input.sessionRepo, Date.now())
     return { entities, unresolved }
   }
-  const pillState = createMemo(() => {
+  const computePillState = () => {
     if (fresh()) return { eligible: [] as Chain[], pickable: [] as Chain[], picked: undefined as { chain: Chain; reason: PillReason; considered: number } | undefined, picks: [] as { chain: Chain; reason: PillReason }[], provenance: new Map<string, string[]>() as Map<string, string[]> }
     // Deliberate same-repo mention evidence for the pills: user/command/prose
     // survivors mapped to hydrated PRs (output-tier never enters; explicit
@@ -1745,16 +1964,65 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const normal = pillPick(pickable, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())
     // Single-pin override: pull identity (or chain key) bypasses eligibility.
     // Expiry is disappearance: a pinned chain that's gone unpins on next rechain.
-    const pinned = pinnedChain(chains(), ctx.stores.pinned.value)
+    const pinned = pinnedChain(chains(), stores.pinned.Get())
     const picks = pillDisplay(pickable, pinned, waitForAllStatusChecks(), MAX_PILLS, requireApproval(), requireResolvedThreads())
     if (pinned) {
       return { eligible, pickable, picked: { chain: pinned, reason: "pinned" as const, considered: pickable.length + 1 }, picks, provenance }
     }
     return { eligible, pickable, picked: normal, picks, provenance }
+  }
+  let pillStateCache:
+    | {
+        chains: readonly Chain[]
+        entities: Record<string, Entity>
+        extracted: ExtractedValue
+        created: ReadonlyMap<string, ReadonlySet<string>>
+        dismissed: ReadonlyMap<string, ReadonlySet<string>>
+        pinnedVersion: number
+        settingsVersion: number
+        judged: Map<string, boolean> | undefined
+        branch: string
+        headSha: string | null
+        repoKey: string
+        value: ReturnType<typeof computePillState>
+      }
+    | undefined
+  const pillState = createMemo((): ReturnType<typeof computePillState> => {
+    const key = {
+      chains: chains(),
+      entities,
+      extracted: extracted(),
+      created: createdBySession(),
+      dismissed: dismissedBySession(),
+      pinnedVersion: stores.pinned.Version(),
+      settingsVersion: stores.settings.Version(),
+      judged: verdictsForSession(),
+      branch: meta.branch,
+      headSha: meta.headSha,
+      repoKey: meta.repo ? repoKey(meta.repo) : "",
+    }
+    if (
+      pillStateCache &&
+      pillStateCache.chains === key.chains &&
+      pillStateCache.entities === key.entities &&
+      pillStateCache.extracted === key.extracted &&
+      pillStateCache.created === key.created &&
+      pillStateCache.dismissed === key.dismissed &&
+      pillStateCache.pinnedVersion === key.pinnedVersion &&
+      pillStateCache.settingsVersion === key.settingsVersion &&
+      pillStateCache.judged === key.judged &&
+      pillStateCache.branch === key.branch &&
+      pillStateCache.headSha === key.headSha &&
+      pillStateCache.repoKey === key.repoKey
+    )
+      return pillStateCache.value
+    const value = computePillState()
+    pillStateCache = { ...key, value }
+    return value
   })
 
   const isPinned = (chain: Chain): boolean => {
-    const pin = ctx.stores.pinned.value
+    const pin = stores.pinned.Get()
     // Membership, not lead identity: the pill resolves the same way, so the
     // pin can never disagree with it after a lead change.
     if (pin.number !== undefined && pin.repo) return pinnedChain([chain], pin) !== undefined
@@ -1771,7 +2039,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         updated.add(chain.key)
         return new Map(previous).set(key, updated)
       })
-      ctx.stores.pinned.update((draft) => {
+      updateStore(stores.pinned, (draft) => {
         const current = draft as Pin
         delete current.repo
         delete current.number
@@ -1792,7 +2060,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return new Map(previous).set(key, updated)
       })
     }
-    ctx.stores.pinned.update((draft) => {
+    updateStore(stores.pinned, (draft) => {
       const current = draft as Pin
       if (next.repo) current.repo = next.repo
       else delete current.repo
@@ -1831,7 +2099,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   /** Whether a PR is armed for Muninn-driven merge-when-ready — ours, or already
    * armed on the forge's side (shown the same; cancel handles both). */
   const isArmed = (pull: PullEntity): boolean =>
-    ctx.stores.armed.value.entries.some(
+    stores.armed.Get().entries.some(
       (entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number,
     ) || !!pull.autoMerge
 
@@ -1843,7 +2111,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     method?: "merge" | "squash" | "rebase",
     detail?: string,
   ): void => {
-    ctx.stores.activity.update((draft) => {
+    updateStore(stores.activity, (draft) => {
       draft.entries.unshift({
         at: Date.now(),
         repo: pull.repo,
@@ -1889,12 +2157,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // first dispatch tells the user the merge is still in progress.
     suppressInFlightToast = false,
   ): Promise<MergeOutcome> => {
-    const client = ctx.client
-    if (!origin.sessionID || !client) return "transport"
+        if (!origin.sessionID || !client) return "transport"
     const deleteBranch = choices.deleteBranch
     let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; policyChanged?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
-      result = await client.rpc(Muninn).merge({
+      result = await rpcCall<"merge">("merge", {
         directory: origin.directory,
         number: pull.number,
         method,
@@ -2138,7 +2405,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (via === "when-ready") return outcome
           const backoff = MERGE_TRANSPORT_BACKOFF_MS[transportAttempt++]
           if (backoff === undefined || !sessionCurrent()) return outcome
-          await new Promise<void>((resolve) => setTimeout(resolve, backoff + Math.floor(Math.random() * backoff / 4)))
+          await new Promise<void>((resolve) => later(resolve, backoff + Math.floor(Math.random() * backoff / 4)))
           if (!sessionCurrent()) return outcome
           continue
         }
@@ -2161,7 +2428,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           autoResumeWaits++
           resume = true
           suppressInFlightToast = true
-          await new Promise<void>((resolve) => setTimeout(resolve, 1_000 + Math.floor(Math.random() * 250)))
+          await new Promise<void>((resolve) => later(resolve, 1_000 + Math.floor(Math.random() * 250)))
           if (!sessionCurrent()) return "in-flight"
           continue
         }
@@ -2212,10 +2479,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     }
     if (resumable && sessionBeforeResume) {
       const resumeMethodName = `${resumable.method[0]!.toUpperCase()}${resumable.method.slice(1)}`
-      const resume = await ctx.dialogs.confirm({
+      const resume = await Dialog.ConfirmAsync({
         title: `Resume checking PR #${pull.number}?`,
-        description: `A merge you confirmed earlier (${resumeMethodName}) is still being checked on GitHub${resumable.deleteBranch ? ", with the local cleanup from that confirmation" : ""}. Resuming only checks that request's result — it does not submit a new merge.`,
-        confirm: "Resume checking",
+        body: `A merge you confirmed earlier (${resumeMethodName}) is still being checked on GitHub${resumable.deleteBranch ? ", with the local cleanup from that confirmation" : ""}. Resuming only checks that request's result — it does not submit a new merge.`,
+        confirmLabel: "Resume checking",
       })
       if (!resume) return
       if (!sessionAttemptCurrent(sessionBeforeResume, session())) {
@@ -2247,9 +2514,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       toast({ title: `PR #${pull.number} not merged`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" })
       return
     }
-    const method = ctx.stores.settings.value.mergeMethod
-    const deleteBranch = ctx.stores.settings.value.deleteBranch
-    const fastForward = ctx.stores.settings.value.fastForwardBase
+    const method = stores.settings.Get().mergeMethod
+    const deleteBranch = stores.settings.Get().deleteBranch
+    const fastForward = stores.settings.Get().fastForwardBase
     const reviewNotice = pendingReviewNotice(pull, requireApproval())
     const kind = await checkoutKind(session()?.directory ?? "")
     const methodName = `${method[0]!.toUpperCase()}${method.slice(1)}`
@@ -2266,18 +2533,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // server rechecks it authoritatively at dispatch and fails closed
     // without it; a failed scope read only loses the disclosure here.
     const current = session()
-    const client = ctx.client
-    const scope = current && client
-      ? await client.rpc(Muninn).stackScope({ directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] as number[] }))
+        const scope = current && client
+      ? await rpcCall<"stackScope">("stackScope", { directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] as number[] }))
       : { numbers: [] as number[] }
     const stackClause = scope.numbers.length
       ? ` This also merges ${scope.numbers.map((entry) => `#${entry}`).join(", ")} below it in the stack, atomically.`
       : ""
-    const ok = await ctx.dialogs.confirm({
+    const ok = await Dialog.ConfirmAsync({
       title: reviewNotice ? `Merge PR #${pull.number} without approval?` : `Merge PR #${pull.number}?`,
-      description: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${stackClause}${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
-      confirm: "Merge",
-      danger: true,
+      body: `${methodName}-merges "${pull.title}" into ${pull.baseBranch}${cleanupClause}${ffClause}.${stackClause}${reviewNotice ? ` ${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — merge anyway?` : ""}`,
+      confirmLabel: "Merge",
+      destructive: true,
     })
     if (!ok) return
     if (!current || !sessionAttemptCurrent(current, session())) {
@@ -2294,7 +2560,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     if (!deleteBranch) declineAutoCleanup(pull, { id: current.id, directory: current.directory })
     // One identity for this confirmation: transport retries below reuse
     // it, any later click gets a fresh one and can only observe.
-    const outcome = await fireMerge(pull, method, "manual", scope.numbers, crypto.randomUUID(), false, {
+    const outcome = await fireMerge(pull, method, "manual", scope.numbers, sys.RandomId(), false, {
       deleteBranch,
       fastForward: fastForward ?? false,
       // The policy captured at confirmation: every dispatch of this attempt
@@ -2333,17 +2599,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * the PR, so retries of a retryable block do not flood the bounded ledger
    * or re-toast every poll. Returns whether this call recorded it. */
   const recordCleanupOutcomeOnce = (pull: PullEntity, detail: string): boolean => {
-    if (cleanupOutcomeRecorded(ctx.stores.activity.value.entries, pull.repo, pull.number, "cleanup-failed", detail)) return false
+    if (cleanupOutcomeRecorded(stores.activity.Get().entries, pull.repo, pull.number, "cleanup-failed", detail)) return false
     record(pull, "cleanup-failed", "manual", undefined, detail)
     return true
   }
   /** Durable declines: a cleanup the user refused at a confirmation must
    * never be performed later by the refresh loop, however the merge lands. */
   const autoCleanupDeclined = (pull: PullEntity): boolean =>
-    ctx.stores.declinedCleanups.value.entries.some((entry) =>
+    stores.declinedCleanups.Get().entries.some((entry) =>
       entry.number === pull.number && entry.headSha === pull.headSha && repoKey(entry.repo) === repoKey(pull.repo))
   const declineAutoCleanup = (pull: PullEntity, origin: { id: string; directory: string }): void => {
-    ctx.stores.declinedCleanups.update((draft) => {
+    updateStore(stores.declinedCleanups, (draft) => {
       const known = draft.entries.some((entry) =>
         entry.number === pull.number && entry.headSha === pull.headSha && repoKey(entry.repo) === repoKey(pull.repo))
       if (known) return
@@ -2361,7 +2627,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * `at` retention stamp is deliberately untouched here. */
   const writePendingCleanupState = (pull: PullEntity, originSession: { id: string; directory: string }, state: CleanupAttempt): void => {
     const checkpoint = pendingCleanupCheckpoint(state)
-    ctx.stores.pendingCleanups.update((draft) => {
+    updateStore(stores.pendingCleanups, (draft) => {
       const entry = draft.entries.find((candidate) =>
         candidate.sessionID === originSession.id && candidate.directory === originSession.directory &&
         candidate.number === pull.number && repoKey(candidate.repo) === repoKey(pull.repo))
@@ -2427,7 +2693,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const attemptFromPending = (
     pull: PullEntity,
     originSession: { id: string; directory: string },
-    entry: (typeof ctx.stores.pendingCleanups.value.entries)[number],
+    entry: PendingCleanupEntry,
     opts: { deleteBranch: boolean; fastForward: boolean; checkout: CleanupCheckoutKind },
   ): CleanupAttempt => {
     void originSession
@@ -2475,8 +2741,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       available: cleanupActionAvailable({ pull, session: { repo, branch: meta.branch, headSha: meta.headSha }, inFlight: false }).available,
       ffRetry,
       ffOnly: pending.ffOnly === true,
-      fastForwardEnabled: ctx.stores.settings.value.fastForwardBase === true,
-      deleteEnabled: ctx.stores.settings.value.deleteBranch === true,
+      fastForwardEnabled: stores.settings.Get().fastForwardBase === true,
+      deleteEnabled: stores.settings.Get().deleteBranch === true,
     })
     if (!decision.admit) return
     if (!resumed && !sessionAttemptCurrent(originSession, session())) return
@@ -2487,8 +2753,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       const classified = resumed ? undefined : await checkoutKindClassified(runnerOrigin.directory)
       if (classified === "unavailable") {
         const attempt = attemptFromPending(pull, runnerOrigin, pending, {
-          deleteBranch: ctx.stores.settings.value.deleteBranch === true,
-          fastForward: ctx.stores.settings.value.fastForwardBase === true,
+          deleteBranch: stores.settings.Get().deleteBranch === true,
+          fastForward: stores.settings.Get().fastForwardBase === true,
           checkout: pending.checkout ?? "linked",
         })
         writePendingCleanupState(pull, runnerOrigin, { ...attempt, retryAt: Date.now() + AUTO_CLEANUP_RETRY_MS, outcome: "deferred" })
@@ -2496,8 +2762,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return
       }
       const attempt = attemptFromPending(pull, runnerOrigin, pending, {
-        deleteBranch: ctx.stores.settings.value.deleteBranch === true,
-        fastForward: ctx.stores.settings.value.fastForwardBase === true,
+        deleteBranch: stores.settings.Get().deleteBranch === true,
+        fastForward: stores.settings.Get().fastForwardBase === true,
         checkout: pending.checkout ?? (classified === "canonical" ? "canonical" : "linked"),
       })
       await runCleanupAttempt(attempt, pull, runnerOrigin, { report: true, recordVia: "manual", callerPendingClaim: true, originRepo: resumed ? pull.repo : repo })
@@ -2558,15 +2824,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // tree moves the session out and removes the linked worktree. Both
         // delete the local branch.
         const kind = await checkoutKind(directory)
-        const fastForward = ctx.stores.settings.value.fastForwardBase === true
+        const fastForward = stores.settings.Get().fastForwardBase === true
         const plan = kind === "canonical"
           ? `switch this checkout to ${pull.baseBranch}${fastForward ? ", fast-forward it when safe," : ""} and delete the local branch ${pull.headBranch}`
           : `move this session out of the local tree, remove the linked worktree when present, and delete the local branch ${pull.headBranch} (shared by linked worktrees of this local repository)`
-        const ok = await ctx.dialogs.confirm({
+        const ok = await Dialog.ConfirmAsync({
           title: `Clean up local ${pull.headBranch}?`,
-          description: `PR #${pull.number} is merged. Muninn will verify the checkout again, then ${plan}.`,
-          confirm: "Clean up",
-          danger: true,
+          body: `PR #${pull.number} is merged. Muninn will verify the checkout again, then ${plan}.`,
+          confirmLabel: "Clean up",
+          destructive: true,
         })
         // Cancelling is a decline: the next refresh poll must not perform
         // the very action the user just refused.
@@ -2577,7 +2843,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // Repository identity comes from a fresh read of the confirmed
         // checkout, never the periodically reset meta snapshot.
         const live = session()
-        const liveRepo = await ctx.client.rpc(Muninn).repo({ directory: physical }).catch(() => undefined)
+        const liveRepo = await rpcCall<"repo">("repo", { directory: physical }).catch(() => undefined)
         const rechecked = cleanupActionFresh({
           confirmed: { sessionID: current.id, directory, physical, repo },
           current: {
@@ -2642,15 +2908,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // same safety checks as a manual merge); otherwise the merged
       // pill/history row's Clean up action remains available.
       const sentences = [`Muninn watches "${pull.title}" and merges into ${pull.baseBranch} with ${method} once checks pass and merge requirements are satisfied.`]
-      sentences.push(ctx.stores.settings.value.deleteBranch
+      sentences.push(stores.settings.Get().deleteBranch
         ? "After the merge, Muninn deletes the clean local tree and branch automatically; if the tree has leftover files, Muninn asks you first, then permanently deletes them."
         : "After the merge, clean up the local branch from the history panel.")
       if (reviewNotice) sentences.push(`${reviewNotice[0]!.toUpperCase()}${reviewNotice.slice(1)} — Muninn will wait for an approval before merging.`)
       sentences.push("You can cancel any time.")
-      const ok = await ctx.dialogs.confirm({
+      const ok = await Dialog.ConfirmAsync({
         title: `Merge PR #${pull.number} when ready?`,
-        description: sentences.join(" "),
-        confirm: "Merge when ready",
+        body: sentences.join(" "),
+        confirmLabel: "Merge when ready",
       })
       if (!ok) return
       if (JSON.stringify(armPolicy()) !== JSON.stringify(dialogPolicy)) {
@@ -2658,8 +2924,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         return
       }
       const current = session()
-      const client = ctx.client
-      // Never arm against a revision whose write outcome is unresolved or
+            // Never arm against a revision whose write outcome is unresolved or
       // whose committed content differs from the settings just confirmed.
       const desired = armPolicy()
       const confirmed = publishedPolicy !== "" && publishedPolicy === JSON.stringify(desired) && !policyWrite && !policyRetry
@@ -2674,7 +2939,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         message?: string
         ambiguous?: boolean
       } = current && client
-        ? await client.rpc(Muninn).arm({
+        ? await rpcCall<"arm">("arm", {
             directory: current.directory,
             repo: pull.repo,
             number: pull.number,
@@ -2710,7 +2975,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       }
       // Arm replies do not update the publisher's acknowledgement: a delayed
       // reply must never replace a newer confirmed policy.
-      const newArmID = result.armID ?? crypto.randomUUID()
+      const newArmID = result.armID ?? sys.RandomId()
       let armStillCurrent = false
       if (client) {
         // Project from the authoritative arms read, then trust this reply
@@ -2722,16 +2987,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         // would wrongly accept a dead one). A failed read confirms
         // nothing; the record below is still preserved prompt-only, and
         // the refresh reconciles authoritatively.
-        const authoritative = await client.rpc(Muninn).arms({}).catch(() => undefined)
+        const authoritative = await rpcCall<"arms">("arms", {}).catch(() => undefined)
         if (authoritative && !authoritative.unavailable) {
           const projected = deriveArmedState({
-            current: ctx.stores.armed.value.entries,
+            current: stores.armed.Get().entries,
             serverArms: authoritative.entries,
             landedArms: authoritative.landed,
             pullStates: new Map(Object.values(entities).filter((entity): entity is PullEntity => entity.kind === "pr").map((entry) => [pullStateKey(entry.repo, entry.number), entry.state] as const)),
             unavailable: false,
           })
-          ctx.stores.armed.update((draft) => {
+          updateStore(stores.armed, (draft) => {
             draft.entries = projected
           })
           reconcilePendingArmGrants(authoritative.landed)
@@ -2777,18 +3042,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // never reports the arm still active); `submitted` and transport
     // failures keep the projection and grants untouched.
     const disarmSession = session()
-    const armID = ctx.stores.armed.value.entries.find(
+    const armID = stores.armed.Get().entries.find(
       (entry) => repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number,
     )?.armID
-    if (disarmSession && ctx.client && armID) {
-      const reply = await ctx.client.rpc(Muninn)
-        .disarm({ directory: disarmSession.directory, repo: pull.repo, number: pull.number, armID })
+    if (disarmSession && armID) {
+      const reply = await rpcCall<"disarm">("disarm", { directory: disarmSession.directory, repo: pull.repo, number: pull.number, armID })
         .catch(() => undefined)
       const decision = disarmOutcomeDecision({ status: reply?.status, transportError: reply === undefined, armID, number: pull.number })
       toast(decision.toast)
       if (decision.clearArmID === undefined) return
       const clearedArmID = decision.clearArmID
-      ctx.stores.armed.update((draft) => {
+      updateStore(stores.armed, (draft) => {
         draft.entries = draft.entries.filter((entry) =>
           !(repoKey(entry.repo) === repoKey(pull.repo) && entry.number === pull.number && entry.armID === clearedArmID))
       })
@@ -2807,11 +3071,8 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (disarmSession) dropPendingCleanup(pull, disarmSession)
     }
     const current = session()
-    const client = ctx.client
-    if (pull.autoMerge && current && client)
-      await client
-        .rpc(Muninn)
-        .autoMerge({ directory: current.directory, number: pull.number, enable: false, method: pull.autoMerge })
+        if (pull.autoMerge && current)
+      await rpcCall<"autoMerge">("autoMerge", { directory: current.directory, number: pull.number, enable: false, method: pull.autoMerge })
         .catch((error: unknown) => console.error("[muninn] forge disarm failed", error))
     void refresh({ full: true })
   }
@@ -2828,7 +3089,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     waitForAllStatusChecks: waitForAllStatusChecks(),
     requireApproval: requireApproval(),
     requireResolvedThreads: requireResolvedThreads(),
-    mergeMethod: ctx.stores.settings.value.mergeMethod,
+    mergeMethod: stores.settings.Get().mergeMethod,
   })
   let publishedPolicy = ""
   let publishedRev = 0
@@ -2838,17 +3099,17 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * straddle a write are discarded so a delayed read can never overwrite a
    * newer acknowledgement. */
   let policyWriteSeq = 0
-  let policyRetry: ReturnType<typeof setTimeout> | undefined
+  let policyRetry: TaskHandle | undefined
   let policyAttempts = 0
   let policyDisposed = false
   let policyBlocked = false
-  let reconcileTimer: ReturnType<typeof setTimeout> | undefined
+  let reconcileTimer: TaskHandle | undefined
   let reconcileAttempts = 0
   const scheduleReconcile = (): void => {
     if (reconcileTimer || policyDisposed) return
     const delay = [1_000, 2_000, 4_000][Math.min(reconcileAttempts, 2)]!
     reconcileAttempts++
-    reconcileTimer = setTimeout(() => {
+    reconcileTimer = later(() => {
       reconcileTimer = undefined
       void reconcilePolicy()
     }, delay)
@@ -2865,10 +3126,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // landing in the retry gap would mistake the pre-edit policy for a
     // remote change and block the pending retry.
     if (policyWrite || policyRetry) return
-    const client = ctx.client
-    if (!client) return
+        if (!client) return
     const writeSeqAtStart = policyWriteSeq
-    const server = await client.rpc(Muninn).gatePolicy({}).catch(() => undefined)
+    const server = await rpcCall<"gatePolicy">("gatePolicy", {}).catch(() => undefined)
     if (policyDisposed) return
     // A write that started during the read owns the outcome; discard this
     // read instead of acknowledging a possibly pre-write snapshot.
@@ -2900,21 +3160,20 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     policyAttempts = 0
   }
   const schedulePolicyRetry = (): void => {
-    if (policyRetry) clearTimeout(policyRetry)
+    if (policyRetry) cancelLater(policyRetry)
     const delay = [1_000, 2_000, 4_000][Math.min(policyAttempts, 2)]!
     policyAttempts++
-    policyRetry = setTimeout(() => {
+    policyRetry = later(() => {
       policyRetry = undefined
       publishArmPolicy()
     }, delay)
   }
   const publishArmPolicy = (force = false) => {
     if (policyDisposed || policyBlocked) return
-    const client = ctx.client
-    if (!client) return
+        if (!client) return
     const policy = armPolicy()
     if (policyRetry) {
-      clearTimeout(policyRetry)
+      cancelLater(policyRetry)
       policyRetry = undefined
     }
     if (!force && JSON.stringify(policy) === publishedPolicy && !policyWrite) return
@@ -2923,7 +3182,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     policyWriteSeq++
     // A deferred reconcile from before this write must not fire mid-attempt.
     if (reconcileTimer) {
-      clearTimeout(reconcileTimer)
+      cancelLater(reconcileTimer)
       reconcileTimer = undefined
     }
     policyWrite = (async () => {
@@ -2932,7 +3191,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (!next || policyDisposed) return
         desiredPolicy = undefined
         try {
-          const result = await client.rpc(Muninn).setArmPolicy({ ...next, expectedRev: publishedRev })
+          const result = await rpcCall<"setArmPolicy">("setArmPolicy", { ...next, expectedRev: publishedRev })
           if (policyDisposed) return
           if (result.error) {
             // Storage was unreadable, not a policy divergence: retry the same
@@ -2975,16 +3234,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   }
   onCleanup(() => {
     policyDisposed = true
-    if (policyRetry) clearTimeout(policyRetry)
-    if (reconcileTimer) clearTimeout(reconcileTimer)
+    if (policyRetry) cancelLater(policyRetry)
+    if (reconcileTimer) cancelLater(reconcileTimer)
   })
   // Gate settings are published as soon as they change, independent of
   // hydration success or a superseded refresh.
-  createEffect(() => {
+  const armPolicyEffect = (): void => {
     void JSON.stringify(armPolicy())
     policyBlocked = false
     publishArmPolicy()
-  })
+  }
 
   // Diagnostics footer: the pills' full decision state, plus which builds are loaded.
   const debugLine = () => {
@@ -3052,34 +3311,49 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * re-runs the pill's `show` reactively, so ticking this signal animates the
    * capsule label live while an armed PR waits. */
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-  const [spin, setSpin] = createSignal(0)
-  const spinTimer = setInterval(() => setSpin((frame) => (frame + 1) % SPIN_FRAMES.length), 140)
-  onCleanup(() => clearInterval(spinTimer))
+  let spinFrame = 0
+  const spin = (): number => spinFrame
+  const spinChanged = ctx.CreateSignal()
+  task.spawn(async () => {
+    while (!disposed) {
+      await task.wait(0.14)
+      if (disposed) break
+      // Firing spinChanged re-runs every pill show() (the host redraws the
+      // half on any signal); only spend that while an armed PR is actually
+      // animating, never as an idle 7fps tax on every surface.
+      const armedVisible = pillState().picks.some((entry) => {
+        const lead = pillLeadOf(entry.chain, entry.reason)
+        return lead?.state === "open" && isArmed(lead)
+      })
+      if (!armedVisible) continue
+      spinFrame = (spinFrame + 1) % SPIN_FRAMES.length
+      spinChanged.Fire()
+    }
+  })
 
 
-  const runGlyph = (status: RunStatus): JSX.Element => {
-    if (status === "succeeded") return <CheckGlyph />
-    if (status === "failed") return <CrossGlyph />
-    if (status === "cancelled") return <CancelledGlyph />
-    if (status === "running") return <span class="mn-spin" />
-    return <QueuedGlyph />
+  const runGlyphIcon = (status: RunStatus): string => {
+    if (status === "succeeded") return "mn-check"
+    if (status === "failed") return "mn-cross"
+    if (status === "cancelled") return "mn-cancelled"
+    if (status === "running") return "mn-queued"
+    return "mn-queued"
   }
 
-  const copyLink = (event: MouseEvent, url: string): void => {
-    event.stopPropagation()
-    void ctx.system.copy(url).catch(() => undefined)
+  const copyLink = (url: string): void => {
+    sys.CopyText(url)
   }
 
   /** Every Muninn toast carries a Copy action (title + description as plain
    * text): host toasts are not text-selectable, so failure details — the
    * usual reason to copy a toast — were otherwise unrecoverable once the
    * toast timed out. */
-  const toast = (options: ToastOptions) =>
-    ctx.toast.show({
+  const toast = (options: ToastSpec): ToastHandle =>
+    Toast.Show({
       ...options,
       actions: [
         ...(options.actions ?? []),
-        { label: "Copy", run: () => { void ctx.system.copy(`${options.title}${options.description ? `\n${options.description}` : ""}`).catch(() => undefined) } },
+        { label: "Copy", run: () => sys.CopyText(`${options.title}${options.description ? `\n${options.description}` : ""}`) },
       ],
     })
 
@@ -3096,22 +3370,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     // fresh (a ≤5s-old snapshot can both permit a dispatch into a newly
     // busy/occupied tree and block one after relocation — see call sites).
     if (!opts?.fresh && sessionsCache && Date.now() - sessionsCache.at < 5_000) return sessionsCache.data
-    const projects = await ctx.client.project.list()
+    const projects = await client.projectList()
     const lists = await Promise.all(projects.map(async (project) => {
-      const first = await ctx.client.session.list({ project: project.id, limit: 100 })
+      const first = await client.sessionPage(project.id)
       const sessions = [...first.data]
       const seen = new Set<string>()
-      let cursor = first.cursor.next ?? undefined
+      let cursor = first.next
       while (cursor) {
         if (seen.has(cursor)) throw new Error("session list pagination repeated a cursor")
         seen.add(cursor)
-        const page = await ctx.client.session.list({ project: project.id, limit: 100, cursor })
+        const page = await client.sessionPage(project.id, cursor)
         sessions.push(...page.data)
-        cursor = page.cursor.next ?? undefined
+        cursor = page.next
       }
       return sessions.map((item) => ({
         id: item.id,
-        directory: item.location.directory,
+        directory: item.directory,
         parentID: item.parentID,
         outcome: item.outcome,
         time: { busy: item.time.busy, idle: item.time.idle, archived: item.time.archived },
@@ -3130,7 +3404,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   const resolvePhysical = async (paths: readonly string[]): Promise<Map<string, string | null>> => {
     const unique = [...new Set(paths)]
     if (unique.length === 0) return new Map()
-    const resolved = await ctx.client.rpc(Muninn).resolvePaths({ directories: unique })
+    const resolved = await rpcCall<"resolvePaths">("resolvePaths", { directories: unique })
     return new Map(unique.map((path, index) => [path, resolved.paths[index] ?? null]))
   }
   /** Sessions at physical locations. A session whose location cannot be
@@ -3150,13 +3424,16 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * tree path that cannot be classified — stays undefined (unknown
    * registration), never empty: unresolved never proves unregistered. */
   const cleanupProjects = async () => {
-    const client = ctx.client
-    const listed = await Promise.all((await client.project.list()).map(async (project) => ({
+    const listed = await Promise.all((await client.projectList()).map(async (project) => ({
       id: project.id,
       canonical: project.canonical,
-      trees: await client.worktree.list({ projectID: project.id }).then((trees) => trees.map((tree) => tree.directory)).catch(() => undefined),
+      trees: await client.worktreeList(project.id).catch(() => undefined),
     })))
-    const sessionCanonical = session()?.project?.worktree
+    // The old SDK's routed session carried its project's canonical worktree;
+    // the host Session carries only the project id, so resolve the spelling
+    // from the project list by that id.
+    const routedProjectID = Sessions.Routed()?.projectId
+    const sessionCanonical = routedProjectID ? listed.find((project) => project.id === routedProjectID)?.canonical : undefined
     const resolved = await resolvePhysical([
       ...listed.flatMap((project) => [project.canonical, ...(project.trees ?? [])]),
       ...(sessionCanonical ? [sessionCanonical] : []),
@@ -3188,7 +3465,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * closed, no listing fallback) with no root. Never throws. */
   const gitWorktreeOf = async (directory: string): Promise<{ kind: GitWorktreeKind; root: string | null }> => {
     try {
-      const info = await ctx.client.rpc(Muninn).localWorktreeInfo({ directory })
+      const info = await rpcCall<"localWorktreeInfo">("localWorktreeInfo", { directory })
       if (!info.root || info.unavailable === true || info.mainWorktree === undefined) return { kind: "unavailable", root: null }
       return { kind: info.mainWorktree ? "main" : "linked", root: info.root }
     } catch {
@@ -3202,7 +3479,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * listings succeeding (listings are consulted only inside the selected
    * flow, for ownership/registration). Never throws. */
   const checkoutKindClassified = async (directory: string): Promise<CheckoutKind | "unavailable"> => {
-    if (!ctx.client) return "unavailable"
     const { kind } = await gitWorktreeOf(directory)
     return kind === "main" ? "canonical" : kind === "linked" ? "worktree" : "unavailable"
   }
@@ -3214,7 +3490,6 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * "unmanaged" here (fail-closed gates in the flows report it),
    * matching the automatic path's retry posture. */
   const checkoutKind = async (directory: string): Promise<CheckoutKind> => {
-    if (!ctx.client) return "unmanaged"
     const { kind } = await gitWorktreeOf(directory)
     return kind === "main" ? "canonical" : kind === "linked" ? "worktree" : "unmanaged"
   }
@@ -3253,8 +3528,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       originRepo?: RepoRef | null
     },
   ): Promise<CleanupSummary> => {
-    const client = ctx.client
-    let state: CleanupAttempt = { ...attemptIn, sessionID: originSession.id, directory: originSession.directory }
+        let state: CleanupAttempt = { ...attemptIn, sessionID: originSession.id, directory: originSession.directory }
     let listedCache: { entries: LeftoverEntry[]; message?: string; tooMany?: boolean } | undefined
     let lastFacts: CleanupFacts = { now: Date.now() }
     let ffMessage: string | undefined
@@ -3346,13 +3620,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // fast-forward setting and a live pending record alone — never on
       // delete-branch consent or a durable cleanup decline.
       if (current.ffOnly === true) {
-        if (ctx.stores.settings.value.fastForwardBase !== true) return false
+        if (stores.settings.Get().fastForwardBase !== true) return false
         if (!pendingEntryForSession(pull, originSession.id)) return false
         return session()?.id === originSession.id
       }
       if (current.trigger !== "observed-merge") return true
       if (!pendingFor(pull, originSession)) return false
-      if (ctx.stores.settings.value.deleteBranch !== true) return false
+      if (stores.settings.Get().deleteBranch !== true) return false
       if (autoCleanupDeclined(pull)) return false
       return current.moved === true ? session()?.id === originSession.id : sessionAttemptCurrent(originSession, session())
     }
@@ -3449,15 +3723,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         env.locatedID = located.id
         env.locatedRegistered = located.registered
         const linkedInfo = root !== undefined
-          ? await client.rpc(Muninn).localWorktreeInfo({ directory: root, canonicalDirectory: located.canonical }).catch(() => null)
+          ? await rpcCall<"localWorktreeInfo">("localWorktreeInfo", { directory: root, canonicalDirectory: located.canonical }).catch(() => null)
           : null
         facts.identityVerified = linkedInfo !== null && linkedInfo.root === root
         facts.linkageVerified = linkedInfo !== null && linkedInfo.linked && linkedInfo.root === root && linkedInfo.identityVerified === true
         if (!current.moved && current.deleteBranch) {
-          const baseClean = await client.rpc(Muninn).checkClean({ directory: located.canonical }).catch(() => undefined)
+          const baseClean = await rpcCall<"checkClean">("checkClean", { directory: located.canonical }).catch(() => undefined)
           const baseBranch = baseClean?.branch !== undefined
             ? baseClean.branch
-            : (await client.vcs.get({ location: { directory: env.canonicalHost ?? located.canonical } }).catch(() => undefined))?.data.branch?.current
+            : (await client.vcsBranch(env.canonicalHost ?? located.canonical).catch(() => undefined)) || undefined
           const baseDecision = baseCheckoutDecision({
             differentTree: located.canonical !== rootPhysical,
             onBaseBranch: baseBranch === undefined ? undefined : baseBranch === pull.baseBranch,
@@ -3479,7 +3753,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         facts.linkageVerified = true
         facts.baseReady = true
         const baseInfo = current.baseDirectory !== undefined
-          ? await client.rpc(Muninn).localWorktreeInfo({ directory: current.baseDirectory }).catch(() => null)
+          ? await rpcCall<"localWorktreeInfo">("localWorktreeInfo", { directory: current.baseDirectory }).catch(() => null)
           : null
         facts.identityVerified = baseInfo !== null && baseInfo.root !== null && baseInfo.unavailable !== true && baseInfo.mainWorktree === true
         if (!facts.identityVerified) {
@@ -3497,9 +3771,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       if (current.deleteBranch && current.ffOnly !== true && !(current.checkout === "canonical" && current.moved) && !current.removed) {
         const checkRoot = current.checkout === "canonical" ? env.verifiedRoot : env.root
         if (checkRoot !== undefined) {
-          const tracked = await client.rpc(Muninn).checkLocalWorktree({ directory: checkRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true }).catch(() => undefined)
+          const tracked = await rpcCall<"checkLocalWorktree">("checkLocalWorktree", { directory: checkRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true }).catch(() => undefined)
           facts.branchMatches = facts.headMatches = facts.cleanTracked = tracked?.eligible === true
-          const strict = await client.rpc(Muninn).checkLocalWorktree({
+          const strict = await rpcCall<"checkLocalWorktree">("checkLocalWorktree", {
             directory: checkRoot, branch: pull.headBranch, expectedHeadSha: pull.headSha,
             trackedOnly: false, ...(current.checkout === "linked" ? { includeIgnored: true } : {}),
           }).catch(() => undefined)
@@ -3547,16 +3821,15 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       // Post-move authoritative location (linked): the session must
       // verifiably sit at the base checkout it was moved to.
       if (current.checkout === "linked" && current.moved && env.baseDirectory !== undefined) {
-        const live = await client.session.get({ sessionID: current.sessionID }).catch(() => undefined)
-        const liveDir = live?.location.directory
+        const liveDir = await client.sessionDirectory(current.sessionID).catch(() => undefined)
         const livePhysical = liveDir !== undefined ? (await resolvePhysical([liveDir])).get(liveDir) ?? null : null
         facts.sessionAtBase = livePhysical !== null && livePhysical === env.baseDirectory
           ? true
           : livePhysical !== null ? false : null
       }
       if (current.checkout === "canonical" && current.moved && env.verifiedRoot !== undefined) {
-        const base = await client.vcs.get({ location: { directory: env.verifiedRoot } }).catch(() => undefined)
-        facts.baseReady = base?.data.branch?.current === pull.baseBranch
+        const base = await client.vcsBranch(env.verifiedRoot).catch(() => undefined)
+        facts.baseReady = base === pull.baseBranch
         facts.sessionAtBase = facts.baseReady
       }
 
@@ -3570,7 +3843,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         facts.manifestKey = leftoverManifestKey(listedCache.entries)
       } else if (current.checkout === "linked" && current.moved && !current.removed && env.root !== undefined &&
         (current.step === "fast-forward-base" || current.step === "remove-worktree" || current.step === "delete-branch")) {
-        const listed = await client.rpc(Muninn).listLocalLeftovers({ directory: env.root }).catch(() => undefined)
+        const listed = await rpcCall<"listLocalLeftovers">("listLocalLeftovers", { directory: env.root }).catch(() => undefined)
         listedCache = listed ?? { entries: [], message: "leftover files could not be verified" }
         facts.leftovers = listedCache.entries
         facts.leftoversListed = true
@@ -3596,7 +3869,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         if (idle === true) return "idle"
         if (idle === undefined) return "unknown"
         if (Date.now() >= deadline) return "busy"
-        await new Promise((resolve) => setTimeout(resolve, 2_000))
+        await new Promise((resolve) => later(resolve, 2_000))
       }
     }
 
@@ -3615,11 +3888,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         const otherWarning = (facts.otherSessionIDs ?? []).length
           ? " Another session also uses this worktree; removing it will leave that session without this directory."
           : ""
-        const ok = await ctx.dialogs.confirm({
+        const ok = await Dialog.ConfirmAsync({
           title: `Dirty worktree for PR #${pull.number}`,
-          description: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete permanently removes every listed path, files and folders alike. Then the worktree is removed and the local branch ${pull.headBranch} deleted. Tracked files are never touched. Deletion cannot be undone.`,
-          confirm: "Delete",
-          danger: true,
+          body: `PR #${pull.number} is merged, but the worktree is dirty — it still contains these untracked or ignored paths: ${formatLeftoverEntries(entries, MAX_CONFIRMABLE_LEFTOVER_PATHS)}.${otherWarning} Delete permanently removes every listed path, files and folders alike. Then the worktree is removed and the local branch ${pull.headBranch} deleted. Tracked files are never touched. Deletion cannot be undone.`,
+          confirmLabel: "Delete",
+          destructive: true,
         })
         if (!ok)
           return {
@@ -3645,22 +3918,22 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         }
       }
       if (kind === "confirmation") {
-        const ok = await ctx.dialogs.confirm({
+        const ok = await Dialog.ConfirmAsync({
           title: `Clean up merged PR #${pull.number}?`,
-          description: current.checkout === "canonical"
+          body: current.checkout === "canonical"
             ? `This checkout (${originSession.directory}) is on the merged PR's branch at its merged head, but Muninn has no cleanup record from when it merged — for example, it merged across a plugin upgrade. Clean it up now? This checkout switches to ${pull.baseBranch} and the local branch ${pull.headBranch} is deleted.`
             : `This checkout (${originSession.directory}) is on the merged PR's branch at its merged head, but Muninn has no cleanup record from when it merged — for example, it merged across a plugin upgrade. Clean it up now? This session moves to the base checkout, the worktree is removed, and the local branch ${pull.headBranch} is deleted.`,
-          confirm: "Clean up",
-          danger: true,
+          confirmLabel: "Clean up",
+          destructive: true,
         })
         if (!ok) return { promptOutcome: "declined", promptKind: kind, message: "cleanup was not confirmed, so the local branch was not deleted" }
         return { promptOutcome: "accepted", promptKind: kind }
       }
-      const ok = await ctx.dialogs.confirm({
+      const ok = await Dialog.ConfirmAsync({
         title: `Remove worktree for PR #${pull.number}?`,
-        description: `Another idle session also uses this worktree. Remove the worktree and delete the local branch ${pull.headBranch} anyway? That session will lose this directory.`,
-        confirm: "Remove worktree and clean up",
-        danger: true,
+        body: `Another idle session also uses this worktree. Remove the worktree and delete the local branch ${pull.headBranch} anyway? That session will lose this directory.`,
+        confirmLabel: "Remove worktree and clean up",
+        destructive: true,
       })
       if (!ok)
         return {
@@ -3675,7 +3948,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       switch (action.kind) {
         case "list-leftovers": {
           if (env.root === undefined) return { ok: false, message: "local tree root could not be resolved" }
-          const listed = await client.rpc(Muninn).listLocalLeftovers({ directory: env.root })
+          const listed = await rpcCall<"listLocalLeftovers">("listLocalLeftovers", { directory: env.root })
           listedCache = listed
           return { ok: listed.message === undefined && listed.tooMany !== true, message: listed.message }
         }
@@ -3685,7 +3958,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           if (env.root === undefined || env.baseDirectory === undefined) return { ok: false, message: "local checkout could not be identified; left it intact" }
           let relisted: { entries: LeftoverEntry[]; message?: string; tooMany?: boolean }
           try {
-            relisted = await client.rpc(Muninn).listLocalLeftovers({ directory: env.root })
+            relisted = await rpcCall<"listLocalLeftovers">("listLocalLeftovers", { directory: env.root })
           } catch (error) {
             return { ok: false, message: `leftover files could not be rechecked after confirmation, so the local branch was not deleted: ${error instanceof Error ? error.message : String(error)}` }
           }
@@ -3720,7 +3993,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, message: guardBlock }
           markDispatched()
-          const deleted = await client.rpc(Muninn).deleteLocalLeftovers({
+          const deleted = await rpcCall<"deleteLocalLeftovers">("deleteLocalLeftovers", {
             directory: env.root, canonicalDirectory: env.baseDirectory, branch: pull.headBranch, expectedHeadSha: pull.headSha,
             entries: confirmed.map((entry) => ({ path: entry.path, manifest: entry.manifest ?? "" })),
           })
@@ -3744,12 +4017,11 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, message: guardBlock }
           markDispatched()
-          await client.session.move({ sessionID: current.sessionID, directory: destination })
+          await client.sessionMove(current.sessionID, destination)
           for (let i = 0; i < 20; i++) {
-            const updated = await client.session.get({ sessionID: current.sessionID }).catch(() => undefined)
-            const landed = updated?.location.directory
+            const landed = await client.sessionDirectory(current.sessionID).catch(() => undefined)
             if (landed !== undefined && ((await resolvePhysical([landed])).get(landed) ?? null) === env.baseDirectory) return { ok: true }
-            if (i < 19) await new Promise((resolve) => setTimeout(resolve, 100))
+            if (i < 19) await new Promise((resolve) => later(resolve, 100))
           }
           return { ok: false, dispatched: true, message: "session move is pending or unconfirmed; cleanup stopped" }
         }
@@ -3758,7 +4030,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, message: guardBlock }
           markDispatched()
-          const switched = await client.rpc(Muninn).checkoutBase({
+          const switched = await rpcCall<"checkoutBase">("checkoutBase", {
             directory: env.verifiedRoot, baseBranch: pull.baseBranch,
             expectedBranch: pull.headBranch, expectedHeadSha: pull.headSha,
             ...(current.trigger !== "manual-merge" ? { noOverwriteIgnored: true } : {}),
@@ -3775,7 +4047,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, ffOutcome: "refused", message: guardBlock }
           markDispatched()
-          const reply = await safeFastForward(client.rpc(Muninn).fastForwardBase({
+          const reply = await safeFastForward(rpcCall<"fastForwardBase">("fastForwardBase", {
             directory: ffDirectory, repo: pull.repo, baseBranch: pull.baseBranch,
             ...(current.checkout === "linked" && !current.removed && env.root !== undefined ? { worktreeDirectory: env.root } : {}),
             ...(current.trigger !== "manual-merge" ? { noOverwriteIgnored: true } : {}),
@@ -3791,10 +4063,10 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, message: guardBlock }
           markDispatched()
-          const removal = await client.rpc(Muninn).removeLocalWorktree({ directory: env.root, canonicalDirectory: env.baseDirectory, branch: pull.headBranch, expectedHeadSha: pull.headSha })
+          const removal = await rpcCall<"removeLocalWorktree">("removeLocalWorktree", { directory: env.root, canonicalDirectory: env.baseDirectory, branch: pull.headBranch, expectedHeadSha: pull.headSha })
           if (!removal.removed) return { ok: false, holding: removal.holding, message: removal.message ?? "worktree could not be removed" }
           if (env.locatedRegistered === true && env.locatedID !== undefined)
-            await client.worktree.refresh({ projectID: env.locatedID }).catch((error: unknown) => {
+            await client.worktreeRefresh(env.locatedID).catch((error: unknown) => {
               console.warn("[muninn] worktree registry refresh failed; the removed tree's row may linger", error)
             })
           return { ok: true, holding: removal.holding, message: removal.message }
@@ -3805,9 +4077,9 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           const guardBlock = dispatchGuard(current)
           if (guardBlock !== undefined) return { ok: false, message: guardBlock }
           markDispatched()
-          const result = await client.rpc(Muninn).deleteLocalBranch({
+          const result = await rpcCall<"deleteLocalBranch">("deleteLocalBranch", {
             directory, branch: pull.headBranch, expectedHeadSha: pull.headSha, force: true,
-            skipHooks: ctx.stores.settings.value.skipHooksOnBranchDelete !== false,
+            skipHooks: stores.settings.Get().skipHooksOnBranchDelete !== false,
           })
           if (result.deleted) return { ok: true }
           return {
@@ -3838,8 +4110,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
           // marker unknown — never advance past a possibly-rolled-back purge.
           return "unknown"
         case "move-session": {
-          const live = await client.session.get({ sessionID: current.sessionID }).catch(() => undefined)
-          const liveDir = live?.location.directory
+          const liveDir = await client.sessionDirectory(current.sessionID).catch(() => undefined)
           if (liveDir === undefined || current.baseDirectory === undefined) return "unknown"
           const livePhysical = (await resolvePhysical([liveDir])).get(liveDir) ?? null
           if (livePhysical === current.baseDirectory) return "applied"
@@ -3849,14 +4120,13 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         }
         case "switch-base": {
           const directory = current.rootDirectory ?? originSession.directory
-          const vcs = await client.vcs.get({ location: { directory } }).catch(() => undefined)
-          const branch = vcs?.data.branch?.current
+          const branch = await client.vcsBranch(directory).catch(() => undefined)
           if (branch === pull.baseBranch) return "applied"
           return "unknown"
         }
         case "remove-worktree": {
           const directory = current.rootDirectory ?? originSession.directory
-          const info = await client.rpc(Muninn).localWorktreeInfo({ directory, canonicalDirectory: current.baseDirectory }).catch(() => null)
+          const info = await rpcCall<"localWorktreeInfo">("localWorktreeInfo", { directory, canonicalDirectory: current.baseDirectory }).catch(() => null)
           if (!info || info.unavailable === true) return "unknown"
           if (info.root !== null) return "unknown"
           // Missing pathname alone is not completion (the tree may be
@@ -3874,7 +4144,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
         case "delete-branch": {
           const directory = current.checkout === "linked" ? current.baseDirectory : (current.rootDirectory ?? originSession.directory)
           if (directory === undefined) return "unknown"
-          const check = await client.rpc(Muninn).checkLocalWorktree({ directory, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true }).catch(() => null)
+          const check = await rpcCall<"checkLocalWorktree">("checkLocalWorktree", { directory, branch: pull.headBranch, expectedHeadSha: pull.headSha, trackedOnly: true }).catch(() => null)
           if (!check) return "unknown"
           // Ref existence, independent of the checked-out branch (the base
           // checkout is correctly on the base branch by now).
@@ -3901,7 +4171,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
               // settlement on every wake: dedupe against the latest ledger
               // outcome so neither the entry nor the toast repeats
               // (explicit-action still always toasts via the helper).
-              recorded = !cleanupOutcomeRecorded(ctx.stores.activity.value.entries, pull.repo, pull.number, "branch-delete-failed", summary.ledger.detail)
+              recorded = !cleanupOutcomeRecorded(stores.activity.Get().entries, pull.repo, pull.number, "branch-delete-failed", summary.ledger.detail)
               if (recorded) record(pull, summary.ledger.kind, opts.recordVia ?? "manual", opts.recordMethod, summary.ledger.detail)
             } else if (summary.ledger !== undefined) record(pull, summary.ledger.kind, opts.recordVia ?? "manual", opts.recordMethod, summary.ledger.detail)
             if (session()?.id === originSession.id && shouldShowCleanupToast({
@@ -4018,10 +4288,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
   // every created PR (still shown after merging). Mentions of other branches'
   // work stay in the sidebar; settled history never pills.
   //
-  // One pill per pick (slots links-0..MAX_PILLS): each displayed pick renders
-  // its own collapsed pill with its own icon, tone, visible kind-appropriate
-  // identity, and accessible name — no anonymous dots. The host owns the
-  // capsule and the popover heading (`title`, else `label`).
+
   /** Displayed picks: dismissal-filtered (pinned entries always survive). */
   const visiblePicks = (): readonly { chain: Chain; reason: PillReason }[] =>
     applyDismissal(pillState().picks, dismissedKeys())
@@ -4042,7 +4309,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
       requireResolvedThreads: requireResolvedThreads(),
       armed,
       spinFrame: SPIN_FRAMES[spin() % SPIN_FRAMES.length] ?? "",
-      t: (key) => ctx.t(key),
+      t: (key) => t(key),
     })
   }
   /** Final action-pill view for a visible slot: the shared merged-action view plus the all-merged overflow suffix and the host-routed run. The single computation behind both the contribution and the pin marker's expected title (markMergedPins reads this, never a divergent copy), so appending the suffix can never desync the hover pin. The visible label is untouched, so the capsule width holds. */
@@ -4050,7 +4317,7 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
     const picks = visiblePicks()
     const entry = picks[index]
     if (!entry || pillLeadOf(entry.chain, entry.reason)?.state !== "merged") return undefined
-    const view = mergedActionView(entry, (key) => ctx.t(key), waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())
+    const view = mergedActionView(entry, (key) => t(key), waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())
     if (!view) return undefined
     // Overflow's visible row lives on the last menu pill; with zero menu pills
     // (every pick merged) the count survives only here, in the accessible name
@@ -4068,575 +4335,393 @@ export const setup: Plugin.Setup<typeof definition> = (ctx) => {
    * routes the click to this contribution's `run`, so no capture-phase
    * interception — and no wrong-pill risk — is needed. */
   const mergedPillSlotView = (index: number) => mergedActionViewFor(index)
-  // Hover pin marker for verified merged-action capsules only. The host owns
-  // the capsule DOM and exposes no contribution identity, so scope by exact
-  // full label + accessible title match against our own merged picks (fail
-  // closed: zero or ambiguous matches mark nothing). Never substring-match
-  // user-controlled PR titles — an open PR titled `· merged` must not restyle.
-  const PIN_CLASS = "mn-merged-unpin"
-  const markMergedPins = (): void => {
-    if (typeof document === "undefined") return
-    const picks = visiblePicks()
-    const merged = picks.filter((entry) => pillLeadOf(entry.chain, entry.reason)?.state === "merged")
-    if (merged.length === 0) {
-      for (const button of Array.from(document.querySelectorAll(`button[data-slot="session-plugin-pill"].${PIN_CLASS}`)))
-        button.classList.remove(PIN_CLASS)
-      return
-    }
-    const expected = new Map<string, { label: string; title: string; count: number }>()
-    for (let index = 0; index < picks.length; index++) {
-      const view = mergedActionViewFor(index)
-      if (!view) continue
-      const key = `${view.label}\n${view.title}`
-      const previous = expected.get(key)
-      expected.set(key, { label: view.label, title: view.title, count: (previous?.count ?? 0) + 1 })
-    }
-    // Two-pass grouping: a key marks its button only when exactly one pick
-    // produced it AND exactly one capsule carries it. A second capsule with
-    // byte-identical label + title (another plugin echoing our strings, or two
-    // same-numbered/same-titled merged picks across repos) marks nothing —
-    // visual and routing both fail closed on ambiguity.
-    const buttons = Array.from(document.querySelectorAll('button[data-slot="session-plugin-pill"]'))
-    const byKey = new Map<string, Element[]>()
-    const buttonKey = new Map<Element, string | undefined>()
-    for (const button of buttons) {
-      const label = button.getAttribute("aria-label")
-      const key = label === null ? undefined : `${button.textContent ?? ""}\n${label}`
-      buttonKey.set(button, key)
-      if (key === undefined) continue
-      const group = byKey.get(key)
-      if (group) group.push(button)
-      else byKey.set(key, [button])
-    }
-    for (const button of buttons) {
-      const key = buttonKey.get(button)
-      const match = key === undefined ? undefined : expected.get(key)
-      const unique = key !== undefined && match !== undefined && match.count === 1 && byKey.get(key)?.length === 1
-      button.classList.toggle(PIN_CLASS, unique)
-    }
-  }
-  if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
-    createEffect(() => {
-      visiblePicks()
-      waitForAllStatusChecks()
-      // Read locale reactively so translated titles re-mark after a switch.
-      void ctx.t("state.merged")
-      queueMicrotask(markMergedPins)
-    })
-    const pinsObserver = new MutationObserver((mutations) => {
-      if (!mutations.some((mutation) =>
-        mutation.type === "childList" ||
-        (mutation.type === "attributes" && mutation.attributeName !== "class")
-      )) return
-      queueMicrotask(markMergedPins)
-    })
-    pinsObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-label"] })
-    onCleanup(() => pinsObserver.disconnect())
-  }
+
   /** Filtered-pool chains absent from the displayed picks (an ineligible pin consuming a slot shrinks the displayed-eligible count by one; dismissed chains never inflate it). */
   const pillSlotOverflow = (): number => overflowCount(pillState().pickable, pillState().picks)
 
-  // One chain's rows: PRs, issues, runs. Rendered by each slot's popover for
-  // its own chain.
-  const pillChainRows = (chain: Chain, input: ComposerPillMenuProps): JSX.Element => (
-        <div class="mn-pop-chain" data-tone={chainTone(chain, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}>
-          <For each={chain.prs}>
-            {(pull) => {
-              const glyph = () => mergeGlyphDisplay(mergeDisplayState(chain, pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()))
-              return (
-              <div class="mn-pop-row" onClick={() => { input.close(); open(pull.url) }}>
-                <span
-                  class="mn-kind"
-                  data-state={prConflicted(pull) ? "pr-conflict" : `pr-${pull.state}`}
-                  title={ctx.t(prConflicted(pull) ? "state.pr-conflict" : `state.${pull.state}`)}
-                >
-                  {pull.state === "merged" ? <MergedGlyph /> : prConflicted(pull) ? <PullConflictGlyph /> : <PullGlyph />}
-                </span>
-                <span
-                  class="mn-merge-state"
-                  data-state={glyph().state}
-                  data-armed={isArmed(pull) ? "" : undefined}
-                  title={`merge: ${glyph().state}${pull.reviewState ? ` · reviews: ${pull.reviewState}` : ""}${isArmed(pull) ? " · Muninn is watching" : ""}`}
-                >
-                  {glyph().cross ? <CrossGlyph /> : glyph().state === "unknown" ? <UnknownGlyph /> : <MergeGlyph />}
-                </span>
-                <span class="mn-pop-id">#{pull.number}</span>
-                <span class="mn-pop-title">{pull.title}</span>
-                <MergeButton
-                  chain={chain}
-                  pull={pull}
-                  isArmed={isArmed}
-                  onOpen={(url) => { input.close(); open(url) }}
-                  waitForAllStatusChecks={waitForAllStatusChecks}
-                  requireApproval={requireApproval}
-                  requireResolvedThreads={requireResolvedThreads}
-                  onMerge={mergePull}
-                  onArm={armPull}
-                  onCleanup={cleanupPull}
-                  canCleanup={(pull) => canCleanup(pull)}
-                  resumable={resumableAttemptFor(pull) !== undefined}
-                />
-                <button class="mn-copy-link" type="button" title="Copy PR link" aria-label="Copy PR link" onClick={(event) => copyLink(event, pull.url)}><CopyGlyph /></button>
-              </div>
-              )
-            }}
-          </For>
-          <For each={chain.issues}>
-            {(issue) => (
-              <div class="mn-pop-row" onClick={() => { input.close(); open(issue.url) }}>
-                <span class="mn-kind" data-state={`issue-${issue.state}`} title={ctx.t(`state.${issue.state}`)}>
-                  <IssueGlyph closed={issue.state === "closed"} />
-                </span>
-                <span class="mn-pop-id">#{issue.number}</span>
-                <span class="mn-pop-title">{issue.title}</span>
-                <button class="mn-copy-link" type="button" title="Copy issue link" aria-label="Copy issue link" onClick={(event) => copyLink(event, issue.url)}><CopyGlyph /></button>
-              </div>
-            )}
-          </For>
-          <For each={chain.runs.slice(0, 3)}>
-            {(run) => {
-              const relatedPull = pullForRun(run, chain.prs)
-              return (
-                <div class="mn-pop-row" onClick={() => { input.close(); open(run.url) }}>
-                  <span class="mn-kind" data-state={run.status} title={ctx.t(`state.${run.status}`)}>
-                    {runGlyph(run.status)}
-                  </span>
-                  <span class="mn-pop-id">#{run.id}</span>
-                  <span class="mn-pop-title" title={relatedPull ? `${run.name} · associated with PR #${relatedPull.number}` : run.name}>
-                    {run.name}{relatedPull ? ` · PR #${relatedPull.number}` : ""}
-                  </span>
-                  <button class="mn-copy-link" type="button" title="Copy run link" aria-label="Copy run link" onClick={(event) => copyLink(event, run.url)}><CopyGlyph /></button>
-                </div>
-              )
-            }}
-          </For>
-          <Show when={chain.runs.length > 3}>
-            <div
-              class="mn-pop-more"
-              onClick={() => {
-                input.close()
-                if (input.session?.id) ctx.layout.open(`${ctx.id}:history`, input.session)
-              }}
-            >
-              +{chain.runs.length - 3} runs in the sidebar
-            </div>
-          </Show>
-        </div>
-  )
+  // ── Render: pill popover rows ─────────────────────────────────────────────
+  // The old Solid popover is rebuilt with declarative nodes. Row actions hang
+  // off the title text (not the row container) so nested buttons never race
+  // the row's own click — the contract has no stopPropagation.
+  const popoverHandlers = (close: () => void): HistoryHandlers => ({
+    onOpen: (url) => {
+      close()
+      open(url)
+    },
+    onMerge: mergePull,
+    canResume: (pull) => resumableAttemptFor(pull) !== undefined,
+    onArm: armPull,
+    onCleanup: cleanupPull,
+    canCleanup: (pull) => canCleanup(pull),
+    isArmed,
+    isPinned: (chain) => isPinned(chain),
+    onPin: togglePin,
+    copyText: (text) => sys.CopyText(text),
+    activityEntries: () => stores.activity.Get().entries,
+    waitForAllStatusChecks,
+    requireApproval,
+    requireResolvedThreads,
+  })
 
-  // This chain's merge-when-ready toggle: binds to its own first open PR.
-  // Shown in each slot's popover, next to the method select.
-  const pillChainToggle = (chain: Chain): JSX.Element => (
-    <Show when={menuLeadFor(chain)}>
-      {(entry) => (
-        <label
-          class="mn-pop-toggle"
-          title={
-            isArmed(entry().pull)
-              ? `Merging when ready (${entry().pull.autoMerge ? "also on the forge" : "watched locally"}); ${mergeReady(entry().chain, entry().pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()) ? "merging on the next check (within ~30s)" : `waiting: ${mergeWhy(entry().chain, entry().pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`} — click to stop`
-              : mergeReady(entry().chain, entry().pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())
-                ? "green now — Muninn merges on its next check (within ~30s)"
-                : `Muninn merges once checks pass and merge requirements are satisfied — now blocked: ${mergeWhy(entry().chain, entry().pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`
-          }
-        >
-          <input
-            type="checkbox"
-            checked={isArmed(entry().pull)}
-            onChange={(event) => void armPull(entry().pull, event.currentTarget.checked)}
-          />
-          merge when ready
-        </label>
-      )}
-    </Show>
-  )
-
-  // One chain's popover: the full chain picture with the merge controls the
-  // sidebar has, plus the merge-method/delete-branch choices. Reads the stores
-  // itself, so it stays live while open. Run ids live only here (pill grammar).
-  // Pinning lives in the sidebar only: the dropdown shows a chain that is
-  // already visible, so a pin row here would be noise.
-  const pillMenuFor = (
-    chain: Chain,
-    input: ComposerPillMenuProps,
-    extra?: JSX.Element,
-  ): JSX.Element => {
-    const lead = menuLeadFor(chain)
-    return (
-      <div class="mn-pop">
-        {pillChainRows(chain, input)}
-        <Show when={lead}>
-          <div class="mn-pop-foot">
-            <div class="mn-pop-line">
-              {pillChainToggle(chain)}
-              <select
-                title="Merge method"
-                value={ctx.stores.settings.value.mergeMethod}
-                onChange={(event) => {
-                  const value = event.currentTarget.value
-                  if (value === "squash" || value === "merge" || value === "rebase")
-                    ctx.stores.settings.update((draft) => { draft.mergeMethod = value })
-                }}
-              >
-                <option value="squash">squash</option>
-                <option value="merge">merge commit</option>
-                <option value="rebase">rebase</option>
-              </select>
-            </div>
-            <label class="mn-pop-toggle">
-              <input
-                type="checkbox"
-                checked={ctx.stores.settings.value.deleteBranch}
-                onChange={(event) => ctx.stores.settings.update((draft) => { draft.deleteBranch = event.currentTarget.checked })}
-              />
-              delete tree + branch
-            </label>
-            <label class="mn-pop-toggle" title="Fetch and fast-forward only when the local base checkout is clean and can advance without a merge commit.">
-              <input
-                type="checkbox"
-                checked={ctx.stores.settings.value.fastForwardBase}
-                onChange={(event) => ctx.stores.settings.update((draft) => { draft.fastForwardBase = event.currentTarget.checked })}
-              />
-              fast-forward base branch
-            </label>
-          </div>
-        </Show>
-        {extra}
-      </div>
-    )
-  }
-
-  // One slot's popover: its own chain, live while open. Close-on-reorder:
-  // the menu snapshots its chain key at open; a refresh that reorders picks
-  // or drops the chain closes the popover instead of leaving the old chain's
-  // merge controls under a newly assigned pill. Same-key refreshes (new entry
-  // objects) stay open; the overflow count stays reactive while open.
-  const SlotMenu = (props: { index: number; input: ComposerPillMenuProps }): JSX.Element => {
-    const initial = visiblePicks()[props.index]?.chain.key
-    createEffect(() => {
-      const current = visiblePicks()[props.index]
-      // Close when the slot reassigns or its pick merges (merged picks live
-      // on the action-only contribution, which has no popover).
-      if (!current || current.chain.key !== initial || pillLeadOf(current.chain, current.reason)?.state === "merged")
-        props.input.close()
-    })
-    const entry = () => {
-      const current = visiblePicks()[props.index]
-      if (!current || pillLeadOf(current.chain, current.reason)?.state === "merged") return undefined
-      return current
+  const pillChainRows = (chain: Chain, close: () => void): UiNode[] => {
+    const handlers = popoverHandlers(close)
+    const rows: UiNode[] = []
+    for (const pull of chain.prs) {
+      const glyph = mergeGlyphDisplay(
+        mergeDisplayState(chain, pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()),
+      )
+      const conflicted = prConflicted(pull)
+      const children: UiNode[] = [
+        ui.box({ help: t(conflicted ? "state.pr-conflict" : `state.${pull.state}`) }, [
+          ui.icon(pull.state === "merged" ? "mn-merged" : conflicted ? "mn-pull-conflict" : "mn-pull", {
+            color: conflicted ? "status-danger" : pull.state === "merged" ? "#8250df" : "status-success",
+          }),
+        ]),
+        ui.box({
+          help: `merge: ${glyph.state}${pull.reviewState ? ` · reviews: ${pull.reviewState}` : ""}${isArmed(pull) ? " · Muninn is watching" : ""}`,
+        }, [ui.icon(glyph.cross ? "mn-cross" : glyph.state === "unknown" ? "mn-unknown" : "mn-merge", { color: glyph.cross ? "status-danger" : "status-warning" })]),
+        ui.text(`#${pull.number}`, { size: 11, color: "text-weak", mono: true }),
+        ui.text(pull.title, {
+          size: 12,
+          color: "text-base",
+          truncate: true,
+          grow: 1,
+          cursor: "pointer",
+          onPress: () => {
+            close()
+            open(pull.url)
+          },
+        }),
+      ]
+      const button = mergeButton(chain, pull, handlers)
+      if (button) children.push(button)
+      children.push(
+        ui.iconButton({
+          icon: "mn-copy",
+          label: "Copy PR link",
+          help: "Copy PR link",
+          color: "text-weak",
+          onPress: () => copyLink(pull.url),
+        }),
+      )
+      rows.push(ui.row({ align: "center", gap: 8, py: 5, px: 8, radius: 7, hover: "surface-hover", key: `pop-pr-${pull.number}` }, children))
     }
-    return (
-      <Show when={entry()} fallback={<div class="mn-pop" />}>
-        {(live) => {
-          // Overflow has a visible host only on the last menu pill: trailing
-          // merged picks render action-only capsules with no popover.
-          const hostsOverflow = () => lastMenuIndex(visiblePicks()) === props.index
-          return (
-            <>
-              {pillMenuFor(
-                live().chain,
-                props.input,
-                hostsOverflow() && pillSlotOverflow() > 0 ? (
-                  <div
-                    class="mn-pop-more"
-                    onClick={() => {
-                      props.input.close()
-                      if (props.input.session?.id) ctx.layout.open(`${ctx.id}:history`, props.input.session)
-                    }}
-                  >
-                    {overflowLabel(pillSlotOverflow())}
-                  </div>
-                ) : undefined,
-              )}
-            </>
-          )
-        }}
-      </Show>
-    )
+    for (const issue of chain.issues) {
+      rows.push(
+        ui.row({ align: "center", gap: 8, py: 5, px: 8, radius: 7, hover: "surface-hover", key: `pop-issue-${issue.number}` }, [
+          ui.box({ help: t(`state.${issue.state}`) }, [ui.icon("mn-issue", { color: issue.state === "closed" ? "text-interactive" : "status-success" })]),
+          ui.text(`#${issue.number}`, { size: 11, color: "text-weak", mono: true }),
+          ui.text(issue.title, {
+            size: 12,
+            color: "text-base",
+            truncate: true,
+            grow: 1,
+            cursor: "pointer",
+            onPress: () => {
+              close()
+              open(issue.url)
+            },
+          }),
+          ui.iconButton({
+            icon: "mn-copy",
+            label: "Copy issue link",
+            help: "Copy issue link",
+            color: "text-weak",
+            onPress: () => copyLink(issue.url),
+          }),
+        ]),
+      )
+    }
+    for (const run of chain.runs.slice(0, 3)) {
+      const relatedPull = pullForRun(run, chain.prs)
+      rows.push(
+        ui.row({ align: "center", gap: 8, py: 5, px: 8, radius: 7, hover: "surface-hover", key: `pop-run-${run.id}` }, [
+          ui.box({ help: t(`state.${run.status}`) }, [run.status === "running" ? ui.loader({}) : ui.icon(runGlyphIcon(run.status), { color: "text-weak" })]),
+          ui.text(`#${run.id}`, { size: 11, color: "text-weak", mono: true }),
+          ui.text(relatedPull ? `${run.name} · PR #${relatedPull.number}` : run.name, {
+            size: 12,
+            color: "text-base",
+            truncate: true,
+            grow: 1,
+            cursor: "pointer",
+            help: relatedPull ? `${run.name} · associated with PR #${relatedPull.number}` : run.name,
+            onPress: () => {
+              close()
+              open(run.url)
+            },
+          }),
+          ui.iconButton({
+            icon: "mn-copy",
+            label: "Copy run link",
+            help: "Copy run link",
+            color: "text-weak",
+            onPress: () => copyLink(run.url),
+          }),
+        ]),
+      )
+    }
+    if (chain.runs.length > 3) {
+      rows.push(
+        ui.text(`+${chain.runs.length - 3} runs in the sidebar`, {
+          size: 11,
+          color: "text-weaker",
+          px: 8,
+          py: 4,
+          cursor: "pointer",
+          key: "pop-more",
+          onPress: () => {
+            close()
+            Layout.OpenPanel("history")
+          },
+        }),
+      )
+    }
+    return rows
   }
 
-  // Two contributions per pick slot: menu pills for live work and action-only
-  // pills for merged picks (host-routed `run`, no popover). Each slot shows
-  // at most one — the views are mutually exclusive on merged state — so the
-  // row still holds one pill per pick in display order. The last menu slot
-  // surfaces the overflow count; with zero menu pills the count survives only
-  // in the last action pill's accessible title (explicitly accepted tradeoff).
+  /** One chain's popover: rows plus merge controls. Deviation from the Solid
+   * version: the popover follows the slot's current pick instead of closing
+   * on reorder — the contract gives no open/close lifecycle to snapshot
+   * against, and rendering the live pick is never wrong-chain. */
+  const slotMenu = (index: number, close: () => void): UiNode | null => {
+    const entry = visiblePicks()[index]
+    if (!entry || pillLeadOf(entry.chain, entry.reason)?.state === "merged") return null
+    const chain = entry.chain
+    const lead = menuLeadFor(chain)
+    const foot: UiNode[] = []
+    if (lead) {
+      const armed = isArmed(lead.pull)
+      const toggleTitle = armed
+        ? `Merging when ready (${lead.pull.autoMerge ? "also on the forge" : "watched locally"}); ${mergeReady(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()) ? "merging on the next check (within ~30s)" : `waiting: ${mergeWhy(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`} — click to stop`
+        : mergeReady(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())
+          ? "green now — Muninn merges on its next check (within ~30s)"
+          : `Muninn merges once checks pass and merge requirements are satisfied — now blocked: ${mergeWhy(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`
+      foot.push(
+        ui.col({ gap: 7, pt: 8, px: 8, pb: 4, border: "border-weak", borderWidth: 1, key: "pop-foot" }, [
+          ui.row({ align: "center", gap: 8, key: "pop-foot-line" }, [
+            ui.box({ grow: 1 }, [
+              ui.checkbox({
+                checked: armed,
+                text: "merge when ready",
+                help: toggleTitle,
+                onChange: (event: UiEvent) => void armPull(lead.pull, event.checked === true),
+              }),
+            ]),
+            ui.select({
+              label: "Merge method",
+              value: stores.settings.Get().mergeMethod,
+              options: [
+                { value: "squash", label: "squash" },
+                { value: "merge", label: "merge commit" },
+                { value: "rebase", label: "rebase" },
+              ],
+              onChange: (event: UiEvent) => {
+                const value = event.value
+                if (value === "squash" || value === "merge" || value === "rebase")
+                  updateStore(stores.settings, (draft) => {
+                    draft.mergeMethod = value
+                  })
+              },
+            }),
+          ]),
+          ui.checkbox({
+            checked: stores.settings.Get().deleteBranch,
+            text: "delete tree + branch",
+            onChange: (event: UiEvent) =>
+              updateStore(stores.settings, (draft) => {
+                draft.deleteBranch = event.checked === true
+              }),
+          }),
+          ui.checkbox({
+            checked: stores.settings.Get().fastForwardBase === true,
+            text: "fast-forward base branch",
+            help: "Fetch and fast-forward only when the local base checkout is clean and can advance without a merge commit.",
+            onChange: (event: UiEvent) =>
+              updateStore(stores.settings, (draft) => {
+                draft.fastForwardBase = event.checked === true
+              }),
+          }),
+        ]),
+      )
+    }
+    const hostsOverflow = lastMenuIndex(visiblePicks()) === index
+    if (hostsOverflow && pillSlotOverflow() > 0) {
+      foot.push(
+        ui.text(overflowLabel(pillSlotOverflow()), {
+          size: 11,
+          color: "text-weaker",
+          px: 8,
+          py: 4,
+          cursor: "pointer",
+          key: "pop-overflow",
+          onPress: () => {
+            close()
+            Layout.OpenPanel("history")
+          },
+        }),
+      )
+    }
+    return ui.col({ gap: 2, w: 340, maxW: 380, key: `slot-menu-${index}` }, [...pillChainRows(chain, close), ...foot])
+  }
+
+  // ── Contributions ─────────────────────────────────────────────────────────
   for (let slot = 0; slot < MAX_PILLS; slot++) {
     const index = slot
-    ctx.add(ComposerPill, {
+    ctx.AddComposerPill({
       id: `links-${index}`,
       order: 10 + index,
-      show: (input) => {
-        if (!input.session || input.session.id !== meta.sessionID) return undefined
-        return pillSlotView(index)
-      },
-      menu: (input) => <SlotMenu index={index} input={input} />,
+      show: (props) => (props.sessionId !== meta.sessionID ? undefined : pillSlotView(index)),
+      renderMenu: (view, props) => slotMenu(index, () => PopoverClose()),
     })
-    ctx.add(ComposerPill, {
+    ctx.AddComposerPill({
       id: `links-${index}-merged`,
       order: 10 + index,
-      show: (input) => {
-        if (!input.session || input.session.id !== meta.sessionID) return undefined
-        return mergedPillSlotView(index)
+      show: (props) => {
+        if (props.sessionId !== meta.sessionID) return undefined
+        const view = mergedPillSlotView(index)
+        return view ? { label: view.label, icon: view.icon, tone: view.tone, title: view.title } : undefined
       },
+      run: () => mergedPillSlotView(index)?.run(),
     })
   }
 
-  // Launcher: the side region's + menu lists Muninn so the tab can be opened.
-  ctx.add(MenuItem, (): MenuItem => {    const current = ctx.sessions.current()
-
-    return {
-      menu: "session.panel",
-      id: "open",
-      title: ctx.t("tab.title"),
-      icon: pillIcon(meta.provider),
-      opened: !!current && ctx.layout.state(`${ctx.id}:history`, current) !== "closed",
-      run: () => {
-        if (current) ctx.layout.open(`${ctx.id}:history`, current)
-      },
-    }
+  ctx.AddMenuItem({
+    menu: "session.panel",
+    id: "open",
+    title: t("tab.title"),
+    icon: pillIcon(meta.provider),
+    opened: (sessionId) => Layout.PanelState("history", sessionId) !== "closed",
+    run: () => Layout.OpenPanel("history"),
   })
 
-  // ── Component 2: the history panel in the side region ───────────────────
-  const tab = {
+  const historyUI = {
+    expandedRuns: new Set<string>(),
+    collapsedChains: new Set<string>(),
+    copied: null as string | null,
+    notify: () => changed.Fire(),
+  }
+
+  const panelHandlers: HistoryHandlers = {
+    onOpen: open,
+    onMerge: mergePull,
+    canResume: (pull) => resumableAttemptFor(pull) !== undefined,
+    onArm: armPull,
+    onCleanup: cleanupPull,
+    canCleanup: (pull) => canCleanup(pull),
+    isArmed,
+    isPinned: (chain) => isPinned(chain),
+    onPin: togglePin,
+    copyText: (text) => sys.CopyText(text),
+    activityEntries: () => stores.activity.Get().entries,
+    waitForAllStatusChecks,
+    requireApproval,
+    requireResolvedThreads,
+  }
+
+  ctx.AddPanel({
     id: "history",
-    get title() {
-      return ctx.t("tab.title")
-    },
-    closable: "compact",
+    title: t("tab.title"),
+    description: "Session sources",
+    icon: pillIcon(meta.provider),
     fallback: true,
-  } as const
-
-  ctx.add(Panel, {
-    id: "history",
-    region: "side",
-    mobile: {
-      get title() {
-        return ctx.t("tab.title")
-      },
-      order: 60,
-      kind: "menu",
-      icon: pillIcon(meta.provider),
-    },
-    list: (input) => (input.open.includes("history") ? [tab] : []),
-    render: () => (
-      <div class="mn-panel" data-muninn>
-        <div class="mn-scroll" data-scrollable>
-          <History
-            chains={chains}
-            repo={() => meta.repo}
-            branch={() => meta.branch}
-            authenticated={() => meta.authenticated}
-            unresolved={() => meta.unresolved}
-            error={() => meta.error}
-            debug={debugLine}
-            showDebug={() => ctx.stores.settings.value.debugMode}
-            waitForAllStatusChecks={waitForAllStatusChecks}
-            requireApproval={requireApproval}
-            requireResolvedThreads={requireResolvedThreads}
-            sessionReady={sessionReady}
-            onOpen={open}
-            onMerge={mergePull}
-            canResume={(pull) => resumableAttemptFor(pull) !== undefined}
-            onArm={armPull}
-            onCleanup={cleanupPull}
-            canCleanup={(pull) => canCleanup(pull)}
-            isArmed={isArmed}
-            isPinned={isPinned}
-            onPin={togglePin}
-          />
-        </div>
-        <Show when={chains().length === 0 && meta.repo === null && !sessionReady()}>
-          <div class="mn-empty" />
-        </Show>
-      </div>
-    ),
+    mobile: { title: t("tab.title"), order: 60, kind: "menu", icon: pillIcon(meta.provider) },
+    render: (view, props) =>
+      view.Memo(
+        "history-panel",
+        `${props.sessionId}:${changed.Version()}:${stores.cache.Version()}:${stores.branchRuns.Version()}:${stores.settings.Version()}:${stores.activity.Version()}:${stores.armed.Version()}:${stores.pinned.Version()}:${stores.pendingCleanups.Version()}:${stores.declinedCleanups.Version()}`,
+        () =>
+          ui.col({ w: "full", h: "full", scrollY: true, px: 8, py: 6 }, [
+            renderHistory({
+              chains: chains(),
+              repo: meta.repo,
+              branch: meta.branch,
+              authenticated: meta.authenticated,
+              unresolved: meta.unresolved,
+              error: meta.error,
+              debug: stores.settings.Get().debugMode ? debugLine() : "",
+              showDebug: stores.settings.Get().debugMode,
+              sessionReady: sessionReady(),
+              handlers: panelHandlers,
+              uiState: historyUI,
+              t,
+            }),
+          ]),
+      ),
   })
 
-  // ── Settings (app's Settings › Extensions area): caching, merging, decision models ──
-  ctx.add(SettingsPage, {
-    id: "settings",
-    icon: "settings-gear",
-    get title() {
-      return ctx.t("settings.title")
-    },
-    get entries() {
-      return [
-        {
-          id: "retention",
-          title: ctx.t("settings.retention"),
-          description: ctx.t("settings.retention.description"),
-          keywords: "cache retention days history keep sidebar",
-        },
-        {
-          id: "merge-method",
-          title: ctx.t("settings.mergeMethod"),
-          description: ctx.t("settings.mergeMethod.description"),
-          keywords: "merge method squash rebase merge-commit how",
-        },
-        {
-          id: "delete-branch",
-          title: ctx.t("settings.deleteBranch"),
-          description: ctx.t("settings.deleteBranch.description"),
-          keywords: "merge delete branch tree worktree cleanup",
-        },
-        {
-          id: "skip-hooks-on-branch-delete",
-          title: ctx.t("settings.skipHooksOnBranchDelete"),
-          description: ctx.t("settings.skipHooksOnBranchDelete.description"),
-          keywords: "git hooks pre-push verify no-verify hk delete branch",
-        },
-        {
-          id: "fast-forward-base",
-          title: ctx.t("settings.fastForwardBase"),
-          description: ctx.t("settings.fastForwardBase.description"),
-          keywords: "merge fast-forward base checkout clean",
-        },
-        {
-          id: "wait-for-all-status-checks",
-          title: ctx.t("settings.waitForAllStatusChecks"),
-          description: ctx.t("settings.waitForAllStatusChecks.description"),
-          keywords: "merge checks status ci ready",
-        },
-        {
-          id: "require-approval",
-          title: ctx.t("settings.requireApproval"),
-          description: ctx.t("settings.requireApproval.description"),
-          keywords: "merge review approval approve changes requested comment reaction",
-        },
-        {
-          id: "require-resolved-threads",
-          title: ctx.t("settings.requireResolvedThreads"),
-          description: ctx.t("settings.requireResolvedThreads.description"),
-          keywords: "merge review unresolved threads conversations resolve outdated",
-        },
-        {
-          id: "decision-models-enabled",
-          title: ctx.t("settings.decisionModelsEnabled"),
-          description: ctx.t("settings.decisionModelsEnabled.description"),
-          keywords: "decision model judge filter candidate heuristic semantic",
-        },
-        {
-          id: "candidate-provider-id",
-          title: ctx.t("settings.candidateProviderID"),
-          description: ctx.t("settings.candidateProviderID.description"),
-          keywords: "decision model provider openai openrouter console google judge",
-        },
-        {
-          id: "candidate-model",
-          title: ctx.t("settings.candidateModel"),
-          description: ctx.t("settings.candidateModel.description"),
-          keywords: "decision model id pinned jev luna gemini validate",
-        },
-      ]
-    },
-    render: () => <MuninnSettings />,
-  })
-}
+  // ── Settings page ─────────────────────────────────────────────────────────
+  const retentionEditor = ctx.CreateEditor(String(Math.max(1, Math.round(stores.settings.Get().retentionDays))))
+  const customProviderEditor = ctx.CreateEditor((stores.settings.Get().candidateProviderID ?? "").trim())
+  const modelEditor = ctx.CreateEditor(stores.settings.Get().candidateModel ?? "")
 
-const MuninnSettings = (): JSX.Element => {
-  const ctx = usePlugin<typeof definition>()
-  const ui = ctx.ui
-  const days = () => Math.max(1, Math.round(ctx.stores.settings.value.retentionDays))
-  // Provider is a Select over the registry catalog plus live discovery, so
-  // only complete valid providers ever persist — no draft needed. Unknown
-  // stored values are preserved through the custom entry (hard transition
-  // only dropped the legacy `candidateProvider` key, never new-key values).
-  const [connectedProviders] = createResource(async () => {
-    try {
-      const out = await ctx.client.model.list({ types: ["decision"] }).catch(() => undefined)
-      if (!out) return { ids: [] as string[], ok: false }
-      return { ids: [...new Set(out.data.map((m) => m.providerID))], ok: true }
-    } catch {
-      return { ids: [] as string[], ok: false }
-    }
-  })
+  let providersState: { loading: boolean; ids: string[]; ok: boolean } = { loading: true, ids: [], ok: true }
+  let customForced = false
+  // Settings-render version: bumped only by settings-local state (provider
+  // discovery, model validation). The page memo keys on this plus the
+  // settings store version and each editor's Version() — NOT the global
+  // `changed` signal, which fires on every poll/transcript fetch and would
+  // rebuild the tree multiple times a minute while the user types. Editor
+  // versions are required: `ui.field` snapshots the editor into the host
+  // input, and a memo that skips its rebuild never refreshes its text,
+  // selection or focus (and drops the surface's Editor read).
+  let settingsUiVersion = 0
+  let committedModel = stores.settings.Get().candidateModel ?? ""
+  let committedCustom = (stores.settings.Get().candidateProviderID ?? "").trim()
+  let modelCommit: TaskHandle | undefined
+  let customCommit: TaskHandle | undefined
+  let retentionCommit: TaskHandle | undefined
+
   const providerLabel = (id: string): string =>
     id === CUSTOM_PROVIDER
-      ? ctx.t("settings.candidateProviderID.__custom")
+      ? t("settings.candidateProviderID.__custom")
       : decisionProviderIds().includes(id)
-        ? ctx.t(`settings.candidateProviderID.${id}`)
+        ? t(`settings.candidateProviderID.${id}`)
         : decisionProviderLabel(id)
-  const [customForced, setCustomForced] = createSignal(false)
-  const picker = () =>
+  const picker = (): ReturnType<typeof mergeProviderOptions> =>
     mergeProviderOptions({
       catalogIds: decisionProviderIds(),
-      discoveredIds: connectedProviders()?.ids ?? [],
-      stored: (ctx.stores.settings.value.candidateProviderID ?? "").trim(),
+      discoveredIds: providersState.ids,
+      stored: (stores.settings.Get().candidateProviderID ?? "").trim(),
       fallback: DEFAULT_DECISION_PROVIDER_ID,
       labels: providerLabel,
     })
   const selectedProviderID = (): string => {
     const merged = picker()
-    return customForced() ? CUSTOM_PROVIDER : merged.selectValue
+    return customForced ? CUSTOM_PROVIDER : merged.selectValue
   }
-  const showCustomInput = (): boolean => customForced() || picker().showCustomInput
-  /** Raw provider for validation: the stored value verbatim, defaulted only
-   * when blank. Never the "__custom" Select placeholder. */
-  const validatedProviderID = (): string => (ctx.stores.settings.value.candidateProviderID ?? "").trim() || DEFAULT_DECISION_PROVIDER_ID
-  // Model IDs are free text: commit trailing-edge debounced so typing never
-  // wipes verdicts or re-arms the judge per keystroke. The timer is local to
-  // this component and cleared on unmount.
-  const [modelDraft, setModelDraft] = createSignal<string>(ctx.stores.settings.value.candidateModel ?? "")
-  let modelCommit: ReturnType<typeof setTimeout> | undefined
-  let committedModel = ctx.stores.settings.value.candidateModel ?? ""
-  // Same debounce for the custom provider-ID input.
-  const [customDraft, setCustomDraft] = createSignal<string>(
-    (ctx.stores.settings.value.candidateProviderID ?? "").trim(),
-  )
-  let customCommit: ReturnType<typeof setTimeout> | undefined
-  let committedCustom = (ctx.stores.settings.value.candidateProviderID ?? "").trim()
-  onCleanup(() => {
-    clearTimeout(modelCommit)
-    clearTimeout(customCommit)
-    modelEpoch++
-  })
-  createEffect(() => {
-    // Tracks ONLY the store: keystrokes update the draft signals, which this
-    // effect never reads, so typing can never retrigger it mid-word. Only a
-    // genuine external write (another window) diverges from the last commit
-    // and gets adopted.
-    const current = ctx.stores.settings.value.candidateModel ?? ""
-    if (current !== committedModel) {
-      committedModel = current
-      setModelDraft(current)
-    }
-    const currentProvider = (ctx.stores.settings.value.candidateProviderID ?? "").trim()
-    if (currentProvider !== committedCustom) {
-      committedCustom = currentProvider
-      setCustomDraft(currentProvider)
-      // An external write wins over a pending keystroke commit: cancel it
-      // and reconcile custom mode with the adopted value.
-      clearTimeout(customCommit)
-      customCommit = undefined
-      setCustomForced(false)
-    }
-  })
-  // Live validation of the committed model ID: syntax is instant and local,
-  // existence resolves server-side against OpenCode's registry for the
-  // selected provider (listing + decision capability + known sets).
-  // Unknown-but-well-formed IDs warn, never block: judging fails open.
+  const showCustomInput = (): boolean => customForced || picker().showCustomInput
+  const validatedProviderID = (): string => (stores.settings.Get().candidateProviderID ?? "").trim() || DEFAULT_DECISION_PROVIDER_ID
+
   interface ModelCheck {
     status: "default" | "live" | "known" | "unverified" | "invalid" | "checking"
     message?: string
   }
-  const blankNote = (providerID: string): { status: ModelCheck["status"]; message: string } => {
+  const blankNote = (providerID: string): ModelCheck => {
     const canonical = defaultModelForProvider(providerID)
     return canonical
       ? { status: "default", message: `Empty uses the provider default (${canonical}).` }
       : { status: "unverified", message: "No default for this provider — enter a model." }
   }
   const initialModelCheck = (): ModelCheck => {
-    const providerID = validatedProviderID()
-    const committed = (ctx.stores.settings.value.candidateModel ?? "").trim()
-    if (!committed) return blankNote(providerID)
+    const committed = (stores.settings.Get().candidateModel ?? "").trim()
+    if (!committed) return blankNote(validatedProviderID())
     const syntax = validateModelSyntax(committed)
     return syntax.ok ? { status: "checking" } : { status: "invalid", message: syntax.reason }
   }
-  const [modelCheck, setModelCheck] = createSignal<ModelCheck>(initialModelCheck())
+  let modelCheckState: ModelCheck = initialModelCheck()
   let modelEpoch = 0
-  createEffect(() => {
+  const setModelCheck = (next: ModelCheck): void => {
+    modelCheckState = next
+    settingsUiVersion++
+    changed.Fire()
+  }
+  let modelCheckKey = ""
+  const runModelCheck = (): void => {
     const providerID = validatedProviderID()
-    const committed = (ctx.stores.settings.value.candidateModel ?? "").trim()
+    const committed = (stores.settings.Get().candidateModel ?? "").trim()
+    const checkKey = `${providerID}|${committed}`
+    if (checkKey === modelCheckKey) return
+    modelCheckKey = checkKey
     if (!committed) {
       modelEpoch++
       setModelCheck(blankNote(providerID))
@@ -4650,9 +4735,7 @@ const MuninnSettings = (): JSX.Element => {
     }
     const epoch = ++modelEpoch
     setModelCheck({ status: "checking" })
-    void ctx.client
-      .rpc(Muninn)
-      .resolveModel({ providerID, model: committed })
+    void rpcCall<"resolveModel">("resolveModel", { providerID, model: committed })
       .then((result) => {
         if (epoch !== modelEpoch) return
         setModelCheck({
@@ -4667,235 +4750,431 @@ const MuninnSettings = (): JSX.Element => {
           message: "Validation unreachable; judging will try it and fall back to heuristic on failure.",
         })
       })
-  })
+  }
   const modelStatusLine = (): string => {
-    const check = modelCheck()
-    if (check.status === "checking") return ctx.t("settings.candidateModel.checking")
-    return check.message ?? ""
+    if (modelCheckState.status === "checking") return t("settings.candidateModel.checking")
+    return modelCheckState.message ?? ""
   }
 
-  return (
-    <ui.SettingsLayout title={ctx.t("settings.title")} description={ctx.t("settings.description")}>
-      <ui.SettingsSection title={ctx.t("settings.section.caching")}>
-        <ui.SettingsRow id="retention" title={ctx.t("settings.retention")} description={ctx.t("settings.retention.description")}>
-          <ui.TextInput
-            value={String(days())}
-            label={ctx.t("settings.retention")}
-            onInput={(value) => {
-              const parsed = Number.parseInt(value, 10)
-              if (Number.isFinite(parsed)) ctx.stores.settings.update((draft) => { draft.retentionDays = Math.min(365, Math.max(1, parsed)) })
-            }}
-          />
-          <span class="mn-note" style={{ padding: "0 6px" }}>{ctx.t("settings.retention.days")}</span>
-        </ui.SettingsRow>
-        <ui.SettingsRow id="debug" title={ctx.t("settings.debug")} description={ctx.t("settings.debug.description")}>
-          <ui.Switch
-            checked={ctx.stores.settings.value.debugMode}
-            label={ctx.t("settings.debug")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.debugMode = checked })}
-          />
-        </ui.SettingsRow>
-      </ui.SettingsSection>
-      <ui.SettingsSection title={ctx.t("settings.section.merging")}>
-        <ui.SettingsRow
-          id="merge-method"
-          title={ctx.t("settings.mergeMethod")}
-          description={ctx.t("settings.mergeMethod.description")}
-        >
-          <ui.Select
-            label={ctx.t("settings.mergeMethod")}
-            options={[
-              { value: "squash", label: "squash" },
-              { value: "merge", label: "merge commit" },
-              { value: "rebase", label: "rebase" },
-            ]}
-            value={ctx.stores.settings.value.mergeMethod}
-            onChange={(value) => {
-              if (value === "squash" || value === "merge" || value === "rebase")
-                ctx.stores.settings.update((draft) => { draft.mergeMethod = value })
-            }}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="delete-branch"
-          title={ctx.t("settings.deleteBranch")}
-          description={ctx.t("settings.deleteBranch.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.deleteBranch}
-            label={ctx.t("settings.deleteBranch")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.deleteBranch = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="skip-hooks-on-branch-delete"
-          title={ctx.t("settings.skipHooksOnBranchDelete")}
-          description={ctx.t("settings.skipHooksOnBranchDelete.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.skipHooksOnBranchDelete !== false}
-            label={ctx.t("settings.skipHooksOnBranchDelete")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.skipHooksOnBranchDelete = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="fast-forward-base"
-          title={ctx.t("settings.fastForwardBase")}
-          description={ctx.t("settings.fastForwardBase.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.fastForwardBase === true}
-            label={ctx.t("settings.fastForwardBase")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.fastForwardBase = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="wait-for-all-status-checks"
-          title={ctx.t("settings.waitForAllStatusChecks")}
-          description={ctx.t("settings.waitForAllStatusChecks.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.waitForAllStatusChecks !== false}
-            label={ctx.t("settings.waitForAllStatusChecks")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.waitForAllStatusChecks = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="require-approval"
-          title={ctx.t("settings.requireApproval")}
-          description={ctx.t("settings.requireApproval.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.requireApproval === true}
-            label={ctx.t("settings.requireApproval")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.requireApproval = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="require-resolved-threads"
-          title={ctx.t("settings.requireResolvedThreads")}
-          description={ctx.t("settings.requireResolvedThreads.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.requireResolvedThreads === true}
-            label={ctx.t("settings.requireResolvedThreads")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.requireResolvedThreads = checked })}
-          />
-        </ui.SettingsRow>
-      </ui.SettingsSection>
-      <ui.SettingsSection title={ctx.t("settings.section.decisionModels")}>
-        <ui.SettingsRow
-          id="decision-models-enabled"
-          title={ctx.t("settings.decisionModelsEnabled")}
-          description={ctx.t("settings.decisionModelsEnabled.description")}
-        >
-          <ui.Switch
-            checked={ctx.stores.settings.value.decisionModelsEnabled === true}
-            label={ctx.t("settings.decisionModelsEnabled")}
-            hideLabel
-            onChange={(checked) => ctx.stores.settings.update((draft) => { draft.decisionModelsEnabled = checked })}
-          />
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="candidate-provider-id"
-          title={ctx.t("settings.candidateProviderID")}
-          description={ctx.t("settings.candidateProviderID.description")}
-        >
-          <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "align-items": "flex-end" }}>
-            <ui.Select
-              label={ctx.t("settings.candidateProviderID")}
-              options={picker().options}
-              value={selectedProviderID()}
-              onChange={(value) => {
-                if (value === CUSTOM_PROVIDER) {
-                  setCustomForced(true)
-                  return
-                }
-                // A newer selection cancels any pending custom commit.
-                clearTimeout(customCommit)
-                customCommit = undefined
-                const knownIds = picker()
-                  .options.filter((o) => o.value !== CUSTOM_PROVIDER)
-                  .map((o) => o.value)
-                const applied = resolveCustomCommit(value, knownIds)
-                committedCustom = applied.store ?? ""
-                setCustomDraft(applied.store ?? "")
-                setCustomForced(applied.forced)
-                ctx.stores.settings.update((draft) => { draft.candidateProviderID = applied.store })
-              }}
-            />
-            <Show when={connectedProviders.loading}>
-              <span class="mn-note" style={{ padding: "0 4px" }}>Checking connected providers…</span>
-            </Show>
-            <Show when={!connectedProviders.loading && connectedProviders()?.ok === false}>
-              <span class="mn-note" style={{ padding: "0 4px" }} data-warn="">
-                Couldn't reach connected providers; showing known providers.
-              </span>
-            </Show>
-            <Show when={showCustomInput()}>
-              <ui.TextInput
-                value={customDraft()}
-                label={ctx.t("settings.candidateProviderID")}
-                onInput={(value) => {
-                  setCustomDraft(value)
-                  clearTimeout(customCommit)
-                  customCommit = setTimeout(() => {
+  // Debounced like the model field: committing per keystroke wrote the store
+  // (and re-rendered the page) mid-type, and the sync below snapped the text
+  // back to the clamped value under the caret — the field fought the user.
+  retentionEditor.Changed.Connect((text) => {
+    cancelLater(retentionCommit)
+    retentionCommit = later(() => {
+      retentionCommit = undefined
+      const parsed = Number.parseInt(text, 10)
+      if (Number.isFinite(parsed))
+        updateStore(stores.settings, (draft) => {
+          draft.retentionDays = Math.min(365, Math.max(1, parsed))
+        })
+    }, 500)
+  })
+  customProviderEditor.Changed.Connect((text) => {
+    cancelLater(customCommit)
+    customCommit = later(() => {
+      customCommit = undefined
+      const knownIds = picker()
+        .options.filter((option) => option.value !== CUSTOM_PROVIDER)
+        .map((option) => option.value)
+      const applied = resolveCustomCommit(text, knownIds)
+      committedCustom = applied.store ?? ""
+      customForced = applied.forced
+      updateStore(stores.settings, (draft) => {
+        draft.candidateProviderID = applied.store
+      })
+    }, 500)
+  })
+  modelEditor.Changed.Connect((text) => {
+    cancelLater(modelCommit)
+    modelCommit = later(() => {
+      modelCommit = undefined
+      const value = text.trim()
+      committedModel = value
+      updateStore(stores.settings, (draft) => {
+        draft.candidateModel = value || undefined
+      })
+    }, 500)
+  })
+
+  const syncSettingsEditors = (): void => {
+    const currentModel = stores.settings.Get().candidateModel ?? ""
+    if (currentModel !== committedModel) {
+      committedModel = currentModel
+      modelEditor.SetText(currentModel)
+    }
+    const currentProvider = (stores.settings.Get().candidateProviderID ?? "").trim()
+    if (currentProvider !== committedCustom) {
+      committedCustom = currentProvider
+      customProviderEditor.SetText(currentProvider)
+      cancelLater(customCommit)
+      customCommit = undefined
+      customForced = false
+    }
+    // Never overwrite the field while the user is typing in it. On blur,
+    // flush a pending debounced commit first (a valid edit typed within the
+    // debounce window must not be discarded); only empty/invalid input
+    // reverts to the stored value.
+    if (!retentionEditor.Focused()) {
+      if (retentionCommit) {
+        cancelLater(retentionCommit)
+        retentionCommit = undefined
+        const parsed = Number.parseInt(retentionEditor.Text(), 10)
+        if (Number.isFinite(parsed))
+          updateStore(stores.settings, (draft) => {
+            draft.retentionDays = Math.min(365, Math.max(1, parsed))
+          })
+      }
+      const daysText = String(Math.max(1, Math.round(stores.settings.Get().retentionDays)))
+      if (retentionEditor.Text() !== daysText) retentionEditor.SetText(daysText)
+    }
+  }
+
+  for (const editor of [retentionEditor, customProviderEditor, modelEditor]) {
+    editor.FocusChanged.Connect((focused) => {
+      if (!focused) syncSettingsEditors()
+    })
+  }
+  onCleanup(() => {
+    cancelLater(retentionCommit)
+    cancelLater(customCommit)
+    cancelLater(modelCommit)
+    modelEpoch++
+  })
+
+  task.spawn(async () => {
+    try {
+      const ids = await client.decisionProviderIDs()
+      providersState = { loading: false, ids, ok: true }
+      settingsUiVersion++
+    } catch {
+      providersState = { loading: false, ids: [], ok: false }
+      settingsUiVersion++
+    }
+    changed.Fire()
+  })
+  runModelCheck()
+
+  const switchRow = (id: string, key: string, checked: boolean, apply: (checked: boolean) => void): UiNode =>
+    ui.settingsRow(
+      { key: id, id, title: t(key), description: t(`${key}.description`) },
+      ui.switch({
+        checked,
+        label: t(key),
+        onChange: (event: UiEvent) => apply(event.checked === true),
+      }),
+    )
+
+  const settingsSection = (title: string, rows: UiNode[]): UiNode =>
+    ui.col({ gap: 8, key: `section-${title}` }, [
+      ui.text(title, { size: 13, weight: "semibold", color: "text-strong" }),
+      ui.settingsList({}, rows),
+    ])
+
+  ctx.AddSettingsPage({
+    id: "settings",
+    title: t("settings.title"),
+    description: t("settings.description"),
+    icon: "settings-gear",
+    entries: [
+      { id: "retention", page: "settings", title: t("settings.retention"), description: t("settings.retention.description"), keywords: "cache retention days history keep sidebar" },
+      { id: "merge-method", page: "settings", title: t("settings.mergeMethod"), description: t("settings.mergeMethod.description"), keywords: "merge method squash rebase merge-commit how" },
+      { id: "delete-branch", page: "settings", title: t("settings.deleteBranch"), description: t("settings.deleteBranch.description"), keywords: "merge delete branch tree worktree cleanup" },
+      { id: "skip-hooks-on-branch-delete", page: "settings", title: t("settings.skipHooksOnBranchDelete"), description: t("settings.skipHooksOnBranchDelete.description"), keywords: "git hooks pre-push verify no-verify hk delete branch" },
+      { id: "fast-forward-base", page: "settings", title: t("settings.fastForwardBase"), description: t("settings.fastForwardBase.description"), keywords: "merge fast-forward base checkout clean" },
+      { id: "wait-for-all-status-checks", page: "settings", title: t("settings.waitForAllStatusChecks"), description: t("settings.waitForAllStatusChecks.description"), keywords: "merge checks status ci ready" },
+      { id: "require-approval", page: "settings", title: t("settings.requireApproval"), description: t("settings.requireApproval.description"), keywords: "merge review approval approve changes requested comment reaction" },
+      { id: "require-resolved-threads", page: "settings", title: t("settings.requireResolvedThreads"), description: t("settings.requireResolvedThreads.description"), keywords: "merge review unresolved threads conversations resolve outdated" },
+      { id: "decision-models-enabled", page: "settings", title: t("settings.decisionModelsEnabled"), description: t("settings.decisionModelsEnabled.description"), keywords: "decision model judge filter candidate heuristic semantic" },
+      { id: "candidate-provider-id", page: "settings", title: t("settings.candidateProviderID"), description: t("settings.candidateProviderID.description"), keywords: "decision model provider openai openrouter console google judge" },
+      { id: "candidate-model", page: "settings", title: t("settings.candidateModel"), description: t("settings.candidateModel.description"), keywords: "decision model id pinned jev luna gemini validate" },
+    ],
+    render: (view) =>
+      view.Memo(
+        "muninn-settings",
+        `${stores.settings.Version()}:${settingsUiVersion}:${customForced}:${retentionEditor.Version()}:${customProviderEditor.Version()}:${modelEditor.Version()}`,
+        () => ui.col({ w: "full", maxW: 760, gap: 22, py: 6 }, [
+          ui.col({ gap: 2, key: "settings-head" }, [
+            ui.text(t("settings.title"), { size: 20, weight: "semibold", color: "text-strong" }),
+            ui.text(t("settings.description"), { size: 12.5, color: "text-weak", wrap: true }),
+          ]),
+          settingsSection(t("settings.section.caching"), [
+            ui.settingsRow(
+              { key: "retention", id: "retention", title: t("settings.retention"), description: t("settings.retention.description") },
+              ui.row({ align: "center", gap: 6, key: "retention-control" }, [
+                ui.field({ key: "retention-days", editor: retentionEditor, label: t("settings.retention"), w: 84 }),
+                ui.text(t("settings.retention.days"), { size: 11, color: "text-weaker" }),
+              ]),
+            ),
+            switchRow("debug", "settings.debug", stores.settings.Get().debugMode, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.debugMode = checked
+              }),
+            ),
+          ]),
+          settingsSection(t("settings.section.merging"), [
+            ui.settingsRow(
+              { key: "merge-method", id: "merge-method", title: t("settings.mergeMethod"), description: t("settings.mergeMethod.description") },
+              ui.select({
+                label: t("settings.mergeMethod"),
+                value: stores.settings.Get().mergeMethod,
+                options: [
+                  { value: "squash", label: "squash" },
+                  { value: "merge", label: "merge commit" },
+                  { value: "rebase", label: "rebase" },
+                ],
+                onChange: (event: UiEvent) => {
+                  const value = event.value
+                  if (value === "squash" || value === "merge" || value === "rebase")
+                    updateStore(stores.settings, (draft) => {
+                      draft.mergeMethod = value
+                    })
+                },
+              }),
+            ),
+            switchRow("delete-branch", "settings.deleteBranch", stores.settings.Get().deleteBranch, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.deleteBranch = checked
+              }),
+            ),
+            switchRow("skip-hooks-on-branch-delete", "settings.skipHooksOnBranchDelete", stores.settings.Get().skipHooksOnBranchDelete !== false, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.skipHooksOnBranchDelete = checked
+              }),
+            ),
+            switchRow("fast-forward-base", "settings.fastForwardBase", stores.settings.Get().fastForwardBase === true, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.fastForwardBase = checked
+              }),
+            ),
+            switchRow("wait-for-all-status-checks", "settings.waitForAllStatusChecks", stores.settings.Get().waitForAllStatusChecks !== false, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.waitForAllStatusChecks = checked
+              }),
+            ),
+            switchRow("require-approval", "settings.requireApproval", stores.settings.Get().requireApproval === true, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.requireApproval = checked
+              }),
+            ),
+            switchRow("require-resolved-threads", "settings.requireResolvedThreads", stores.settings.Get().requireResolvedThreads === true, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.requireResolvedThreads = checked
+              }),
+            ),
+          ]),
+          settingsSection(t("settings.section.decisionModels"), [
+            switchRow("decision-models-enabled", "settings.decisionModelsEnabled", stores.settings.Get().decisionModelsEnabled === true, (checked) =>
+              updateStore(stores.settings, (draft) => {
+                draft.decisionModelsEnabled = checked
+              }),
+            ),
+            ui.settingsRow(
+              { key: "candidate-provider-id", id: "candidate-provider-id", title: t("settings.candidateProviderID"), description: t("settings.candidateProviderID.description") },
+              ui.col({ align: "end", gap: 4 }, [
+                ui.select({
+                  label: t("settings.candidateProviderID"),
+                  options: picker().options,
+                  value: selectedProviderID(),
+                  onChange: (event: UiEvent) => {
+                    const value = event.value ?? ""
+                    if (value === CUSTOM_PROVIDER) {
+                      customForced = true
+                      changed.Fire()
+                      return
+                    }
+                    cancelLater(customCommit)
                     customCommit = undefined
                     const knownIds = picker()
-                      .options.filter((o) => o.value !== CUSTOM_PROVIDER)
-                      .map((o) => o.value)
+                      .options.filter((option) => option.value !== CUSTOM_PROVIDER)
+                      .map((option) => option.value)
                     const applied = resolveCustomCommit(value, knownIds)
                     committedCustom = applied.store ?? ""
-                    setCustomDraft(applied.store ?? "")
-                    setCustomForced(applied.forced)
-                    ctx.stores.settings.update((draft) => { draft.candidateProviderID = applied.store })
-                  }, 500)
-                }}
-              />
-            </Show>
-          </div>
-        </ui.SettingsRow>
-        <ui.SettingsRow
-          id="candidate-model"
-          title={ctx.t("settings.candidateModel")}
-          description={ctx.t("settings.candidateModel.description")}
-        >
-          <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "align-items": "flex-end" }}>
-            <ui.TextInput
-              value={modelDraft()}
-              label={ctx.t("settings.candidateModel")}
-              placeholder={defaultModelForProvider(validatedProviderID()) ?? ""}
-              invalid={modelCheck().status === "invalid"}
-              onInput={(value) => {
-                setModelDraft(value)
-                clearTimeout(modelCommit)
-                modelCommit = setTimeout(() => {
-                  modelCommit = undefined
-                  const v = value.trim()
-                  committedModel = v
-                  ctx.stores.settings.update((draft) => { draft.candidateModel = v || undefined })
-                }, 500)
-              }}
-            />
-            {modelCheck().status !== "default" && (
-              <span
-                class="mn-note"
-                style={{ padding: "0 4px" }}
-                data-warn={modelCheck().status === "invalid" || modelCheck().status === "unverified" ? "" : undefined}
-              >
-                {modelStatusLine()}
-              </span>
-            )}
-          </div>
-        </ui.SettingsRow>
-      </ui.SettingsSection>
-    </ui.SettingsLayout>
-  )
+                    customProviderEditor.SetText(applied.store ?? "")
+                    customForced = applied.forced
+                    updateStore(stores.settings, (draft) => {
+                      draft.candidateProviderID = applied.store
+                    })
+                  },
+                }),
+                ...(providersState.loading ? [ui.text("Checking connected providers…", { size: 10.5, color: "text-weaker" })] : []),
+                ...(!providersState.loading && !providersState.ok
+                  ? [ui.text("Couldn't reach connected providers; showing known providers.", { size: 10.5, color: "status-warning" })]
+                  : []),
+                ...(showCustomInput()
+                  ? [ui.field({ key: "candidate-provider-custom", editor: customProviderEditor, label: t("settings.candidateProviderID"), w: 220 })]
+                  : []),
+              ]),
+            ),
+            ui.settingsRow(
+              { key: "candidate-model", id: "candidate-model", title: t("settings.candidateModel"), description: t("settings.candidateModel.description") },
+              ui.col({ align: "end", gap: 4 }, [
+                ui.field({
+                  key: "candidate-model",
+                  editor: modelEditor,
+                  label: t("settings.candidateModel"),
+                  placeholder: defaultModelForProvider(validatedProviderID()) ?? "",
+                  invalid: modelCheckState.status === "invalid",
+                  w: 260,
+                }),
+                ...(modelCheckState.status !== "default"
+                  ? [
+                      ui.text(modelStatusLine(), {
+                        size: 10.5,
+                        color: modelCheckState.status === "invalid" || modelCheckState.status === "unverified" ? "status-warning" : "text-weaker",
+                        px: 4,
+                      }),
+                    ]
+                  : []),
+              ]),
+            ),
+          ]),
+        ]),
+      ),
+  })
+
+  // ── Wiring: session routing, transcript fetches, settings reactions ──────
+  const Popover = ctx.GetService<{ Close(): void }>("Popover")
+  const PopoverClose = (): void => Popover.Close()
+
+  const judgeScope = (): string => `${decisionModelsEnabled()}|${candidateProviderID()}|${candidateModel()}`
+  let lastJudgeScope = judgeScope()
+  let lastArmPolicyJson = JSON.stringify(armPolicy())
+  stores.settings.Changed.Connect(() => {
+    const scope = judgeScope()
+    if (scope !== lastJudgeScope) {
+      lastJudgeScope = scope
+      setVerdicts(undefined)
+      // Immediate rechain on heuristic refs (verdicts cleared) so the panel
+      // reflects the switch now; messageEffect schedules the debounced
+      // re-judgment behind it, mirroring the old reactive effect.
+      void ensureExtracted()
+        .then(() => ensureCreateScan())
+        .then(() => {
+          if (judgeScope() === scope) {
+            rechain()
+            changed.Fire()
+          }
+        })
+        .catch((error: unknown) => console.warn("[muninn] settings rechain failed", error))
+      void messageEffect().catch((error: unknown) => console.warn("[muninn] message pipeline failed", error))
+    }
+    const armJson = JSON.stringify(armPolicy())
+    if (armJson !== lastArmPolicyJson) {
+      lastArmPolicyJson = armJson
+      armPolicyEffect()
+    }
+    syncSettingsEditors()
+    runModelCheck()
+    changed.Fire()
+  })
+  armPolicyEffect()
+
+  let lastSessionKey = "\u0000"
+  let lastMessagesVersion = -1
+  let fetchInFlight = ""
+  let fetchDebounceTimer: TaskHandle | undefined
+  let fetchRetryTimer: TaskHandle | undefined
+  let fetchRetry = initialFetchRetryState()
+  type FetchOutcome = "ok" | "stale" | "failed"
+  const fetchMessages = async (sessionID: string): Promise<FetchOutcome> => {
+    if (fetchInFlight === sessionID) return "stale"
+    fetchInFlight = sessionID
+    try {
+      const messages = await client.sessionMessages(sessionID)
+      if (disposed) return "stale"
+      if (session()?.id !== sessionID) return "stale"
+      projectedFor = sessionID
+      projectedMessages = messages
+      changed.Fire()
+      void messageEffect().catch((error: unknown) => console.warn("[muninn] message pipeline failed", error))
+      return "ok"
+    } catch {
+      // A failed transcript read leaves the previous projection (if any).
+      // lastMessagesVersion only advances on success (below), so the retry
+      // path re-attempts the same version instead of stranding it.
+      return session()?.id === sessionID ? "failed" : "stale"
+    } finally {
+      if (fetchInFlight === sessionID) fetchInFlight = ""
+    }
+  }
+  const maybeFetchMessages = (): void => {
+    const current = Sessions.Routed()
+    if (!current) return
+    const version = current.messagesVersion ?? current.version ?? -1
+    if (current.id === fetchInFlight) return
+    if (current.id === projectedFor && version === lastMessagesVersion) return
+    // Backoff gate (pure helper, table-tested): the exact version that just
+    // failed obeys the retry timer/cap even under repeated session events;
+    // a NEWER version (or a different session) is a fresh attempt.
+    if (fetchBlocked(fetchRetry, current.id, version, fetchRetryTimer !== undefined)) return
+    // Debounce: streaming turns bump messagesVersion constantly; one fetch
+    // per quiet window re-reads the routed session when it fires.
+    if (fetchDebounceTimer) return
+    fetchDebounceTimer = later(() => {
+      fetchDebounceTimer = undefined
+      if (disposed) return
+      const live = Sessions.Routed()
+      if (!live) return
+      const liveVersion = live.messagesVersion ?? live.version ?? -1
+      if (live.id === projectedFor && liveVersion === lastMessagesVersion) return
+      void fetchMessages(live.id).then((outcome) => {
+        if (disposed) return
+        if (outcome === "stale") return
+        if (outcome === "failed") {
+          const recorded = recordFetchFailure(fetchRetry, live.id, liveVersion)
+          fetchRetry = recorded.state
+          if (!recorded.schedule) return
+          // Bounded retry on its own timer. Cancel-before-assign: an
+          // event-driven attempt may have failed while a retry was pending.
+          cancelLater(fetchRetryTimer)
+          fetchRetryTimer = later(() => {
+            fetchRetryTimer = undefined
+            if (!disposed) maybeFetchMessages()
+          }, 5_000)
+          // A version that advanced mid-flight takes the fresh path now
+          // (the gate above suppresses the just-failed version itself).
+          maybeFetchMessages()
+          return
+        }
+        fetchRetry = initialFetchRetryState()
+        cancelLater(fetchRetryTimer)
+        fetchRetryTimer = undefined
+        if (Sessions.Routed()?.id === live.id) lastMessagesVersion = liveVersion
+        // messagesVersion may have advanced while this fetch was in flight:
+        // re-check immediately instead of dropping the newer transcript
+        // until some later unrelated session event.
+        maybeFetchMessages()
+      })
+    }, 300)
+  }
+  onCleanup(() => {
+    cancelLater(fetchDebounceTimer)
+    cancelLater(fetchRetryTimer)
+  })
+  const onRoutedChanged = (): void => {
+    const key = createdKeyFor()
+    if (key !== lastSessionKey) {
+      lastSessionKey = key
+      projectedFor = ""
+      projectedMessages = []
+      lastMessagesVersion = -1
+      fetchRetry = initialFetchRetryState()
+      cancelLater(fetchDebounceTimer)
+      fetchDebounceTimer = undefined
+      cancelLater(fetchRetryTimer)
+      fetchRetryTimer = undefined
+      onSessionKeyChanged()
+    }
+    changed.Fire()
+    maybeFetchMessages()
+  }
+  Sessions.RoutedChanged.Connect(() => onRoutedChanged())
+  Sessions.Changed.Connect(() => {
+    maybeFetchMessages()
+  })
+  Server.OnEvent("session.").Connect(() => maybeFetchMessages())
+  onRoutedChanged()
 }
+
+export default plugin.defineWindow(setup)

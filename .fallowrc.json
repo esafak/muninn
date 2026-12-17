@@ -1,4 +1,6 @@
 {
   "$schema": "https://raw.githubusercontent.com/fallow-rs/fallow/v3.58.0/schema.json",
-  "entry": ["src/gui.tsx"]
+  "entry": ["src/gui-psy/window.ts"],
+  "ignorePatterns": ["gui/init.js"],
+  "ignoreDependencies": ["@opencode/ui"]
 }

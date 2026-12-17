@@ -1,5 +1,10 @@
-import type { IconName, ComposerPillTone } from "@opencode/plugin/gui"
 import type { MergeDisplayState, MergeState, PullState } from "../model"
+
+/** Host icon name (a builtin app icon, or a plugin `icons/*.svg` file name). */
+export type IconName = string
+
+/** Pill tone accepted by the host's composer-pill contribution. */
+export type ComposerPillTone = "success" | "warning" | "danger" | "accent"
 
 type MergeGlyphDisplay = {
   state: MergeDisplayState

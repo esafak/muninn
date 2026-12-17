@@ -100,7 +100,7 @@ a hydration failure. It can be:
 
 ## 4. Reading the debug footer
 
-Built by `debugLine` in src/gui/window.tsx:
+Built by `debugLine` in src/gui-psy/window.ts:
 
 ```
 mn gui <sha+time> · srv <sha> · gate ✓ <sessionID> · chains N · eligible N
