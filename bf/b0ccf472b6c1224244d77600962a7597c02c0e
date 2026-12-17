@@ -1,0 +1,21 @@
+src/gui/hydration-policy.test.ts
+  s_35f003a8d5e402::t_1222609be232ef 19,491-508
+src/gui/hydration-policy.ts
+  s_35f003a8d5e402::t_f849001ca9f08b 65-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "bfb0ccf472b6c1224244d77600962a7597c02c0e",
+  "prompts": {},
+  "sessions": {
+    "s_35f003a8d5e402": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7db70349ffeR5Y5r8poDdtdfb",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
