@@ -27,7 +27,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { coordinateMerge } from "./merge-coordinator"
 import { createTelemetry, setTelemetry, telemetrySnapshot, withTelemetry, type OperationTrace } from "./telemetry"
-import { createArmedScheduler } from "./armed-scheduler"
+import { acquireSharedScheduler, createArmedScheduler } from "./armed-scheduler"
 import { disarmArm, hasPolicy, mergeRequiredRuns, readArms, readLandedArms, readPolicy, readPolicyState, withPolicyLock, writeArm, writePolicyLocked } from "./armed-store"
 
 const exec = promisify(execFile)
@@ -1260,8 +1260,11 @@ export default Plugin.define({
     // keys and reads no key options or key env vars. Hard transition.
     const judgeCache = createCandidateCache()
     setTelemetry(telemetry)
-    const scheduler = createArmedScheduler(ctx, github, () => github.auth(ctx))
-    scheduler.start()
+    // One process-wide scheduler across every location instance: setup()
+    // runs per directory, and an unguarded scheduler per instance would
+    // multiply the same arm loops over shared storage. The cleanup below
+    // releases this instance's reference; the last one stops it.
+    const scheduler = acquireSharedScheduler(() => createArmedScheduler(ctx, github, () => github.auth(ctx)))
 
     const handlers: MuninnHandlers = {
       repo: async (input) => traced(input.trace, "repo", async () => {

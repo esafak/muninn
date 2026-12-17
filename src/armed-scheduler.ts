@@ -34,6 +34,17 @@ import { withTelemetry } from "./telemetry"
 
 const TICK_MS = 30_000
 const MIN_BACKOFF_MS = 5_000
+/** Cap for the per-arm full-check backoff below: an arm whose head and
+ * not-ready verdict are unchanged re-runs the expensive discover+evidence
+ * fan-out at most every 5 minutes instead of every 30s tick. */
+const FULL_CHECK_MAX_MS = 300_000
+
+/** Delay before the next full evidence check after `strikes` consecutive
+ * not-ready/incomplete verdicts at the same head: 30s doubling to the cap.
+ * Pure so the curve is pinned by tests; the per-arm strike count lives in
+ * the scheduler closure. */
+export const fullCheckBackoffMs = (strikes: number): number =>
+  Math.min(FULL_CHECK_MAX_MS, TICK_MS * 2 ** Math.max(0, strikes - 1))
 /** An arm that would merge a stack without consent can only proceed after a
  * manual, scope-confirmed merge changes the stack — retrying the full
  * evidence path every tick would just burn quota. */
@@ -68,6 +79,17 @@ export const createArmedScheduler = (
   let timer: ReturnType<typeof setTimeout> | undefined
   let running = false
   const deferredUntil = new Map<string, number>()
+  /** Consecutive not-ready/incomplete full checks per arm at one head.
+   * Drives the capped backoff between expensive discover+evidence passes;
+   * a head change resets the count (the next non-deferred tick's fresh probe sees the push),
+   * and settlement/disarm prunes the entry with the deferrals below. */
+  const fullCheckStrikes = new Map<string, { headSha: string; strikes: number }>()
+  const nextFullCheckDelay = (dkey: string, headSha: string): number => {
+    const previous = fullCheckStrikes.get(dkey)
+    const strikes = previous?.headSha === headSha ? previous.strikes + 1 : 1
+    fullCheckStrikes.set(dkey, { headSha, strikes })
+    return fullCheckBackoffMs(strikes)
+  }
   /** Arms with a background result poll in flight: ticks skip them until
    * the poll settles, so one accepted merge is never submitted twice. */
   const pollingKeys = new Set<string>()
@@ -157,6 +179,8 @@ export const createArmedScheduler = (
         const activeDeferKeys = new Set(arms.map((arm) => `${keyOf(arm)}@${arm.armID}`))
         for (const deferKey of deferredUntil.keys())
           if (!activeDeferKeys.has(deferKey)) deferredUntil.delete(deferKey)
+        for (const strikeKey of fullCheckStrikes.keys())
+          if (!activeDeferKeys.has(strikeKey)) fullCheckStrikes.delete(strikeKey)
         // No durable policy means no authorized gate: fail closed until the
         // GUI or an arm RPC commits one.
         if (!await hasPolicy(ctx).catch(() => false)) return
@@ -252,7 +276,7 @@ export const createArmedScheduler = (
               continue
             }
             if (!found.complete) {
-              deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+              deferredUntil.set(dkey, Date.now() + nextFullCheckDelay(dkey, head))
               continue
             }
             const committed = await commitArmRequirements(ctx, arm.repo, arm.number, arm.armID, head, found.runIds)
@@ -315,7 +339,7 @@ export const createArmedScheduler = (
             const latest = await discover(arm, head)
             if (latest.unavailable) return { merged: false, unavailable: latest.unavailable }
             if (!latest.complete) {
-              deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+              deferredUntil.set(dkey, Date.now() + nextFullCheckDelay(dkey, head))
               return { merged: false, message: "run discovery incomplete" }
             }
             if (latest.runIds.some((id) => !currentRequired.runIds.includes(id))) {
@@ -379,10 +403,11 @@ export const createArmedScheduler = (
             // Claimable only by the dispatch that submitted it; a resumed
             // request from any other attempt is only observed.
             const mine = result.external !== true && result.attemptId === dispatchAttemptId
+            fullCheckStrikes.delete(dkey)
             launchPoll(arm, head, result.uuid, mine)
             continue
           }
-          deferredUntil.set(dkey, Date.now() + Math.max(MIN_BACKOFF_MS, TICK_MS))
+          deferredUntil.set(dkey, Date.now() + nextFullCheckDelay(dkey, head))
           } catch (error) {
             // One broken arm (network blip, storage error) must not starve the
             // others or reject the timer-owned promise.
@@ -404,5 +429,50 @@ export const createArmedScheduler = (
       timer = undefined
     },
     tick,
+  }
+}
+
+/** Process-wide shared scheduler slot. The host calls `setup()` once per
+ * location (directory), so a plain module variable would still multiply
+ * schedulers whenever the host loads isolated module copies; `Symbol.for`
+ * on `globalThis` survives that. The first acquirer's factory wins — its
+ * captured ctx keeps serving storage/auth while any instance lives. That
+ * pinning assumes the first instance's storage/integration facades remain
+ * callable after it unloads (cleanup here only unregisters RPC and stops
+ * per-instance work; nothing disposes those services). The SDK documents
+ * no explicit post-cleanup lifetime guarantee for a Context, so this is a
+ * stated assumption, not a proven host contract. */
+interface SharedSchedulerSlot {
+  current?: { scheduler: ArmedScheduler; refs: number }
+}
+const SHARED_SCHEDULER_KEY = Symbol.for("muninn.armedScheduler")
+const sharedSchedulerSlot = (): SharedSchedulerSlot => {
+  const host = globalThis as unknown as Record<symbol, SharedSchedulerSlot | undefined>
+  return host[SHARED_SCHEDULER_KEY] ??= {}
+}
+
+/** Acquire the one process-wide armed scheduler, creating and starting it
+ * on first use. Each `setup()` acquires once and releases via the returned
+ * handle's `stop()` (the existing setup-cleanup call); the underlying
+ * scheduler stops only when the last instance releases. Without this,
+ * every location instance runs its own 30s arm loop over the same shared
+ * arm storage, multiplying the discover+evidence fan-out per arm. */
+export const acquireSharedScheduler = (create: () => ArmedScheduler): { stop: () => void } => {
+  const slot = sharedSchedulerSlot()
+  slot.current ??= { scheduler: create(), refs: 0 }
+  const current = slot.current
+  if (current.refs === 0) current.scheduler.start()
+  current.refs++
+  let released = false
+  return {
+    stop: () => {
+      if (released) return
+      released = true
+      current.refs--
+      if (current.refs <= 0) {
+        current.scheduler.stop()
+        if (slot.current === current) slot.current = undefined
+      }
+    },
   }
 }
