@@ -93,14 +93,21 @@ export const decodeStatusPage = <T>(response: unknown, field?: string): readonly
   return Array.isArray(rows) ? rows as T[] : undefined
 }
 
-export const collectStatusPages = async <T>(fetchPage: (page: number) => Promise<readonly T[] | undefined>): Promise<T[] | undefined> => {
+/** Hard page bound: a truncated read is `undefined` (fail-closed for merge
+ * evidence), never a silently partial snapshot. 5 pages × 100 rows is a
+ * deliberate budget bound — commits with more contexts/check-runs (matrix CI)
+ * read as unavailable and are reported distinctly by `loadPages`. */
+export const STATUS_MAX_PAGES = 5
+
+export const collectStatusPages = async <T>(fetchPage: (page: number) => Promise<readonly T[] | undefined>, maxPages: number = STATUS_MAX_PAGES): Promise<T[] | undefined> => {
   const all: T[] = []
-  for (let page = 1; ; page++) {
+  for (let page = 1; page <= maxPages; page++) {
     const rows = await fetchPage(page)
     if (!rows) return undefined
     all.push(...rows)
     if (!statusPageHasMore(rows.length)) return all
   }
+  return undefined
 }
 
 /** Only a forge that reports the PR clean may supersede a queued duplicate.
