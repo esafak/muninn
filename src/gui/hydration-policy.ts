@@ -62,6 +62,30 @@ export const DISCOVERY_RETRY_MS = 5 * 60_000
 /** Transcript generations a ledger key may go unseen before it is pruned. */
 export const DISCOVERY_ABSENT_PRUNE_GENS = 3
 
+/** Footer wording for a forge quota cooldown. The two reasons mean different
+ * things and must not be conflated: primary is the hourly request wallet
+ * running empty (resume at the window reset, up to an hour away); secondary
+ * is a burst/abuse penalty (resume after the Retry-After/backoff deadline,
+ * usually a minute or two). `retryAfter` is the absolute epoch-ms deadline
+ * the provider armed; a deadline already past reads as an imminent probe. */
+export const quotaUnavailableMessage = (
+  unavailable: { reason: "primary" | "secondary"; retryAfter: number },
+  subject: string,
+  now: number = Date.now(),
+): string => {
+  const waitSeconds = Math.max(0, Math.ceil((unavailable.retryAfter - now) / 1_000))
+  const wait = waitSeconds === 0
+    ? "shortly"
+    : waitSeconds < 90
+      ? `in ${waitSeconds}s`
+      : waitSeconds < 3_600
+        ? `in ~${Math.ceil(waitSeconds / 60)}m`
+        : `in ~${Math.ceil(waitSeconds / 3_600)}h`
+  if (unavailable.reason === "secondary")
+    return `Forge secondary rate limit; ${subject} will resume ${wait}.`
+  return `Forge quota exhausted (primary); ${subject} will resume ${wait === "shortly" ? "after the reset" : wait}.`
+}
+
 export interface DiscoveryEntry {
   lastSeenGen: number
   hydratedAt?: number

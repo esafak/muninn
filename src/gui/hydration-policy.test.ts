@@ -16,6 +16,7 @@ import {
   ledgerKeyFor,
   partitionRefs,
   pollInterval,
+  quotaUnavailableMessage,
   POLL_FAST_MS,
   POLL_FAST_MAX_AGE_MS,
   POLL_NORMAL_MS,
@@ -486,6 +487,24 @@ describe("pollInterval", () => {
     expect(pollInterval([], NOW)).toBe(POLL_NORMAL_MS)
   })
 });
+
+describe("quotaUnavailableMessage", () => {
+  const NOW = 1_000_000_000_000
+  test("primary names the exhausted hourly quota and the reset wait", () => {
+    expect(quotaUnavailableMessage({ reason: "primary", retryAfter: NOW + 42 * 60_000 }, "hydration", NOW))
+      .toBe("Forge quota exhausted (primary); hydration will resume in ~42m.")
+    expect(quotaUnavailableMessage({ reason: "primary", retryAfter: NOW - 1_000 }, "branch runs", NOW))
+      .toBe("Forge quota exhausted (primary); branch runs will resume after the reset.")
+  })
+  test("secondary names the burst penalty and its (short) deadline", () => {
+    expect(quotaUnavailableMessage({ reason: "secondary", retryAfter: NOW + 60_000 }, "hydration", NOW))
+      .toBe("Forge secondary rate limit; hydration will resume in 60s.")
+    expect(quotaUnavailableMessage({ reason: "secondary", retryAfter: NOW + 120_000 }, "hydration", NOW))
+      .toBe("Forge secondary rate limit; hydration will resume in ~2m.")
+    expect(quotaUnavailableMessage({ reason: "secondary", retryAfter: NOW }, "hydration", NOW))
+      .toBe("Forge secondary rate limit; hydration will resume shortly.")
+  })
+})
 
 describe("planDiscovery duplicate keys", () => {
   test("later transcript occurrence wins, matching the server collapse", () => {
