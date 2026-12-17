@@ -1,0 +1,119 @@
+gui/icons/mn-issue.svg
+  s_96430ff40e80ab::t_539239ca1ccf6f 1
+gui/icons/mn-queued.svg
+  s_96430ff40e80ab::t_ef1d8459c9512c 1
+package.json
+  s_96430ff40e80ab::t_5aa44aa39a3010 10,12-15,17-18,23,30
+src/gui-psy/client.ts
+  s_96430ff40e80ab::t_42d5bdedaede99 1-176
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_83a15ee8dffc05 12-13,20-147
+gui/icons/mn-pull-conflict.svg
+  s_96430ff40e80ab::t_796144454bc7bf 1
+src/gui-psy/history.ts
+  s_96430ff40e80ab::t_1322f623b933a0 1-8,11-15,17,21,31-32,38-59,65-98,100-105,107-195,197-244,246-280,283-295,298-307,309-324,326-402,404-437,439-441,443-449,451-465,467-488,490
+.fallowrc.json
+  s_96430ff40e80ab::t_7b83bd80b9912a 3-5
+gui/icons/mn-pin.svg
+  s_96430ff40e80ab::t_bd44d0eeba4ad4 1
+gui/icons/mn-pin-solid.svg
+  s_96430ff40e80ab::t_65a7f2aaff782a 1
+gui/icons/mn-cancelled.svg
+  s_96430ff40e80ab::t_89b87ef9a3e4d2 1
+gui/icons/mn-merge.svg
+  s_96430ff40e80ab::t_2e05443d8a2158 1
+gui/icons/mn-review-changes.svg
+  s_96430ff40e80ab::t_5e370884ebff93 1
+src/gui-psy/host.ts
+  s_96430ff40e80ab::t_7585a2bc56aea6 1-366
+gui/icons/mn-unknown.svg
+  s_96430ff40e80ab::t_9c8ab056c10b46 1
+gui/locales/en.json
+  s_96430ff40e80ab::t_39c1eb3984a228 1-69
+bun.lock
+  s_96430ff40e80ab::t_ed6b7dd4d876f2 8,20,110,112,114,116,118,120,268,302,306,308,356,442,500,512
+gui/icons/mn-blocker.svg
+  s_96430ff40e80ab::t_c29378f3379ebe 1
+src/extract.ts
+  s_96430ff40e80ab::t_fff6168b64d7cd 15,292-304,306-309,311,313,316-319,321-330,343-376,380,382,387,389-393,399-401,551
+.agents/skills/session-debug/SKILL.md
+  s_96430ff40e80ab::t_03f8895890ea36 103
+src/gui-psy/stores.test.ts
+  s_96430ff40e80ab::t_c06cf2aff1510e 2-5,7-9,12-19,23-39,41-47,50-65,69-72
+src/candidates/created.ts
+  s_96430ff40e80ab::t_03e84f58f88379 80-119,126-144,146-147,152-156,242-304,311-316,318-332,337-341
+gui/icons/mn-merged.svg
+  s_96430ff40e80ab::t_6d330d77bf057b 1
+gui/icons/mn-cross.svg
+  s_96430ff40e80ab::t_7eb2c1c4599f69 1
+gui/init.js
+  s_f23c333fc587d6::t_3f4ddd8d09efb4 1-6997
+src/gui-psy/client.test.ts
+  s_96430ff40e80ab::t_83b4914841babd 1-39
+src/gui-psy/stores.ts
+  s_96430ff40e80ab::t_a1e6b81e3657b2 1-172
+gui/icons/mn-pull.svg
+  s_96430ff40e80ab::t_4c380119463bf6 1
+gui/icons/mn-mark.svg
+  s_96430ff40e80ab::t_7beb1dd237ef84 1
+gui/icons/mn-check.svg
+  s_96430ff40e80ab::t_6fb52cbb0d7017 1
+script/build-gui.ts
+  s_96430ff40e80ab::t_7937d2fc3ea663 1-7,18-65
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_7ff02a83e16858 1-11,35-36,44,49,51,53-83,85-87,89,95-151,153,155,158,160,162,167,174,183-196,198-199,201,204-214,219,222-223,231-235,242-254,268,296,327,337,347,368,376,474,489-490,498,505-514,520-521,527,586,603,687,692,699,704,717,719,724-734,737,742,745,749-807,819-849,853,876,904-908,910-919,928,966,1003,1018,1025,1043,1061,1077,1087,1096,1171,1218,1221,1241-1242,1252,1258,1264,1283-1289,1342,1387,1483,1485,1516,1532,1537-1539,1542,1569,1594,1604-1612,1637,1673,1680,1683-1686,1697,1708,1714-1715,1729,1742-1743,1774-1775,1790-1792,1824-1825,1834,1840,1844,1952,1967,1973-2021,2025,2042,2063,2102,2114,2160,2164,2408,2431,2482,2484-2485,2517-2519,2536-2537,2542,2544-2546,2563,2602,2609,2612,2630,2696,2744-2745,2756-2757,2765-2766,2827,2831,2833-2835,2846,2911,2916,2918-2919,2927,2942,2978,2990,2993,2999,3045,3048-3049,3055,3074-3075,3092,3102,3106,3112,3129,3131,3163,3166,3173,3176,3185,3194,3237-3238,3242,3246,3314-3332,3335-3340,3343-3344,3351-3352,3356,3373,3375,3378,3382,3384,3388,3407,3427,3430,3432-3436,3468,3531,3623,3629,3726,3731,3734,3756,3774,3776,3824,3831-3832,3846,3872,3891,3893-3895,3921,3923,3926-3927,3932,3934-3936,3951,3961,3996,4020,4022,4024,4033,4050,4066,4069,4080,4082,4113,4123,4129,4147,4174,4291,4312,4320,4338-4407,4409-4433,4435-4461,4463-4477,4479,4482-4489,4491-4545,4547-4564,4567,4570,4573-4574,4576,4579-4582,4584,4588-4594,4597-4619,4621,4623-4649,4652-4672,4676,4678,4680,4683-4684,4690,4692-4694,4699,4706-4707,4711,4713-4719,4721-4724,4738,4753,4755-4830,4833-4986,4989-4990,4993-5177,5179-5180
+gui/icons/mn-copy.svg
+  s_96430ff40e80ab::t_2342573e1de042 1
+src/candidates/candidates.test.ts
+  s_96430ff40e80ab::t_3e64d431d38136 5,73-133
+src/gui-psy/marks.ts
+  s_96430ff40e80ab::t_023f2619e37bd5 2-5,12,14,21-24,27-28
+AGENTS.md
+  s_96430ff40e80ab::t_1a0521e0091112 13-15,20-21,26-28
+CONTRIBUTORS.md
+  s_96430ff40e80ab::t_1d8b059eec43ca 13-15,32-34,39-42,47
+gui/plugin.toml
+  s_96430ff40e80ab::t_fc5d5ee0daeb8c 1-31
+mise.toml
+  s_96430ff40e80ab::t_f1f808de0d3547 7-9
+script/watch-gui.ts
+  s_96430ff40e80ab::t_ffd72f5a31d5c5 1-21
+src/candidates/created.test.ts
+  s_96430ff40e80ab::t_9524afe305a14f 2,172-197
+src/gui-psy/fetch-retry.test.ts
+  s_96430ff40e80ab::t_575a7928f5cdfd 1-63
+src/gui-psy/fetch-retry.ts
+  s_96430ff40e80ab::t_8e85bdfad318c4 1-43
+src/gui/audit-title.ts
+  s_96430ff40e80ab::t_499dc6edccd87a 15-25
+src/gui/pill-status.ts
+  s_96430ff40e80ab::t_cc2afecfd36710 3-8
+src/gui/pill-view.ts
+  s_96430ff40e80ab::t_0eb70e1ee0b701 2
+tsconfig.json
+  s_96430ff40e80ab::t_86632fe0627ce4 16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a5947a0767064e5b8303ffc6d2200a5221426041",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    },
+    "s_f23c333fc587d6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7a8cce7dffesr4BVpMDJYI3Q7",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
