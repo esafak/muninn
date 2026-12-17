@@ -81,7 +81,7 @@ export const createArmedScheduler = (
   const deferredUntil = new Map<string, number>()
   /** Consecutive not-ready/incomplete full checks per arm at one head.
    * Drives the capped backoff between expensive discover+evidence passes;
-   * a head change resets the count (the probe sees pushes within a tick),
+   * a head change resets the count (the next non-deferred tick's fresh probe sees the push),
    * and settlement/disarm prunes the entry with the deferrals below. */
   const fullCheckStrikes = new Map<string, { headSha: string; strikes: number }>()
   const nextFullCheckDelay = (dkey: string, headSha: string): number => {
@@ -436,7 +436,12 @@ export const createArmedScheduler = (
  * location (directory), so a plain module variable would still multiply
  * schedulers whenever the host loads isolated module copies; `Symbol.for`
  * on `globalThis` survives that. The first acquirer's factory wins — its
- * captured ctx keeps serving storage/auth while any instance lives. */
+ * captured ctx keeps serving storage/auth while any instance lives. That
+ * pinning assumes the first instance's storage/integration facades remain
+ * callable after it unloads (cleanup here only unregisters RPC and stops
+ * per-instance work; nothing disposes those services). The SDK documents
+ * no explicit post-cleanup lifetime guarantee for a Context, so this is a
+ * stated assumption, not a proven host contract. */
 interface SharedSchedulerSlot {
   current?: { scheduler: ArmedScheduler; refs: number }
 }
