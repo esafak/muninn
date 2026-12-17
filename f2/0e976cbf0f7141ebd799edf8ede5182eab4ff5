@@ -1,0 +1,14 @@
+src/armed-scheduler.ts
+  h_ea91e2db23540f 84,439-444
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f20e976cbf0f7141ebd799edf8ede5182eab4ff5",
+  "prompts": {},
+  "humans": {
+    "h_ea91e2db23540f": {
+      "author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
