@@ -24,22 +24,50 @@ export const stripCode = (text: string): string =>
  * over a multi-hundred-KB text can outrun the CPU slice.
  */
 const stripFencePass = (text: string, marker: string): string => {
-  let out = ""
+  const parts: string[] = []
   let i = 0
   for (;;) {
     const open = text.indexOf(marker, i)
-    if (open === -1) return out + text.slice(i)
+    if (open === -1) {
+      parts.push(text.slice(i))
+      break
+    }
     const close = text.indexOf(marker, open + marker.length)
-    if (close === -1) return out + text.slice(i)
-    out += text.slice(i, open) + " "
+    if (close === -1) {
+      parts.push(text.slice(i))
+      break
+    }
+    parts.push(text.slice(i, open) + " ")
     i = close + marker.length
   }
+  return parts.join("")
+}
+
+/** Inline-span stripping for one line via linear backtick scans. */
+const stripInlineLine = (line: string): string => {
+  const parts: string[] = []
+  let i = 0
+  for (;;) {
+    const open = line.indexOf("`", i)
+    if (open === -1) {
+      parts.push(line.slice(i))
+      break
+    }
+    const close = line.indexOf("`", open + 1)
+    if (close === -1) {
+      parts.push(line.slice(i))
+      break
+    }
+    parts.push(line.slice(i, open) + " ")
+    i = close + 1
+  }
+  return parts.join("")
 }
 
 export const stripCodeChunked = (text: string): string =>
   stripFencePass(stripFencePass(text, "```"), "~~~")
     .split("\n")
-    .map((line) => line.replace(/`[^`\n]*`/g, " "))
+    .map(stripInlineLine)
     .join("\n")
 
 /**
@@ -448,7 +476,7 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
  * ambiguous. Quoted numbers (`"$p"`, `"5"`) never count; zero or several
  * remaining numbers reject the clause.
  */
-const scanCommandRefs = (
+export const scanCommandRefs = (
   text: string,
   repo?: RepoRef,
   lexicons: readonly Lexicon[] = [],

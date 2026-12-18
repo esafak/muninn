@@ -119,6 +119,35 @@ describe("heuristicExtractAsync matches heuristicExtract", () => {
     expect(actual.refs.map((r) => r.number)).toEqual([123])
   })
 
+  test("oversized command: explicit suppression spans clauses", async () => {
+    const filler = "x".repeat(950)
+    const buckets: Buckets = {
+      user: [],
+      commands: [`gh pr view https://github.com/other/repo/pull/55 --body "${filler}" && echo Issue #55`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs).toEqual([
+      { kind: "pr", number: 55, repo: { host: "github.com", owner: "other", repo: "repo" }, tier: "command" },
+    ])
+  })
+
+  test("token joined across a matched fence matches sync", async () => {
+    const buckets: Buckets = {
+      user: ["PR ```\ncode\n```4244 is real"],
+      commands: [],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(sync.refs.map((r) => r.number)).toEqual([4244])
+    expect(actual.refs).toEqual(sync.refs)
+  })
+
   test("empty buckets stay empty", async () => {
     const actual = await heuristicExtractAsync({ user: [], commands: [], prose: [], outputs: [] }, repo, [githubLexicon])
     expect(actual.refs).toEqual([])

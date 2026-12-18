@@ -9,7 +9,7 @@
  * guard stays: paying hydrate+LLM for 50 `gh run list` rows is never worth it.
  */
 
-import { collectScan, deliberateRefs, finishScan, LISTING_THRESHOLD, listedRunKeys, mergeDetailed, scanCommandDetailed, scanDetailed, splitTopLevel, stripCodeChunked } from "../extract"
+import { collectScan, deliberateRefs, finishScan, LISTING_THRESHOLD, listedRunKeys, mergeDetailed, scanCommandDetailed, scanCommandRefs, scanDetailed, splitTopLevel, stripCodeChunked } from "../extract"
 import type { Buckets, ScanCollected, TieredRef } from "../extract"
 import { refKey } from "../model"
 import type { Lexicon } from "../providers/lexicon"
@@ -48,97 +48,6 @@ const splitPieces = (text: string): string[] => {
 }
 
 type DetailedRef = ReturnType<typeof scanDetailed>[number]
-
-/** Inline-code stripping for one line segment via linear backtick scans. */
-const stripInlineChunked = (text: string): string => {
-  const parts: string[] = []
-  let i = 0
-  for (;;) {
-    const open = text.indexOf("`", i)
-    if (open === -1) {
-      parts.push(text.slice(i))
-      break
-    }
-    const close = text.indexOf("`", open + 1)
-    if (close === -1) {
-      parts.push(text.slice(i))
-      break
-    }
-    parts.push(text.slice(i, open) + " ")
-    i = close + 1
-  }
-  return parts.join("")
-}
-
-/**
- * One line through fence stripping with carried state: fence spans (```
- * or ~~~, whichever opened) are blanked across lines; newlines inside a
- * fence stay as blank lines instead of collapsing to one space as the
- * regex pass does — refs are line-local, so results match where it counts.
- */
-const stripLineChunked = (line: string, state: { fence: string | null }): string => {
-  const parts: string[] = []
-  let rest = line
-  while (rest.length > 0) {
-    if (state.fence) {
-      const idx = rest.indexOf(state.fence)
-      if (idx === -1) {
-        rest = ""
-        break
-      }
-      parts.push(" ")
-      rest = rest.slice(idx + state.fence.length)
-      state.fence = null
-      continue
-    }
-    const bt = rest.indexOf("```")
-    const til = rest.indexOf("~~~")
-    const open = bt === -1 ? til : til === -1 ? bt : Math.min(bt, til)
-    if (open === -1) {
-      parts.push(stripInlineChunked(rest))
-      rest = ""
-      break
-    }
-    const marker = rest.startsWith("```", open) ? "```" : "~~~"
-    parts.push(stripInlineChunked(rest.slice(0, open)) + " ")
-    rest = rest.slice(open + marker.length)
-    state.fence = marker
-  }
-  return parts.join("")
-}
-
-/**
- * Streams a text through fence stripping in ≤CHUNK pieces without ever
- * materializing a regex pass over the whole text: lines are processed one
- * at a time (each a linear indexOf scan), accumulated into pieces, and
- * each piece is handed off (and may yield) before the next line is read.
- */
-const eachStrippedPiece = async (text: string, onPiece: (piece: string) => Promise<void>): Promise<void> => {
-  const state: { fence: string | null } = { fence: null }
-  let piece = ""
-  const flush = async (): Promise<void> => {
-    if (!piece) return
-    const ready = piece
-    piece = ""
-    await onPiece(ready)
-  }
-  let start = 0
-  while (start <= text.length) {
-    const nl = text.indexOf("\n", start)
-    const rawLine = nl >= 0 ? text.slice(start, nl) : text.slice(start)
-    const stripped = stripLineChunked(rawLine, state)
-    if (stripped.length > CHUNK_CHARS) {
-      await flush()
-      for (let at = 0; at < stripped.length; at += CHUNK_CHARS) await onPiece(stripped.slice(at, at + CHUNK_CHARS))
-    } else {
-      if (piece && piece.length + stripped.length + 1 > CHUNK_CHARS) await flush()
-      piece += (piece ? "\n" : "") + stripped
-    }
-    if (nl < 0) break
-    start = nl + 1
-  }
-  await flush()
-}
 
 /**
  * Chunked twin of `heuristicExtract` for hosts with a CPU slice: identical
@@ -184,24 +93,32 @@ export const heuristicExtractAsync = async (
   const scanText = async (text: string, isCommand: boolean): Promise<DetailedRef[]> => {
     if (isCommand) {
       if (text.length <= CHUNK_CHARS) return scanCommandDetailed(text, repo, lexicons)
-      // Oversized commands scan per top-level clause (quote-aware splits
-      // keep quoted bodies intact). A clause longer than one chunk scans
-      // only its first piece: refs deeper in a huge quoted body are lost
-      // (bounded damage) rather than misread as unquoted commands.
-      const merged = new Map<string, DetailedRef>()
+      // Oversized commands: scan per top-level clause (quote-aware splits
+      // keep quoted bodies intact), but collect scanDetailed-shaped pieces
+      // and finish globally — explicit-number suppression must span clauses
+      // exactly as a whole-text scan applies it. scanCommandRefs results
+      // merge after, mirroring scanCommandDetailed's own ordering. A clause
+      // longer than one chunk scans only its first piece: refs deeper in a
+      // huge quoted body are lost (bounded damage) rather than misread.
+      const collected: ScanCollected[] = []
+      const commandRefs: DetailedRef[] = []
       for (const clause of splitTopLevel(text)) {
         const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS)
-        for (const ref of scanCommandDetailed(piece, repo, lexicons)) mergeDetailed(merged, ref)
+        collected.push(collectScan(stripCodeChunked(piece), repo, lexicons))
+        commandRefs.push(...scanCommandRefs(piece, repo, lexicons))
         await maybeYield(clause.text.length)
       }
+      const merged = new Map<string, DetailedRef>()
+      for (const ref of finishScan(collected)) mergeDetailed(merged, ref)
+      for (const ref of commandRefs) mergeDetailed(merged, ref)
       return [...merged.values()]
     }
-    if (text.length <= CHUNK_CHARS) return finishScan([collectScan(stripCodeChunked(text), repo, lexicons)])
+    const source = stripCodeChunked(text)
     const collected: ScanCollected[] = []
-    await eachStrippedPiece(text, async (piece) => {
+    for (const piece of splitPieces(source)) {
       collected.push(collectScan(piece, repo, lexicons))
       await maybeYield(piece.length)
-    })
+    }
     return finishScan(collected)
   }
   const addBlock = async (text: string, tier: TieredRef["tier"], isCommand = false): Promise<void> => {
@@ -249,7 +166,7 @@ export const heuristicExtractAsync = async (
       await maybeYield(text.length)
       return
     }
-    await eachStrippedPiece(text, async (piece) => {
+    for (const piece of splitPieces(stripCodeChunked(text))) {
       if (snippets.size >= wanted.size) return
       const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons)
       for (const ref of scanned) {
@@ -257,7 +174,7 @@ export const heuristicExtractAsync = async (
         if (wanted.has(key) && !snippets.has(key)) snippets.set(key, { text: piece, ...(command ? { command } : {}) })
       }
       await maybeYield(piece.length)
-    })
+    }
   }
   for (const text of buckets.user) await consider(text)
   for (const text of buckets.prose) await consider(text)
