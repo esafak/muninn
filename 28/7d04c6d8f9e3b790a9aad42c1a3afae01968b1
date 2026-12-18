@@ -1,0 +1,35 @@
+.agents/skills/session-debug/SKILL.md
+  s_96430ff40e80ab::t_dc0975790f39ec 135
+gui/init.js
+  s_f23c333fc587d6::t_22764c150e1e83 2076,2078,3240,3247,3249,3255,3282,3795,4025-4027,4029,4063-4064,4075-4076,5593
+src/candidates/candidates.test.ts
+  s_96430ff40e80ab::t_9038c14f607a78 138-166
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_baf1b684d61a30 112-117,119
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_6519e71c3df4af 131,137-141,143,148-150,173,916-920,1253-1257,1295,1305
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "287d04c6d8f9e3b790a9aad42c1a3afae01968b1",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    },
+    "s_f23c333fc587d6": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7a8cce7dffesr4BVpMDJYI3Q7",
+        "model": "deepseek-v4.1-flash"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
