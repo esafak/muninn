@@ -145,7 +145,8 @@ export const repoKey = (repo: RepoRef): string => `${repo.host}/${repo.owner}/${
 
 /** Resolve all PRs a run belongs to, using explicit metadata, SHA, then unique branch. */
 export const pullsForRun = (run: RunEntity, pulls: readonly PullEntity[]): PullEntity[] => {
-  const sameRepoPulls = pulls.filter((pull) => repoKey(pull.repo) === repoKey(run.repo))
+  const runRepoKey = repoKey(run.repo)
+  const sameRepoPulls = pulls.filter((pull) => repoKey(pull.repo) === runRepoKey)
   if (run.pullRequests.length > 0) return sameRepoPulls.filter((pull) => run.pullRequests.includes(pull.number))
   const bySha = sameRepoPulls.filter((pull) => pull.headSha === run.headSha)
   if (bySha.length > 0) return bySha

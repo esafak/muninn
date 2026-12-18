@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { prCreateBranchLinks, prCreateRefs, validateCreateLinks } from "./created"
+import { prCreateBranchLinks, prCreateBranchLinksAsync, prCreateRefs, prCreateRefsAsync, validateCreateLinks } from "./created"
 import { githubLexicon } from "../providers/github/lexicon"
 import type { Buckets } from "../extract"
 
@@ -167,5 +167,31 @@ describe("validateCreateLinks", () => {
     ).toEqual([])
     expect(validateCreateLinks([link], [pull({ number: 48 })])).toEqual([])
     expect(validateCreateLinks([], [pull()])).toEqual([])
+  })
+})
+
+describe("async twins match sync", () => {
+  test("prCreateRefsAsync and prCreateBranchLinksAsync equal sync results", async () => {
+    const filler = Array.from({ length: 900 }, (_, i) => `filler output line ${i}`).join("\n")
+    const buckets: Buckets = {
+      user: [],
+      commands: [],
+      prose: [],
+      outputs: [
+        { command: "ls -la", texts: [filler] },
+        { command: "gh pr create --head docs/x --base main", texts: ["https://github.com/esafak/muninn/pull/47\n"] },
+        { command: "git push -u origin fix/y && gh pr create --head fix/y --base main", texts: [`${filler}\nhttps://github.com/esafak/muninn/pull/48\n`] },
+        { command: "gh pr view 47", texts: ["https://github.com/esafak/muninn/pull/47\n"] },
+      ],
+    }
+    let yields = 0
+    const yieldNow = async (): Promise<void> => {
+      yields++
+    }
+    expect(await prCreateRefsAsync(buckets, [githubLexicon], yieldNow)).toEqual(prCreateRefs(buckets, [githubLexicon]))
+    expect(await prCreateBranchLinksAsync(buckets, [githubLexicon], yieldNow)).toEqual(
+      prCreateBranchLinks(buckets, [githubLexicon]),
+    )
+    expect(yields).toBeGreaterThan(0)
   })
 })

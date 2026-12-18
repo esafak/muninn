@@ -1,6 +1,5 @@
-import type { ComposerPillTone, IconName } from "@opencode/plugin/gui"
 import { chainTone, latestRun, pillLeadOf, type Chain, type PillReason } from "../model"
-import { pillStatusIcon, pillStatusTone } from "./pill-status"
+import { pillStatusIcon, pillStatusTone, type ComposerPillTone, type IconName } from "./pill-status"
 
 /** One displayed pick: a chain plus the reason it earned its slot. */
 interface PillViewEntry {

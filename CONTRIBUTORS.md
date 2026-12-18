@@ -10,9 +10,9 @@ in [README.md](README.md).
   network access or mocks.
 - `bun run check` — canonical verification (`tsc --noEmit`). Do not run `tsc`
   with other flags.
-- `bun run build` / `bun run watch` — build or watch the GUI bundle at
-  `dist/gui-experimental.cjs`. The server is loaded as TypeScript source and is
-  not built.
+- `bun run build` / `bun run watch` — build or watch the Psychoscript GUI bundle
+  at `gui/init.js` (committed; `gui/plugin.toml` is the `./gui-experimental`
+  export). The server is loaded as TypeScript source and is not built.
 
 ## Load a local checkout
 
@@ -29,17 +29,22 @@ directory path to the `plugins` array in the global config at
 Replace the example with this checkout's path. If you installed Muninn from
 GitHub, replace that plugin entry with the local path rather than loading both.
 Run `bun run watch` to rebuild the GUI bundle; each rebuild reloads the GUI in
-every window. Server source changes require restarting the server.
+every window (with `--plugin-hot`, or via Settings › Extensions › Plugins ›
+Reload — a changed bundle re-asks the capability prompt). Server source
+changes require restarting the server.
 
 ## Architecture
 
 - Package exports: `.` is the OpenCode server plugin, `./rpc` is the shared
-  contract, and `./gui-experimental` is the prebuilt desktop-window bundle.
+  contract, and `./gui-experimental` is the Psychoscript manifest
+  (`gui/plugin.toml`); the window half is `gui/init.js`, bundled from
+  `src/gui-psy/` by `bun run build` (the legacy Electron/Solid bundle is
+  ignored by OpenCode ≥2.6).
   The server resolves repositories from `git remote`, hydrates references, and
   applies merge policy through the Muninn RPC. GitHub REST uses integration
   credentials, `GITHUB_TOKEN`, or anonymous access for public repositories.
 - `src/model.ts`, `src/rpc.ts`, `src/associate.ts`, `src/extract.ts` (core), and
-  everything in `src/gui/` must remain provider-agnostic: generic kinds
+  everything in `src/gui/` and `src/gui-psy/` must remain provider-agnostic: generic kinds
   (`issue | pr | run`), statuses, repo slugs, and provider IDs/marks resolved
   through registries. Never import a provider's network module from the GUI.
 - Provider-specific code belongs in `src/providers/<name>/`: server-side auth,

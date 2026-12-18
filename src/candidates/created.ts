@@ -77,50 +77,82 @@ const hasUnquotedSeparator = (command: string): boolean => {
 
 const PLAIN_URL_ONLY = /^https?:\/\/\S+\s*$/
 
+const prCreateRefsForOutput = (output: Buckets["outputs"][number], lexicons: readonly Lexicon[]): Ref[] => {
+  if (!output.command) return []
+  // Non-creation modes and ambiguous unquoted compound invocations never
+  // seed. Quoted `--body "..."` text (newlines, `;`, backticks) still seeds;
+  // anything genuinely ambiguous produces no evidence, and branch/SHA
+  // ownership still pills those.
+  if (NON_CREATION_FLAGS.test(output.command)) return []
+  if (hasUnquotedSeparator(output.command)) return []
+  const matching = lexicons.filter((lexicon) => lexicon.creationCommand?.test(output.command!))
+  if (matching.length === 0) return []
+  // Successful creates print exactly one bare URL. JSON (`{"url": …}`),
+  // help text plus a URL, failure prose, or multi-line output never seed —
+  // the shape gate subsumes prose sniffing (and never false-negatives on
+  // owner/repo names containing words like "error").
+  const nonEmpty = output.texts.map((text) => text.trim()).filter((text) => text.length > 0)
+  if (nonEmpty.length !== 1 || !PLAIN_URL_ONLY.test(nonEmpty[0]!)) return []
+  const found = new Map<string, Ref>()
+  for (const lexicon of matching)
+    for (const text of output.texts)
+      // Self-contained references only (URLs, shorthand): the create output's
+      // PR URL carries kind+repo. Passing no session repo avoids recruiting
+      // bare `#123` counters from the same output as creation evidence.
+      for (const ref of scanDetailed(text, undefined, [lexicon])) {
+        if (ref.kind !== "pr" || !ref.repo) continue
+        const key = `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}#pr${ref.number}`
+        if (!found.has(key)) {
+          const { origin: _origin, ...rest } = ref
+          void _origin
+          found.set(key, rest)
+        }
+      }
+  // A successful create names exactly one PR in that bare URL. Anything else
+  // (zero refs, several) never seeds.
+  if (found.size !== 1) return []
+  return [...found.values()]
+}
+
+const refDedupeKey = (ref: Ref): string =>
+  `${ref.repo?.host}/${ref.repo?.owner}/${ref.repo?.repo}#pr${ref.number}`
+
 export const prCreateRefs = (
   buckets: Buckets,
   lexicons: readonly Lexicon[] = [],
 ): Ref[] => {
   const out: Ref[] = []
   const seen = new Set<string>()
-  for (const output of buckets.outputs) {
-    if (!output.command) continue
-    // Non-creation modes and ambiguous unquoted compound invocations never
-    // seed. Quoted `--body "..."` text (newlines, `;`, backticks) still seeds;
-    // anything genuinely ambiguous produces no evidence, and branch/SHA
-    // ownership still pills those.
-    if (NON_CREATION_FLAGS.test(output.command)) continue
-    if (hasUnquotedSeparator(output.command)) continue
-    const matching = lexicons.filter((lexicon) => lexicon.creationCommand?.test(output.command!))
-    if (matching.length === 0) continue
-    // Successful creates print exactly one bare URL. JSON (`{"url": …}`),
-    // help text plus a URL, failure prose, or multi-line output never seed —
-    // the shape gate subsumes prose sniffing (and never false-negatives on
-    // owner/repo names containing words like "error").
-    const nonEmpty = output.texts.map((text) => text.trim()).filter((text) => text.length > 0)
-    if (nonEmpty.length !== 1 || !PLAIN_URL_ONLY.test(nonEmpty[0]!)) continue
-    const found = new Map<string, Ref>()
-    for (const lexicon of matching)
-      for (const text of output.texts)
-        // Self-contained references only (URLs, shorthand): the create output's
-        // PR URL carries kind+repo. Passing no session repo avoids recruiting
-        // bare `#123` counters from the same output as creation evidence.
-        for (const ref of scanDetailed(text, undefined, [lexicon])) {
-          if (ref.kind !== "pr" || !ref.repo) continue
-          const key = `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}#pr${ref.number}`
-          if (!found.has(key)) {
-            const { origin: _origin, ...rest } = ref
-            void _origin
-            found.set(key, rest)
-          }
-        }
-    // A successful create names exactly one PR in that bare URL. Anything else
-    // (zero refs, several) never seeds.
-    if (found.size !== 1) continue
-    for (const [key, ref] of found) {
+  for (const output of buckets.outputs)
+    for (const ref of prCreateRefsForOutput(output, lexicons)) {
+      const key = refDedupeKey(ref)
       if (seen.has(key)) continue
       seen.add(key)
       out.push(ref)
+    }
+  return out
+}
+
+/** Chunked twin of `prCreateRefs` (identical result), yielding between outputs. */
+export const prCreateRefsAsync = async (
+  buckets: Buckets,
+  lexicons: readonly Lexicon[] = [],
+  yieldNow: () => Promise<unknown> = async () => {},
+): Promise<Ref[]> => {
+  const out: Ref[] = []
+  const seen = new Set<string>()
+  let scanned = 0
+  for (const output of buckets.outputs) {
+    for (const ref of prCreateRefsForOutput(output, lexicons)) {
+      const key = refDedupeKey(ref)
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(ref)
+    }
+    scanned += (output.command?.length ?? 0) + output.texts.reduce((sum, text) => sum + text.length, 0)
+    if (scanned >= 16_384) {
+      scanned = 0
+      await yieldNow()
     }
   }
   return out
@@ -207,76 +239,105 @@ const hasBareAmpersand = (command: string): boolean => {
   return false
 }
 
+const prCreateBranchLinksForOutput = (output: Buckets["outputs"][number], lexicons: readonly Lexicon[]): CreateBranchLink[] => {
+  if (!output.command) return []
+  if (NON_CREATION_FLAGS.test(output.command)) return []
+  // Unquoted command substitution can smuggle another URL-producing
+  // command into the line; quoted bodies stay legal.
+  if (/`|\$\(/.test(stripQuoted(output.command))) return []
+  if (hasBareAmpersand(output.command)) return []
+  // Operators are structural here (unlike mention scanning): `;`, newlines
+  // and `||` end the bounded shape outright. `&&` separates approved
+  // stages; `|` stays inside a stage for tail-filter validation below.
+  const clauses = splitTopLevel(output.command)
+  if (clauses.some((clause) => clause.sep === ";" || clause.sep === "\n" || clause.sep === "||")) return []
+  const groups: string[][] = []
+  {
+    let pipe: string[] = []
+    for (const clause of clauses) {
+      pipe.push(clause.text)
+      if (clause.sep === "&&" || clause.sep === null) {
+        groups.push(pipe)
+        pipe = []
+      }
+    }
+  }
+  const createMatches = (firstPart: string): boolean =>
+    lexicons.some((lexicon) => lexicon.creationCommand?.test(stripQuoted(firstPart)) === true)
+  const createIdx = groups.findIndex((group) => createMatches(group[0] ?? ""))
+  if (createIdx === -1) return []
+  if (groups.findIndex((group, i) => i !== createIdx && createMatches(group[0] ?? "")) !== -1) return []
+  // The create stage is last: a later `&& tail …` or `&& gh pr view …`
+  // could supply another URL, so anything after rejects — even a
+  // same-branch view (branch validation must never see a foreign URL).
+  if (createIdx !== groups.length - 1) return []
+  const createParts = groups[createIdx]!
+  if (!createParts.slice(1).every((part) => isTailPipe(part))) return []
+  const before = groups.slice(0, createIdx)
+  const prefixOk =
+    before.length === 0 ||
+    (before.some(isPushGroup) &&
+      before.every((group) => isPushGroup(group) || isCdGroup(group)))
+  if (!prefixOk) return []
+  const headBranch = readHeadBranch(createParts[0]!)
+  if (!headBranch) return []
+  // Exactly one distinct PR URL across every text: push noise in other
+  // texts is tolerated, but noise sharing the URL's own text rejects, as do
+  // "already exists" prose and JSON shapes (never standalone bare URLs).
+  // Self-contained references only (no session repo): the URL carries kind
+  // and repo, so bare `#123` counters can't recruit.
+  const urls = new Map<string, CreateBranchLink>()
+  for (const text of output.texts) {
+    const trimmed = text.trim()
+    if (trimmed.length === 0 || !PLAIN_URL_ONLY.test(trimmed)) continue
+    for (const ref of scanDetailed(text, undefined, lexicons)) {
+      if (ref.kind !== "pr" || !ref.repo) continue
+      const key = `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}#pr${ref.number}`
+      if (!urls.has(key)) urls.set(key, { repo: ref.repo, number: ref.number, headBranch })
+    }
+  }
+  // One PR, one branch link. Zero (no URL, JSON, prose) or several (listing
+  // or a later view's URL smuggled past the shape gate) never seeds.
+  if (urls.size !== 1) return []
+  return [...urls.values()]
+}
+
 export const prCreateBranchLinks = (
   buckets: Buckets,
   lexicons: readonly Lexicon[] = [],
 ): CreateBranchLink[] => {
   const out: CreateBranchLink[] = []
   const seen = new Set<string>()
-  for (const output of buckets.outputs) {
-    if (!output.command) continue
-    if (NON_CREATION_FLAGS.test(output.command)) continue
-    // Unquoted command substitution can smuggle another URL-producing
-    // command into the line; quoted bodies stay legal.
-    if (/`|\$\(/.test(stripQuoted(output.command))) continue
-    if (hasBareAmpersand(output.command)) continue
-    // Operators are structural here (unlike mention scanning): `;`, newlines
-    // and `||` end the bounded shape outright. `&&` separates approved
-    // stages; `|` stays inside a stage for tail-filter validation below.
-    const clauses = splitTopLevel(output.command)
-    if (clauses.some((clause) => clause.sep === ";" || clause.sep === "\n" || clause.sep === "||")) continue
-    const groups: string[][] = []
-    {
-      let pipe: string[] = []
-      for (const clause of clauses) {
-        pipe.push(clause.text)
-        if (clause.sep === "&&" || clause.sep === null) {
-          groups.push(pipe)
-          pipe = []
-        }
-      }
-    }
-    const createMatches = (firstPart: string): boolean =>
-      lexicons.some((lexicon) => lexicon.creationCommand?.test(stripQuoted(firstPart)) === true)
-    const createIdx = groups.findIndex((group) => createMatches(group[0] ?? ""))
-    if (createIdx === -1) continue
-    if (groups.findIndex((group, i) => i !== createIdx && createMatches(group[0] ?? "")) !== -1) continue
-    // The create stage is last: a later `&& tail …` or `&& gh pr view …`
-    // could supply another URL, so anything after rejects — even a
-    // same-branch view (branch validation must never see a foreign URL).
-    if (createIdx !== groups.length - 1) continue
-    const createParts = groups[createIdx]!
-    if (!createParts.slice(1).every((part) => isTailPipe(part))) continue
-    const before = groups.slice(0, createIdx)
-    const prefixOk =
-      before.length === 0 ||
-      (before.some(isPushGroup) &&
-        before.every((group) => isPushGroup(group) || isCdGroup(group)))
-    if (!prefixOk) continue
-    const headBranch = readHeadBranch(createParts[0]!)
-    if (!headBranch) continue
-    // Exactly one distinct PR URL across every text: push noise in other
-    // texts is tolerated, but noise sharing the URL's own text rejects, as do
-    // "already exists" prose and JSON shapes (never standalone bare URLs).
-    // Self-contained references only (no session repo): the URL carries kind
-    // and repo, so bare `#123` counters can't recruit.
-    const urls = new Map<string, CreateBranchLink>()
-    for (const text of output.texts) {
-      const trimmed = text.trim()
-      if (trimmed.length === 0 || !PLAIN_URL_ONLY.test(trimmed)) continue
-      for (const ref of scanDetailed(text, undefined, lexicons)) {
-        if (ref.kind !== "pr" || !ref.repo) continue
-        const key = `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}#pr${ref.number}`
-        if (!urls.has(key)) urls.set(key, { repo: ref.repo, number: ref.number, headBranch })
-      }
-    }
-    // One PR, one branch link. Zero (no URL, JSON, prose) or several (listing
-    // or a later view's URL smuggled past the shape gate) never seeds.
-    if (urls.size !== 1) continue
-    for (const [key, link] of urls) {
+  for (const output of buckets.outputs)
+    for (const link of prCreateBranchLinksForOutput(output, lexicons)) {
+      const key = `${link.repo.host}/${link.repo.owner}/${link.repo.repo}#pr${link.number}`
       if (seen.has(key)) continue
       seen.add(key)
       out.push(link)
+    }
+  return out
+}
+
+/** Chunked twin of `prCreateBranchLinks` (identical result), yielding between outputs. */
+export const prCreateBranchLinksAsync = async (
+  buckets: Buckets,
+  lexicons: readonly Lexicon[] = [],
+  yieldNow: () => Promise<unknown> = async () => {},
+): Promise<CreateBranchLink[]> => {
+  const out: CreateBranchLink[] = []
+  const seen = new Set<string>()
+  let scanned = 0
+  for (const output of buckets.outputs) {
+    for (const link of prCreateBranchLinksForOutput(output, lexicons)) {
+      const key = `${link.repo.host}/${link.repo.owner}/${link.repo.repo}#pr${link.number}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(link)
+    }
+    scanned += (output.command?.length ?? 0) + output.texts.reduce((sum, text) => sum + text.length, 0)
+    if (scanned >= 16_384) {
+      scanned = 0
+      await yieldNow()
     }
   }
   return out

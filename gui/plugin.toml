@@ -1,0 +1,34 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "muninn"
+name = "Muninn"
+version = "0.1.0"
+contract = "1.20"
+description = "Tracks what a session ships: pull requests, issues, and CI runs — extracted from the conversation, hydrated from the forge, and shown live in OpenCode Desktop."
+capabilities = ["server-write"]
+
+[[stores]]
+name = "cache"
+
+[[stores]]
+name = "branchRuns"
+
+[[stores]]
+name = "settings"
+
+[[stores]]
+name = "armed"
+
+[[stores]]
+name = "activity"
+
+[[stores]]
+name = "pinned"
+
+[[stores]]
+name = "declinedCleanups"
+
+[[stores]]
+name = "pendingCleanups"
+
+[[stores]]
+name = "diagnostics"

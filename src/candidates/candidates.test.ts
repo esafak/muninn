@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test"
-import { deliberateRefs, messageBuckets } from "../extract"
+import { deliberateRefs, messageBuckets, type Buckets } from "../extract"
 import { githubLexicon } from "../providers/github/lexicon"
 import type { RepoRef } from "../model"
-import { heuristicExtract } from "./heuristic"
+import { heuristicExtract, heuristicExtractAsync } from "./heuristic"
 import { CACHE_MAX_ENTRIES, candidateCacheKey, createCandidateCache } from "./cache"
 import { jevCodec } from "./codecs/jev"
 
@@ -67,6 +67,153 @@ describe("heuristic strict matches deliberateRefs", () => {
     const buckets = { user: [listing], commands: [], prose: [], outputs: [] }
     expect(heuristicExtract(buckets, repo, [githubLexicon], "strict").refs).toEqual([])
     expect(heuristicExtract(buckets, repo, [githubLexicon], "permissive").refs).toEqual([])
+  })
+})
+
+describe("heuristicExtractAsync matches heuristicExtract", () => {
+  const messages = [
+    // First evidence for the unique PR 4243, with an inline-code span the
+    // sync snippet keeps raw only the async small-text path also keeps.
+    { type: "user", text: "see `gh pr view 999` in code, but PR 4243 is real" },
+    { type: "user", text: "look at PR 3670 and issue 12" },
+    assistant([
+      toolPart({ command: "gh pr view 3670" }, "PR 3670 is open\nsee https://github.com/sst/opencode/actions/runs/4242"),
+      toolPart({ command: "gh pr list" }, "PR 100 x\nPR 200 y\nPR 300 z"),
+      toolPart({ command: "gh run view 4242" }, "run 4242 failed"),
+    ]),
+    assistant([{ type: "text", text: "also #99 in prose, and PR 3670 again" }]),
+  ]
+  const buckets = messageBuckets(messages)
+
+  for (const mode of ["strict", "permissive"] as const) {
+    test(`identical refs and snippets (${mode})`, async () => {
+      const expected = heuristicExtract(buckets, repo, [githubLexicon], mode)
+      const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], mode)
+      expect(actual.refs).toEqual(expected.refs)
+      expect(Object.fromEntries(actual.snippets)).toEqual(Object.fromEntries(expected.snippets))
+      expect(actual.snippets.get("github.com/sst/opencode#pr4243")?.text).toContain("`gh pr view 999`")
+    })
+  }
+
+  test("oversized command snippet stays bounded to one piece", async () => {
+    const filler = Array.from({ length: 900 }, (_, i) => `filler command line ${i}`).join("\n")
+    const buckets: Buckets = { user: [], commands: [`${filler}\ngh pr view 4244`], prose: [], outputs: [] }
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toContainEqual(expect.objectContaining({ number: 4244 }))
+    const snippet = actual.snippets.get("github.com/sst/opencode#pr4244")
+    expect(snippet?.text.length).toBeLessThanOrEqual(17_000)
+    expect(snippet?.text).toContain("gh pr view 4244")
+  })
+
+  test("oversized quoted command body does not leak refs from inside quotes", async () => {
+    const filler = "x".repeat(900)
+    const buckets: Buckets = {
+      user: [],
+      commands: [`gh pr view 123 --body "${filler} gh pr view 456 ${filler}"`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(sync.refs.map((r) => r.number)).toEqual([123])
+    expect(actual.refs.map((r) => r.number)).toEqual([123])
+  })
+
+  test("oversized command: explicit suppression spans clauses", async () => {
+    const filler = "x".repeat(950)
+    const buckets: Buckets = {
+      user: [],
+      commands: [`gh pr view https://github.com/other/repo/pull/55 --body "${filler}" && echo Issue #55`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs).toEqual([
+      { kind: "pr", number: 55, repo: { host: "github.com", owner: "other", repo: "repo" }, tier: "command" },
+    ])
+  })
+
+  test("oversized command: multi-line fence spanning clauses does not leak", async () => {
+    const filler = Array.from({ length: 40 }, (_, i) => `filler line ${i} with some text`).join("\n")
+    const buckets: Buckets = {
+      user: [],
+      commands: [`echo start && cat <<'EOF'\n\`\`\`\nPR 999999 inside the fence\n${filler}\n\`\`\`\nPR 4244 after the fence\nEOF`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs.map((r) => r.number)).toContain(4244)
+    expect(sync.refs.some((r) => r.number === 999999)).toBe(false)
+  })
+
+  test("oversized command: unbalanced quote merging clauses keeps refs past 1KB", async () => {
+    const filler = Array.from({ length: 40 }, (_, i) => `filler line ${i} with some text`).join("\n")
+    const buckets: Buckets = {
+      user: [],
+      commands: [`cat <<'EOF'\nDon't panic, this heredoc never balances\n${filler}\nPR 4244 is open\nEOF`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs.map((r) => r.number)).toContain(4244)
+  })
+
+  test("token joined across a matched fence matches sync", async () => {
+    const buckets: Buckets = {
+      user: ["PR ```\ncode\n```4244 is real"],
+      commands: [],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(sync.refs.map((r) => r.number)).toEqual([4244])
+    expect(actual.refs).toEqual(sync.refs)
+  })
+
+  test("empty buckets stay empty", async () => {
+    const actual = await heuristicExtractAsync({ user: [], commands: [], prose: [], outputs: [] }, repo, [githubLexicon])
+    expect(actual.refs).toEqual([])
+    expect(actual.snippets.size).toBe(0)
+  })
+
+  test("huge texts: refs identical to sync, listing guard spans pieces", async () => {
+    const filler = Array.from({ length: 400 }, (_, i) => `filler line ${i} with some text to bulk the scan`).join("\n")
+    const runUrl = "https://github.com/sst/opencode/actions/runs/4242"
+    const fenced = `\`\`\`\nPR 999999 inside a fence that spans pieces\n${filler}\n\`\`\``
+    const hugeUser = `#55 bare mention, suppressed by the explicit URL later\n${filler}\nPR 3670 is open and https://github.com/sst/opencode/pull/888 early\n${filler}\nsee issue 55 and ${runUrl}\n${filler}\n${runUrl} again\n${fenced}\n${filler}\nlate issue https://github.com/sst/opencode/issues/777\n${filler}`
+    const hugeListing = `${filler}\nPR 100 x\n${filler}\nPR 200 y\n${filler}\nPR 300 z\n${filler}`
+    const buckets = messageBuckets([
+      { type: "user", text: hugeUser },
+      assistant([toolPart({ command: "gh pr list" }, hugeListing)]),
+    ])
+    for (const mode of ["strict", "permissive"] as const) {
+      const expected = heuristicExtract(buckets, repo, [githubLexicon], mode)
+      let yields = 0
+      const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], mode, async () => {
+        yields++
+      })
+      expect(yields, mode).toBeGreaterThan(0)
+      expect(actual.refs, mode).toEqual(expected.refs)
+      // Snippet for a ref inside a huge text is the containing piece; it
+      // must still evidence the ref.
+      const snippet = actual.snippets.get("github.com/sst/opencode#pr3670")
+      expect(snippet?.text).toContain("PR 3670")
+    }
+    // Strict mode drops the spread-out listing (guard accumulates per
+    // original text); permissive keeps it. Both already asserted via
+    // equality with sync above. The fenced PR never becomes a candidate,
+    // the bare #55 is suppressed by the explicit issue URL, and the
+    // repeated run URL dedupes across pieces.
+    const strict = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(strict.refs.map((r) => r.number).sort((a, b) => a - b)).toEqual([55, 777, 888, 3670, 4242])
+    expect(strict.refs.some((r) => r.number === 999999)).toBe(false)
   })
 })
 

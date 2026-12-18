@@ -39,19 +39,23 @@ sqlite3 -readonly ~/.local/share/opencode/opencode.db \
   "SELECT id, directory, title FROM session_v2 WHERE id LIKE 'ses_e41ec%'"
 ```
 
-Dump the conversation in order (this is exactly what the GUI scans via
-`session.message.list`):
+Dump the conversation in order. The GUI itself pages
+`GET /api/session/:id/message` (`limit=200`, `order=asc` on the first page
+only, then cursor-only — see `sessionMessages` in `src/gui-psy/client.ts`);
+this DB dump is a replay aid with the same shapes, not the wire response:
 
 ```sh
 out=$(mktemp) && sqlite3 -readonly ~/.local/share/opencode/opencode.db \
-  "SELECT data FROM session_message WHERE session_id='<id>' ORDER BY seq" > "$out"
+  "SELECT json_set(data, '$.type', type) FROM session_message WHERE session_id='<id>' ORDER BY seq" > "$out"
 ```
 
 Transcripts can contain secrets (tokens, auth headers in tool output):
 `mktemp` creates the file 0600 — keep it that way, redact before sharing, and
 `rm "$out"` when done.
 
-Message shapes (what each `data` JSON contains):
+Message shapes (what each `data` JSON contains; DB rows keep `type` in its
+own column, so the dump recipe above injects it with `json_set` — the API
+injects it into each wire message, which `messageBuckets` relies on):
 
 - `user`: `text` (what Muninn's user bucket scans) + `metadata.displayText`
 - `assistant`: `content[]` of parts — `{type: "text" | "reasoning", text}` and
@@ -100,7 +104,7 @@ a hydration failure. It can be:
 
 ## 4. Reading the debug footer
 
-Built by `debugLine` in src/gui/window.tsx:
+Built by `debugLine` in src/gui-psy/window.ts:
 
 ```
 mn gui <sha+time> · srv <sha> · gate ✓ <sessionID> · chains N · eligible N
@@ -128,11 +132,14 @@ mn gui <sha+time> · srv <sha> · gate ✓ <sessionID> · chains N · eligible N
   `K invalid dropped` counts refs whose numbers fail the wire contract (a
   prose `#0`) — before `wireRefs` existed, one such ref rejected the whole
   hydrate RPC and wedged the panel error on
+- `slow ...` — recent >50ms synchronous stretches by label (`rechain`, `panel-render`, `judge-build`), timed in the GUI half and persisted in the plugin's `diagnostics` store (`buckets`/`extract` are async and appear only as `died-in:<phase>` — their durations are wall-clock across yields, not CPU stretches, so they are not recorded here); `died-in:<phase>` means the previous half stopped mid-segment at that phase (the 250ms CPU slice) and names the segment to chunk further
 - `err <step>` — the last refresh failure's step (`repo` / `hydrate` /
   `branch-runs`); the panel shows the full `step: message` line. The server
   swallows provider errors into `unresolved`, so an error here is almost
   always transport (server restart) or an RPC contract rejection — check the
-  browser console for `[muninn] <step> failed`
+  plugin console (View → Toggle Developer Tools → Plugin Inspector) for
+  `[muninn] <step> failed` when available; the panel's `step: message` line
+  always shows the failure
 
 ## 5. Known false-positive families (fixed on this branch — shapes still useful)
 

@@ -12,8 +12,63 @@ import type { Ref, RepoRef } from "./model"
 import type { Lexicon } from "./providers/lexicon"
 
 /** Strip fenced code blocks and inline code spans: their `#123`s are prose, not references. */
-const stripCode = (text: string): string =>
+export const stripCode = (text: string): string =>
   text.replace(/```[\s\S]*?```/g, " ").replace(/~~~[\s\S]*?~~~/g, " ").replace(/`[^`\n]*`/g, " ")
+
+/**
+ * Chunk-safe twin of `stripCode` with identical results: fence spans are
+ * removed with linear `indexOf` passes (leftmost-shortest, unmatched markers
+ * preserved — exactly the regex semantics without backtracking), then
+ * inline spans per line (the inline pattern cannot cross a newline, so
+ * line-local application is identical). For runtimes where a regex pass
+ * over a multi-hundred-KB text can outrun the CPU slice.
+ */
+const stripFencePass = (text: string, marker: string): string => {
+  const parts: string[] = []
+  let i = 0
+  for (;;) {
+    const open = text.indexOf(marker, i)
+    if (open === -1) {
+      parts.push(text.slice(i))
+      break
+    }
+    const close = text.indexOf(marker, open + marker.length)
+    if (close === -1) {
+      parts.push(text.slice(i))
+      break
+    }
+    parts.push(text.slice(i, open) + " ")
+    i = close + marker.length
+  }
+  return parts.join("")
+}
+
+/** Inline-span stripping for one line via linear backtick scans. */
+const stripInlineLine = (line: string): string => {
+  const parts: string[] = []
+  let i = 0
+  for (;;) {
+    const open = line.indexOf("`", i)
+    if (open === -1) {
+      parts.push(line.slice(i))
+      break
+    }
+    const close = line.indexOf("`", open + 1)
+    if (close === -1) {
+      parts.push(line.slice(i))
+      break
+    }
+    parts.push(line.slice(i, open) + " ")
+    i = close + 1
+  }
+  return parts.join("")
+}
+
+export const stripCodeChunked = (text: string): string =>
+  stripFencePass(stripFencePass(text, "```"), "~~~")
+    .split("\n")
+    .map(stripInlineLine)
+    .join("\n")
 
 /**
  * Remove single/double-quoted spans (backslash escapes honored), so quoted
@@ -264,7 +319,7 @@ type DetailedRef = Ref & { origin: Origin }
  * learned kind and the strongest origin. scanDetailed, scanCommandRefs and
  * scanCommandDetailed all collect through this so the three can never diverge.
  */
-const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void => {
+export const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void => {
   const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
   const existing = found.get(key)
   // A kind learned from a URL or a kind word replaces an unknown kind; an
@@ -283,32 +338,44 @@ const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void 
 }
 
 /**
- * Pure syntax recognition: collects every reference from one block of session
- * text with its origin — no deliberateness policy lives here. `repo` is the
- * session's own repository: when absent, only self-contained references (URLs,
- * shorthand) are returned. Results are deduplicated; a kind learned from any
- * occurrence sticks; the strongest origin wins.
+ * One piece of a detailed scan, unmerged: explicit (URL/shorthand) refs,
+ * kind-word refs, and bare-hash refs (flagged when they sit at an ordinal
+ * hash position). `finishScan` applies the cross-piece suppression and
+ * dedupe that `scanDetailed` always applied within one whole text, so a
+ * chunked scan over pieces finishes to the identical result.
  */
-export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Lexicon[] = []): (Ref & { origin: Origin })[] => {
-  const source = stripCode(text)
-  const found = new Map<string, Ref & { origin: Origin }>()
-  /** Numbers seen in explicit references (URLs, shorthand) — they win over bare mentions. */
-  const explicitNumbers = new Set<number>()
+export interface ScanCollected {
+  /** Explicit refs tagged with their global pattern index (lexicon-major, then pattern order) so finishScan can restore whole-text scan order across pieces. */
+  explicit: { ref: DetailedRef; pattern: number }[]
+  kindword: DetailedRef[]
+  bare: { ref: DetailedRef; ordinal: boolean }[]
+}
 
-  const add = (ref: DetailedRef): void => mergeDetailed(found, ref)
+export const collectScan = (source: string, repo?: RepoRef, lexicons: readonly Lexicon[] = []): ScanCollected => {
+  const explicit: ScanCollected["explicit"] = []
+  const kindword: DetailedRef[] = []
+  const bare: ScanCollected["bare"] = []
 
+  let patternIndex = 0
   for (const lexicon of lexicons) {
-    for (const pattern of lexicon.urls)
+    for (const pattern of lexicon.urls) {
       for (const match of source.matchAll(pattern.re)) {
         const number = Number(match[pattern.numberGroup ?? 3])
-        explicitNumbers.add(number)
-        add({ kind: pattern.kind, number, repo: { host: lexicon.host, owner: match[1]!, repo: match[2]! }, origin: "url" })
+        explicit.push({
+          ref: { kind: pattern.kind, number, repo: { host: lexicon.host, owner: match[1]!, repo: match[2]! }, origin: "url" },
+          pattern: patternIndex,
+        })
       }
-    if (lexicon.shorthand)
-      for (const match of source.matchAll(lexicon.shorthand.re)) {
-        explicitNumbers.add(Number(match[3]))
-        add({ number: Number(match[3]), repo: { host: lexicon.host, owner: match[1]!, repo: match[2]! }, origin: "shorthand" })
-      }
+      patternIndex++
+    }
+    if (lexicon.shorthand) {
+      for (const match of source.matchAll(lexicon.shorthand.re))
+        explicit.push({
+          ref: { number: Number(match[3]), repo: { host: lexicon.host, owner: match[1]!, repo: match[2]! }, origin: "shorthand" },
+          pattern: patternIndex,
+        })
+      patternIndex++
+    }
   }
 
   if (repo) {
@@ -321,31 +388,71 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
       }
     for (const match of source.matchAll(kindWordPattern)) {
       const number = Number(match[2] ?? match[3])
-      // A kind word singles its number out — even when an explicit URL already
-      // carries it: then it only upgrades that ref's origin (no session-repo
-      // phantom next to a ref that resolved to another repository).
-      if (explicitNumbers.has(number)) {
-        for (const [key, existing] of found) {
-          if (existing.number === number && originRank.kindword < originRank[existing.origin])
-            found.set(key, { ...existing, origin: "kindword" })
-        }
-        continue
-      }
-      add({
+      kindword.push({
         kind: kindWordMap[match[1]!.toLowerCase() as keyof typeof kindWordMap],
         number,
         repo,
         origin: "kindword",
       })
     }
-    for (const match of source.matchAll(bareHashPattern)) {
-      if (explicitNumbers.has(Number(match[1])) || ordinalHashPositions.has(match.index!)) continue
-      add({ number: Number(match[1]), repo, origin: "bare" })
-    }
+    for (const match of source.matchAll(bareHashPattern))
+      bare.push({ ref: { number: Number(match[1]), repo, origin: "bare" }, ordinal: ordinalHashPositions.has(match.index!) })
   }
+
+  return { explicit, kindword, bare }
+}
+
+export const finishScan = (pieces: readonly ScanCollected[]): (Ref & { origin: Origin })[] => {
+  const found = new Map<string, DetailedRef>()
+  /** Numbers seen in explicit references (URLs, shorthand) — they win over bare mentions. */
+  const explicitNumbers = new Set<number>()
+
+  // Restore whole-text scan order: sync scans lexicon → pattern → matches
+  // over the entire text, so explicit insertion order is pattern-major
+  // across pieces, not piece-major. Sort by (pattern, piece, in-piece seq).
+  const explicitEntries: { ref: DetailedRef; pattern: number; piece: number; seq: number }[] = []
+  pieces.forEach((piece, pieceIndex) => {
+    piece.explicit.forEach((entry, seq) => explicitEntries.push({ ref: entry.ref, pattern: entry.pattern, piece: pieceIndex, seq }))
+  })
+  explicitEntries.sort((a, b) => a.pattern - b.pattern || a.piece - b.piece || a.seq - b.seq)
+  for (const { ref } of explicitEntries) {
+    explicitNumbers.add(ref.number)
+    mergeDetailed(found, ref)
+  }
+
+  for (const piece of pieces)
+    for (const ref of piece.kindword) {
+      // A kind word singles its number out — even when an explicit URL already
+      // carries it: then it only upgrades that ref's origin (no session-repo
+      // phantom next to a ref that resolved to another repository).
+      if (explicitNumbers.has(ref.number)) {
+        for (const [key, existing] of found) {
+          if (existing.number === ref.number && originRank.kindword < originRank[existing.origin])
+            found.set(key, { ...existing, origin: "kindword" })
+        }
+        continue
+      }
+      mergeDetailed(found, ref)
+    }
+
+  for (const piece of pieces)
+    for (const { ref, ordinal } of piece.bare) {
+      if (explicitNumbers.has(ref.number) || ordinal) continue
+      mergeDetailed(found, ref)
+    }
 
   return [...found.values()]
 }
+
+/**
+ * Pure syntax recognition: collects every reference from one block of session
+ * text with its origin — no deliberateness policy lives here. `repo` is the
+ * session's own repository: when absent, only self-contained references (URLs,
+ * shorthand) are returned. Results are deduplicated; a kind learned from any
+ * occurrence sticks; the strongest origin wins.
+ */
+export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Lexicon[] = []): (Ref & { origin: Origin })[] =>
+  finishScan([collectScan(stripCode(text), repo, lexicons)])
 
 /**
  * Executable CLI addressing, command buckets only (`gh pr view 2781`).
@@ -369,7 +476,7 @@ export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Le
  * ambiguous. Quoted numbers (`"$p"`, `"5"`) never count; zero or several
  * remaining numbers reject the clause.
  */
-const scanCommandRefs = (
+export const scanCommandRefs = (
   text: string,
   repo?: RepoRef,
   lexicons: readonly Lexicon[] = [],
@@ -496,7 +603,7 @@ export const scanCommandDetailed = (
  * per block of text: `scan` keeps it for compat, `deliberateRefs` owns it. */
 export const RUN_LISTING_LIMIT = 6
 
-const listedRunKeys = (refs: readonly (Ref & { origin: Origin })[]): Set<string> => {
+export const listedRunKeys = (refs: readonly (Ref & { origin: Origin })[]): Set<string> => {
   const runRefs = refs.filter((ref) => ref.kind === "run")
   if (runRefs.length < RUN_LISTING_LIMIT) return new Set()
   return new Set(runRefs.filter((ref) => ref.origin !== "kindword").map((ref) => refKey(ref)))
@@ -573,6 +680,60 @@ export interface Buckets {
   commands: string[]
   prose: string[]
   outputs: ToolOutput[]
+}
+
+/**
+ * Chunked twin of `messageBuckets` for hosts with a CPU slice: identical
+ * buckets, but awaits `yieldNow` every 64 messages so no synchronous
+ * stretch runs long on mega-transcripts (host-object part walks are the
+ * expensive part in interpreted runtimes).
+ */
+export const messageBucketsAsync = async (
+  messages: readonly unknown[],
+  yieldNow: () => Promise<unknown> = async () => {},
+): Promise<Buckets> => {
+  const buckets: Buckets = { user: [], commands: [], prose: [], outputs: [] }
+  let sinceYield = 0
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue
+    const m = message as { type?: unknown; text?: unknown; content?: unknown }
+    if (m.type === "user" && typeof m.text === "string") {
+      buckets.user.push(m.text)
+    } else if (m.type === "assistant" && Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (!part || typeof part !== "object") continue
+        const p = part as { type?: unknown; text?: unknown; state?: unknown }
+        if ((p.type === "text" || p.type === "reasoning") && typeof p.text === "string") {
+          buckets.prose.push(p.text)
+          continue
+        }
+        if (p.type !== "tool") continue
+        const state = p.state as { status?: unknown; input?: unknown; content?: unknown } | undefined
+        if (!state || state.status !== "completed") continue
+        let command: string | undefined
+        if (state.input && typeof state.input === "object") {
+          const raw = (state.input as { command?: unknown }).command
+          if (typeof raw === "string") {
+            buckets.commands.push(raw)
+            command = raw
+          }
+        }
+        const texts: string[] = []
+        if (Array.isArray(state.content))
+          for (const block of state.content)
+            if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+              const text = (block as { text?: unknown }).text
+              if (typeof text === "string") texts.push(text)
+            }
+        if (texts.length > 0) buckets.outputs.push({ ...(command ? { command } : {}), texts })
+      }
+    }
+    if (++sinceYield >= 64) {
+      sinceYield = 0
+      await yieldNow()
+    }
+  }
+  return buckets
 }
 
 export const messageBuckets = (messages: readonly unknown[]): Buckets => {
