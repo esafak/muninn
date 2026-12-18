@@ -130,8 +130,10 @@ export const heuristicExtractAsync = async (
     // Bounded parity with sync snippetMap: inputs up to one chunk scan raw
     // once and keep the raw text as evidence (code spans included, exactly
     // as sync stores them). Oversized inputs scan stripped pieces and keep
-    // the containing piece, so a huge snippet never reaches the judge payload.
-    if (isCommand || text.length <= CHUNK_CHARS) {
+    // the containing piece, so a huge snippet never reaches the judge
+    // payload — for commands too (piece-wise command scans may split a
+    // clause across the cut; bounded damage versus an unbounded snippet).
+    if (text.length <= CHUNK_CHARS) {
       const scanned = isCommand ? scanCommandDetailed(text, repo, lexicons) : scanDetailed(text, repo, lexicons)
       for (const ref of scanned) {
         const key = refKey(ref)
@@ -142,7 +144,7 @@ export const heuristicExtractAsync = async (
     }
     for (const piece of splitPieces(stripCode(text))) {
       if (snippets.size >= wanted.size) return
-      const scanned = scanDetailed(piece, repo, lexicons)
+      const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons)
       for (const ref of scanned) {
         const key = refKey(ref)
         if (wanted.has(key) && !snippets.has(key)) snippets.set(key, { text: piece, ...(command ? { command } : {}) })

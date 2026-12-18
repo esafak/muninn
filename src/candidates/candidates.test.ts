@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { deliberateRefs, messageBuckets } from "../extract"
+import { deliberateRefs, messageBuckets, type Buckets } from "../extract"
 import { githubLexicon } from "../providers/github/lexicon"
 import type { RepoRef } from "../model"
 import { heuristicExtract, heuristicExtractAsync } from "./heuristic"
@@ -72,8 +72,10 @@ describe("heuristic strict matches deliberateRefs", () => {
 
 describe("heuristicExtractAsync matches heuristicExtract", () => {
   const messages = [
+    // First evidence for the unique PR 4243, with an inline-code span the
+    // sync snippet keeps raw only the async small-text path also keeps.
+    { type: "user", text: "see `gh pr view 999` in code, but PR 4243 is real" },
     { type: "user", text: "look at PR 3670 and issue 12" },
-    { type: "user", text: "see `gh pr view 999` in code, but PR 3670 is real" },
     assistant([
       toolPart({ command: "gh pr view 3670" }, "PR 3670 is open\nsee https://github.com/sst/opencode/actions/runs/4242"),
       toolPart({ command: "gh pr list" }, "PR 100 x\nPR 200 y\nPR 300 z"),
@@ -89,8 +91,19 @@ describe("heuristicExtractAsync matches heuristicExtract", () => {
       const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], mode)
       expect(actual.refs).toEqual(expected.refs)
       expect(Object.fromEntries(actual.snippets)).toEqual(Object.fromEntries(expected.snippets))
+      expect(actual.snippets.get("github.com/sst/opencode#pr4243")?.text).toContain("`gh pr view 999`")
     })
   }
+
+  test("oversized command snippet stays bounded to one piece", async () => {
+    const filler = Array.from({ length: 900 }, (_, i) => `filler command line ${i}`).join("\n")
+    const buckets: Buckets = { user: [], commands: [`${filler}\ngh pr view 4244`], prose: [], outputs: [] }
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toContainEqual(expect.objectContaining({ number: 4244 }))
+    const snippet = actual.snippets.get("github.com/sst/opencode#pr4244")
+    expect(snippet?.text.length).toBeLessThanOrEqual(17_000)
+    expect(snippet?.text).toContain("gh pr view 4244")
+  })
 
   test("empty buckets stay empty", async () => {
     const actual = await heuristicExtractAsync({ user: [], commands: [], prose: [], outputs: [] }, repo, [githubLexicon])

@@ -2050,7 +2050,7 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
   const consider = async (text, command, isCommand = false) => {
     if (snippets.size >= wanted.size)
       return;
-    if (isCommand || text.length <= CHUNK_CHARS) {
+    if (text.length <= CHUNK_CHARS) {
       const scanned = isCommand ? scanCommandDetailed(text, repo, lexicons) : scanDetailed(text, repo, lexicons);
       for (const ref of scanned) {
         const key = refKey(ref);
@@ -2063,7 +2063,7 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
     for (const piece of splitPieces(stripCode(text))) {
       if (snippets.size >= wanted.size)
         return;
-      const scanned = scanDetailed(piece, repo, lexicons);
+      const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons);
       for (const ref of scanned) {
         const key = refKey(ref);
         if (wanted.has(key) && !snippets.has(key))
@@ -5398,7 +5398,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"a5947a0+00:08:56"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
+    return `mn gui ${"ab22bd8+00:11:45"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;

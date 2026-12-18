@@ -2166,7 +2166,7 @@ export const setup = (ctx: WindowContext): void => {
     // first dispatch tells the user the merge is still in progress.
     suppressInFlightToast = false,
   ): Promise<MergeOutcome> => {
-        if (!origin.sessionID) return "transport"
+    if (!origin.sessionID) return "transport"
     const deleteBranch = choices.deleteBranch
     let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; policyChanged?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {

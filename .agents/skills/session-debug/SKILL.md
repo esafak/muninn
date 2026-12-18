@@ -46,7 +46,7 @@ this DB dump is a replay aid with the same shapes, not the wire response:
 
 ```sh
 out=$(mktemp) && sqlite3 -readonly ~/.local/share/opencode/opencode.db \
-  "SELECT data FROM session_message WHERE session_id='<id>' ORDER BY seq" > "$out"
+  "SELECT json_set(data, '$.type', type) FROM session_message WHERE session_id='<id>' ORDER BY seq" > "$out"
 ```
 
 Transcripts can contain secrets (tokens, auth headers in tool output):
@@ -54,8 +54,8 @@ Transcripts can contain secrets (tokens, auth headers in tool output):
 `rm "$out"` when done.
 
 Message shapes (what each `data` JSON contains; DB rows keep `type` in its
-own column — the API injects it into each message, which `messageBuckets`
-relies on):
+own column, so the dump recipe above injects it with `json_set` — the API
+injects it into each wire message, which `messageBuckets` relies on):
 
 - `user`: `text` (what Muninn's user bucket scans) + `metadata.displayText`
 - `assistant`: `content[]` of parts — `{type: "text" | "reasoning", text}` and
