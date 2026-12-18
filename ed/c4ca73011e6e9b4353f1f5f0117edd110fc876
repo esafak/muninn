@@ -1,0 +1,29 @@
+gui/init.js
+  s_96430ff40e80ab::t_4d9bdf5924627c 1222-1238,1665,1667,1674-1681,1683-1693,1695-1706,1708-1711,1991,2018,2031,2034-2035,2042-2053,2106,3194-3210,3218,3222,3227,3230-3238,3680,3682,3684-3687,3691-3707,3726,3732,3742-3743,3745-3747,3749,3979,4013,5540
+gui/plugin.toml
+  s_96430ff40e80ab::t_8952046cc45951 32-34
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_55a26e43ccb4e9 12,20,68,83,86-87,94-105,158
+src/extract.test.ts
+  s_96430ff40e80ab::t_33836bff35d4e2 2,668-721
+src/extract.ts
+  s_96430ff40e80ab::t_e5c66a79cc6ebd 18-44,294,657-710
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_322c7bbfd03fae 13,116-120,122-136,142,146,151,154-159,788-792,794-795,797,799-815,859,875-881,894-895,897-899,901,1234,1271,3404
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "edc4ca73011e6e9b4353f1f5f0117edd110fc876",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
