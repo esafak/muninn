@@ -1955,6 +1955,16 @@ var isRefreshCurrent = (sessionOk, gen, currentGen) => sessionOk && gen === curr
 var shouldSettle = (opId, latestOp, current) => opId === latestOp && current;
 
 // src/candidates/constants.ts
+var snippetWindow = (snippet, number, max = 800) => {
+  if (snippet.length <= max)
+    return snippet;
+  const patterns = [new RegExp(`#${number}\\b`), new RegExp(`[A-Za-z][\\w-]*/${number}\\b`), new RegExp(`\\b${number}\\b`)];
+  const index = patterns.map((pattern) => snippet.search(pattern)).find((found) => found >= 0) ?? -1;
+  if (index < 0)
+    return snippet.slice(0, max);
+  const start = Math.min(Math.max(0, index - Math.floor(max / 2)), snippet.length - max);
+  return snippet.slice(start, start + max);
+};
 var PERMISSIVE_LISTING_THRESHOLD = 10;
 
 // src/candidates/heuristic.ts
@@ -3148,6 +3158,23 @@ var setup = (ctx) => {
   const rpcCall = (method, input) => client.rpc(method, input);
   const t = (key, args) => I18n.T(key, args);
   const changed = ctx.CreateSignal();
+  const slowSpots = [];
+  const recordSlow = (label, startedAt) => {
+    const ms = Math.round(sys.Now() - startedAt);
+    if (ms <= 50)
+      return;
+    slowSpots.push({ label, ms });
+    if (slowSpots.length > 3)
+      slowSpots.shift();
+  };
+  const timedSync = (label, run) => {
+    const startedAt = sys.Now();
+    try {
+      return run();
+    } finally {
+      recordSlow(label, startedAt);
+    }
+  };
   let disposed = false;
   const disposers = [];
   const onCleanup = (dispose) => {
@@ -3594,7 +3621,7 @@ ${session()?.directory ?? ""}`;
     const messages = messageList();
     if (bucketsCache && bucketsCache.messages === messages)
       return bucketsCache.value;
-    const value = messageBuckets(messages);
+    const value = timedSync("buckets", () => messageBuckets(messages));
     bucketsCache = { messages, value };
     return value;
   });
@@ -3723,7 +3750,7 @@ ${session()?.directory ?? ""}`;
     });
   };
   const fresh = createMemo(() => isFreshBaseSession(meta.branch, refs().length));
-  const rechain = () => {
+  const rechainInner = () => {
     const repo = meta.repo;
     const judged = verdictsForSession();
     const sessionRuns = repo ? runs[branchRunsKey(repo, meta.branch)] ?? [] : [];
@@ -3840,6 +3867,7 @@ ${session()?.directory ?? ""}`;
         delete draft.owner;
       });
   };
+  const rechain = () => timedSync("rechain", rechainInner);
   const open = (url) => sys.OpenExternal(url);
   const stage = async (name, run) => {
     try {
@@ -3861,10 +3889,11 @@ ${session()?.directory ?? ""}`;
       return epoch === judgeEpoch && !!live && live.id === sessionID && live.directory === directory && decisionModelsEnabled() && candidateProviderID() === providerID && (candidateModel() ?? undefined) === (judgedModel ?? undefined);
     };
     try {
+      const judgeBuildStartedAt = sys.Now();
       const wire = wireRefs(foundRefs);
       const candidates = wire.refs.flatMap((ref) => {
         const snippet = snippets().get(refKey(ref));
-        const base = { tier: ref.tier, snippet: snippet?.text ?? "", ...snippet?.command ? { command: snippet.command } : {} };
+        const base = { tier: ref.tier, snippet: snippet ? snippetWindow(snippet.text, ref.number) : "", ...snippet?.command ? { command: snippet.command } : {} };
         if (ref.kind) {
           const entity = entities[refKey(ref)];
           const title = entity === undefined ? undefined : entity.kind === "run" ? entity.name : entity.title;
@@ -3893,6 +3922,7 @@ ${session()?.directory ?? ""}`;
           state: entity.kind === "run" ? entity.status : entity.state
         }));
       }).slice(0, 64);
+      recordSlow("judge-build", judgeBuildStartedAt);
       const judged = await rpcCall("judge", { directory, providerID, ...judgedModel ? { model: judgedModel } : {}, candidates }).catch(() => {
         return;
       });
@@ -5419,7 +5449,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"8db091a+00:31:15"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
+    return `mn gui ${"90a4779+00:33:29"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => `${spot.label} ${spot.ms}ms`).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;
@@ -6567,7 +6597,7 @@ ${options.description}` : ""}`) }
     icon: pillIcon(meta.provider),
     fallback: true,
     mobile: { title: t("tab.title"), order: 60, kind: "menu", icon: pillIcon(meta.provider) },
-    render: (view, props) => view.Memo("history-panel", `${props.sessionId}:${changed.Version()}:${stores.cache.Version()}:${stores.branchRuns.Version()}:${stores.settings.Version()}:${stores.activity.Version()}:${stores.armed.Version()}:${stores.pinned.Version()}:${stores.pendingCleanups.Version()}:${stores.declinedCleanups.Version()}`, () => ui.col({ w: "full", h: "full", scrollY: true, px: 8, py: 6 }, [
+    render: (view, props) => view.Memo("history-panel", `${props.sessionId}:${changed.Version()}:${stores.cache.Version()}:${stores.branchRuns.Version()}:${stores.settings.Version()}:${stores.activity.Version()}:${stores.armed.Version()}:${stores.pinned.Version()}:${stores.pendingCleanups.Version()}:${stores.declinedCleanups.Version()}`, () => timedSync("panel-render", () => ui.col({ w: "full", h: "full", scrollY: true, px: 8, py: 6 }, [
       renderHistory({
         chains: chains(),
         repo: meta.repo,
@@ -6582,7 +6612,7 @@ ${options.description}` : ""}`) }
         uiState: historyUI,
         t
       })
-    ]))
+    ])))
   });
   const retentionEditor = ctx.CreateEditor(String(Math.max(1, Math.round(stores.settings.Get().retentionDays))));
   const customProviderEditor = ctx.CreateEditor((stores.settings.Get().candidateProviderID ?? "").trim());
@@ -6933,6 +6963,7 @@ ${options.description}` : ""}`) }
     if (fetchInFlight === sessionID)
       return "stale";
     fetchInFlight = sessionID;
+    const fetchStartedAt = sys.Now();
     try {
       const messages = await client.sessionMessages(sessionID);
       if (disposed)
@@ -6947,6 +6978,7 @@ ${options.description}` : ""}`) }
     } catch {
       return session()?.id === sessionID ? "failed" : "stale";
     } finally {
+      recordSlow("fetch-transcript", fetchStartedAt);
       if (fetchInFlight === sessionID)
         fetchInFlight = "";
     }

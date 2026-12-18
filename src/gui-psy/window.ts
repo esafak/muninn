@@ -34,6 +34,7 @@ import {
   type FreshSafety,
 } from "../gui/hydration-policy"
 import { heuristicExtract, heuristicExtractAsync } from "../candidates/heuristic"
+import { snippetWindow } from "../candidates/constants"
 import { bareKindKept, bareSurvives } from "../candidates/filtering"
 import {
   decisionProviderIds,
@@ -110,6 +111,24 @@ export const setup = (ctx: WindowContext): void => {
 
   /** Redraw signal: every state mutation fires it; render memos key on its version. */
   const changed = ctx.CreateSignal()
+  // Slow-stretch telemetry for the host CPU slice: sync segments over 50ms
+  // are recorded (label + duration) and surfaced in the debug footer, so a
+  // >250ms slice-stop names its stretch without opening DevTools.
+  const slowSpots: { label: string; ms: number }[] = []
+  const recordSlow = (label: string, startedAt: number): void => {
+    const ms = Math.round(sys.Now() - startedAt)
+    if (ms <= 50) return
+    slowSpots.push({ label, ms })
+    if (slowSpots.length > 3) slowSpots.shift()
+  }
+  const timedSync = <T,>(label: string, run: () => T): T => {
+    const startedAt = sys.Now()
+    try {
+      return run()
+    } finally {
+      recordSlow(label, startedAt)
+    }
+  }
   let disposed = false
   const disposers: Array<() => void> = []
   const onCleanup = (dispose: () => void): void => {
@@ -742,7 +761,7 @@ export const setup = (ctx: WindowContext): void => {
   const buckets = createMemo(() => {
     const messages = messageList()
     if (bucketsCache && bucketsCache.messages === messages) return bucketsCache.value
-    const value = messageBuckets(messages)
+    const value = timedSync("buckets", () => messageBuckets(messages))
     bucketsCache = { messages, value }
     return value
   })
@@ -948,7 +967,7 @@ export const setup = (ctx: WindowContext): void => {
 
   const fresh = createMemo(() => isFreshBaseSession(meta.branch, refs().length))
 
-  const rechain = () => {
+  const rechainInner = () => {
     const repo = meta.repo
     // Chains are session-associated: only entities this session's transcript
     // references join, joined against the (global, durable) entity cache. Bare
@@ -1110,6 +1129,8 @@ export const setup = (ctx: WindowContext): void => {
       })
   }
 
+  const rechain = (): void => timedSync("rechain", rechainInner)
+
   const open = (url: string) => sys.OpenExternal(url)
 
   /** Names the step that failed, in the panel message and the console: "the
@@ -1150,6 +1171,7 @@ export const setup = (ctx: WindowContext): void => {
         decisionModelsEnabled() && candidateProviderID() === providerID && (candidateModel() ?? undefined) === (judgedModel ?? undefined)
     }
     try {
+      const judgeBuildStartedAt = sys.Now()
       // Validate like hydration: invalid numbers drop out instead of wedging
       // the whole judge call. The wire cap keeps the most deliberate tiers.
       const wire = wireRefs(foundRefs)
@@ -1158,7 +1180,7 @@ export const setup = (ctx: WindowContext): void => {
       // Typed verdicts map back: bare stays iff any typed keeps.
       const candidates = wire.refs.flatMap((ref) => {
         const snippet = snippets().get(refKey(ref))
-        const base = { tier: ref.tier, snippet: snippet?.text ?? "", ...(snippet?.command ? { command: snippet.command } : {}) }
+        const base = { tier: ref.tier, snippet: snippet ? snippetWindow(snippet.text, ref.number) : "", ...(snippet?.command ? { command: snippet.command } : {}) }
         if (ref.kind) {
           const entity = entities[refKey(ref)]
           const title = entity === undefined ? undefined : entity.kind === "run" ? entity.name : entity.title
@@ -1185,6 +1207,7 @@ export const setup = (ctx: WindowContext): void => {
           state: entity.kind === "run" ? entity.status : entity.state,
         }))
       }).slice(0, 64)
+      recordSlow("judge-build", judgeBuildStartedAt)
       const judged = await rpcCall<"judge">("judge", { directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), candidates })
         .catch(() => undefined)
       // Commit or clear under the same freshness guard: a stale success must
@@ -3317,7 +3340,7 @@ export const setup = (ctx: WindowContext): void => {
       .join(", ")}`
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : ""
     const pullEvidence = pillPullDiagnostics(lead)
-    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`
+    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => `${spot.label} ${spot.ms}ms`).join(", ")}` : ""}`
   }
 
   /** The braille spinner frames for the pill's pending-merge indicator. The host
@@ -4639,7 +4662,8 @@ export const setup = (ctx: WindowContext): void => {
         "history-panel",
         `${props.sessionId}:${changed.Version()}:${stores.cache.Version()}:${stores.branchRuns.Version()}:${stores.settings.Version()}:${stores.activity.Version()}:${stores.armed.Version()}:${stores.pinned.Version()}:${stores.pendingCleanups.Version()}:${stores.declinedCleanups.Version()}`,
         () =>
-          ui.col({ w: "full", h: "full", scrollY: true, px: 8, py: 6 }, [
+          timedSync("panel-render", () =>
+            ui.col({ w: "full", h: "full", scrollY: true, px: 8, py: 6 }, [
             renderHistory({
               chains: chains(),
               repo: meta.repo,
@@ -4654,7 +4678,8 @@ export const setup = (ctx: WindowContext): void => {
               uiState: historyUI,
               t,
             }),
-          ]),
+            ]),
+          ),
       ),
   })
 
@@ -5096,6 +5121,7 @@ export const setup = (ctx: WindowContext): void => {
   const fetchMessages = async (sessionID: string): Promise<FetchOutcome> => {
     if (fetchInFlight === sessionID) return "stale"
     fetchInFlight = sessionID
+    const fetchStartedAt = sys.Now()
     try {
       const messages = await client.sessionMessages(sessionID)
       if (disposed) return "stale"
@@ -5111,6 +5137,7 @@ export const setup = (ctx: WindowContext): void => {
       // path re-attempts the same version instead of stranding it.
       return session()?.id === sessionID ? "failed" : "stale"
     } finally {
+      recordSlow("fetch-transcript", fetchStartedAt)
       if (fetchInFlight === sessionID) fetchInFlight = ""
     }
   }
