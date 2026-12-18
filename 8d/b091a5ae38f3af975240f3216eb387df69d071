@@ -1,0 +1,25 @@
+.agents/skills/session-debug/SKILL.md
+  s_96430ff40e80ab::t_640d6b35369fc5 49,57-58
+gui/init.js
+  s_96430ff40e80ab::t_534d79b6d514c4 2053,2066,5401
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_52a3c87a995847 133-136,147
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_dc966c7e70a207 2169
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "8db091a5ae38f3af975240f3216eb387df69d071",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
