@@ -1,0 +1,35 @@
+.agents/skills/session-debug/SKILL.md
+  s_96430ff40e80ab::t_279b4eca887006 42-45,56-58,139-141
+gui/init.js
+  s_96430ff40e80ab::t_3ce46276ec33cc 2053-2063,2066,3166-3167,3222-3224,3373,3392,3407-3409,3569,3605,3607-3609,4588,4849,5130,5401,6897,6909,6925-6926,6928-6929,6943,6953-6954,6956,6969-6970,6972-6976,6978,6989,6992
+script/watch-gui.ts
+  s_96430ff40e80ab::t_a38f3e94f26b66 6-11,16-35,43,47
+src/candidates/candidates.test.ts
+  s_96430ff40e80ab::t_cde0543a10a48d 76
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_52dfbd34f04c6a 59-60,130-143,145
+src/extract.ts
+  s_96430ff40e80ab::t_1c0231402b3520 392-398
+src/gui-psy/fetch-retry.test.ts
+  s_96430ff40e80ab::t_195f87aa108cf5 59-69
+src/gui-psy/host.ts
+  s_96430ff40e80ab::t_4c63edcde78ac6 103,110
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_118eb230781bbb 149-150,222-224,458-459,477,492-494,723,801,803-807,1227,1526-1540,2169,2545,2936,2950,3083,3537,5079,5089,5106-5110,5124,5131-5134,5150-5158,5160,5171,5174
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "ab22bd825aefa4f0da43006e419b6bdc9a1a90fe",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
