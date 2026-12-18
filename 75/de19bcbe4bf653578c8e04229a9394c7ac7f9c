@@ -1,0 +1,21 @@
+gui/init.js
+  s_96430ff40e80ab::t_7de4b197e30810 5593
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_24480b6ad981bf 96-104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "75de19bcbe4bf653578c8e04229a9394c7ac7f9c",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
