@@ -283,13 +283,6 @@ const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void 
 }
 
 /**
- * Pure syntax recognition: collects every reference from one block of session
- * text with its origin — no deliberateness policy lives here. `repo` is the
- * session's own repository: when absent, only self-contained references (URLs,
- * shorthand) are returned. Results are deduplicated; a kind learned from any
- * occurrence sticks; the strongest origin wins.
- */
-/**
  * One piece of a detailed scan, unmerged: explicit (URL/shorthand) refs,
  * kind-word refs, and bare-hash refs (flagged when they sit at an ordinal
  * hash position). `finishScan` applies the cross-piece suppression and
@@ -396,6 +389,13 @@ export const finishScan = (pieces: readonly ScanCollected[]): (Ref & { origin: O
   return [...found.values()]
 }
 
+/**
+ * Pure syntax recognition: collects every reference from one block of session
+ * text with its origin — no deliberateness policy lives here. `repo` is the
+ * session's own repository: when absent, only self-contained references (URLs,
+ * shorthand) are returned. Results are deduplicated; a kind learned from any
+ * occurrence sticks; the strongest origin wins.
+ */
 export const scanDetailed = (text: string, repo?: RepoRef, lexicons: readonly Lexicon[] = []): (Ref & { origin: Origin })[] =>
   finishScan([collectScan(stripCode(text), repo, lexicons)])
 

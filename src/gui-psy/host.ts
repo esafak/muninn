@@ -100,14 +100,14 @@ export interface SessionInfo {
 interface ServerResponse {
   ok: boolean
   status: number
-  json?: any
+  json?: unknown
   text: string
   error?: string
 }
 
 interface ServerEvent {
   type: string
-  data: any
+  data: unknown
   serverId: string
   directory?: string
 }

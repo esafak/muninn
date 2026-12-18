@@ -56,6 +56,17 @@ describe("fetchBlocked gate", () => {
     expect(fetchBlocked(state, "s2", 10, false)).toBe(false)
   })
 
+  test("unknown version (-1) is its own same-session bucket", () => {
+    let state = fail(initialFetchRetryState(), "s1", -1).state
+    expect(fetchBlocked(state, "s1", -1, true)).toBe(true)
+    expect(fetchBlocked(state, "s1", -1, false)).toBe(false)
+    for (let i = 0; i < 5; i++) state = fail(state, "s1", -1).state
+    expect(state.count).toBe(6)
+    expect(fetchBlocked(state, "s1", -1, false)).toBe(true)
+    expect(fetchBlocked(state, "s1", 10, false)).toBe(false)
+    expect(fetchBlocked(state, "s2", -1, false)).toBe(false)
+  })
+
   test("initial state blocks nothing", () => {
     expect(fetchBlocked(initialFetchRetryState(), "s1", 10, false)).toBe(false)
     expect(fetchBlocked(initialFetchRetryState(), "s1", 10, true)).toBe(false)

@@ -39,8 +39,10 @@ sqlite3 -readonly ~/.local/share/opencode/opencode.db \
   "SELECT id, directory, title FROM session_v2 WHERE id LIKE 'ses_e41ec%'"
 ```
 
-Dump the conversation in order (this is exactly what the GUI scans via
-`session.message.list`):
+Dump the conversation in order. The GUI itself pages
+`GET /api/session/:id/message` (`limit=200`, `order=asc` on the first page
+only, then cursor-only — see `sessionMessages` in `src/gui-psy/client.ts`);
+this DB dump is a replay aid with the same shapes, not the wire response:
 
 ```sh
 out=$(mktemp) && sqlite3 -readonly ~/.local/share/opencode/opencode.db \
@@ -51,7 +53,9 @@ Transcripts can contain secrets (tokens, auth headers in tool output):
 `mktemp` creates the file 0600 — keep it that way, redact before sharing, and
 `rm "$out"` when done.
 
-Message shapes (what each `data` JSON contains):
+Message shapes (what each `data` JSON contains; DB rows keep `type` in its
+own column — the API injects it into each message, which `messageBuckets`
+relies on):
 
 - `user`: `text` (what Muninn's user bucket scans) + `metadata.displayText`
 - `assistant`: `content[]` of parts — `{type: "text" | "reasoning", text}` and
@@ -132,7 +136,9 @@ mn gui <sha+time> · srv <sha> · gate ✓ <sessionID> · chains N · eligible N
   `branch-runs`); the panel shows the full `step: message` line. The server
   swallows provider errors into `unresolved`, so an error here is almost
   always transport (server restart) or an RPC contract rejection — check the
-  browser console for `[muninn] <step> failed`
+  plugin console (View → Toggle Developer Tools → Plugin Inspector) for
+  `[muninn] <step> failed` when available; the panel's `step: message` line
+  always shows the failure
 
 ## 5. Known false-positive families (fixed on this branch — shapes still useful)
 

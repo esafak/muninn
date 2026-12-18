@@ -2050,11 +2050,20 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
   const consider = async (text, command, isCommand = false) => {
     if (snippets.size >= wanted.size)
       return;
-    const source = isCommand ? text : stripCode(text);
-    for (const piece of splitPieces(source)) {
+    if (isCommand || text.length <= CHUNK_CHARS) {
+      const scanned = isCommand ? scanCommandDetailed(text, repo, lexicons) : scanDetailed(text, repo, lexicons);
+      for (const ref of scanned) {
+        const key = refKey(ref);
+        if (wanted.has(key) && !snippets.has(key))
+          snippets.set(key, { text, ...command ? { command } : {} });
+      }
+      await maybeYield(text.length);
+      return;
+    }
+    for (const piece of splitPieces(stripCode(text))) {
       if (snippets.size >= wanted.size)
         return;
-      const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons);
+      const scanned = scanDetailed(piece, repo, lexicons);
       for (const ref of scanned) {
         const key = refKey(ref);
         if (wanted.has(key) && !snippets.has(key))
@@ -3125,7 +3134,6 @@ var setup = (ctx) => {
   const client = createClient(Server);
   const rpcCall = (method, input) => client.rpc(method, input);
   const t = (key, args) => I18n.T(key, args);
-  const plural = (key, count) => I18n.T(key, { count });
   const changed = ctx.CreateSignal();
   let disposed = false;
   const disposers = [];
@@ -3155,7 +3163,8 @@ var setup = (ctx) => {
   const cancelLater = (handle) => {
     handle?.cancel();
   };
-  let projectedMessages = [];
+  const EMPTY_MESSAGES = [];
+  let projectedMessages = EMPTY_MESSAGES;
   let projectedFor = "";
   const windowId = sys.RandomId();
   const windowVisible = () => windowVisibleState;
@@ -3210,8 +3219,9 @@ var setup = (ctx) => {
   const DAY_MS = 24 * 60 * 60 * 1000;
   const retentionMs = () => Math.max(1, Math.round(stores.settings.Get().retentionDays)) * DAY_MS;
   const cached = () => {
-    const entries = stores.cache.Get().entries;
-    const { at } = stores.cache.Get();
+    const cache = stores.cache.Get();
+    const entries = cache.entries;
+    const { at } = cache;
     const cutoff = Date.now() - retentionMs();
     const fresh = {};
     for (const [key, entity] of Object.entries(entries))
@@ -3360,6 +3370,7 @@ var setup = (ctx) => {
     if (!args.branch || !args.headSha)
       return;
     const now = Date.now();
+    let stamps;
     for (const entity of Object.values(entities)) {
       if (entity.kind !== "pr" || entity.state !== "merged")
         continue;
@@ -3378,7 +3389,7 @@ var setup = (ctx) => {
         landedPresent: landedByKey.has(key),
         pullMerged: true,
         liveMatch: true,
-        cacheStamp: stores.cache.Get().at[entityKey(entity)],
+        cacheStamp: (stamps ??= stores.cache.Get().at)[entityKey(entity)],
         now
       }))
         notePendingCleanup(entity, { origin: args.origin, confirmationRequired: true });
@@ -3393,8 +3404,9 @@ var setup = (ctx) => {
   };
   const branchRunsKey = (repo, branch) => `${repoKey(repo)}#${branch}`;
   const cachedRuns = () => {
-    const entries = stores.branchRuns.Get().entries;
-    const { at } = stores.branchRuns.Get();
+    const branchRuns = stores.branchRuns.Get();
+    const entries = branchRuns.entries;
+    const { at } = branchRuns;
     const cutoff = Date.now() - retentionMs();
     const fresh = {};
     for (const [key, runs] of Object.entries(entries))
@@ -3554,7 +3566,7 @@ ${session()?.directory ?? ""}`;
   };
   const messageList = () => {
     const current = session();
-    return current && projectedFor === current.id ? projectedMessages : [];
+    return current && projectedFor === current.id ? projectedMessages : EMPTY_MESSAGES;
   };
   let bucketsCache;
   const buckets = createMemo(() => {
@@ -3590,8 +3602,11 @@ ${session()?.directory ?? ""}`;
       return extractedInFlight.promise;
     const promise = heuristicExtractAsync(current.buckets, current.repo, [githubLexicon], current.permissive ? "permissive" : "strict", () => task.wait(0)).then((value) => {
       const now = extractedKeyNow();
-      if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive)
+      if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive) {
         extractedCache = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, value };
+        if (!disposed)
+          changed.Fire();
+      }
       return value;
     });
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise };
@@ -4570,7 +4585,7 @@ ${session()?.directory ?? ""}`;
     });
   };
   const fireMergeOnce = async (pull, method, via, confirmedStack, attemptId, resumeOnly, choices, origin, suppressInFlightToast = false) => {
-    if (!origin.sessionID || !client)
+    if (!origin.sessionID)
       return "transport";
     const deleteBranch = choices.deleteBranch;
     let result;
@@ -4831,7 +4846,7 @@ ${session()?.directory ?? ""}`;
     const cleanupClause = !deleteBranch ? "" : kind === "canonical" ? `, switches to ${pull.baseBranch}${fastForward ? ", fast-forwards it when safe," : ""} and deletes the local branch ${pull.headBranch}` : ` and deletes the clean local tree and branch ${pull.headBranch}`;
     const ffClause = fastForward && (!deleteBranch || kind !== "canonical") ? ` and fast-forwards the local ${pull.baseBranch} when safe` : "";
     const current = session();
-    const scope = current && client ? await rpcCall("stackScope", { directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] })) : { numbers: [] };
+    const scope = current ? await rpcCall("stackScope", { directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] })) : { numbers: [] };
     const stackClause = scope.numbers.length ? ` This also merges ${scope.numbers.map((entry) => `#${entry}`).join(", ")} below it in the stack, atomically.` : "";
     const ok = await Dialog.ConfirmAsync({
       title: reviewNotice ? `Merge PR #${pull.number} without approval?` : `Merge PR #${pull.number}?`,
@@ -5112,7 +5127,7 @@ ${session()?.directory ?? ""}`;
         toast({ title: `PR #${pull.number} not armed`, description: "Gate settings are not yet confirmed; retry once they settle.", variant: "error" });
         return;
       }
-      const result = current && client ? await rpcCall("arm", {
+      const result = current ? await rpcCall("arm", {
         directory: current.directory,
         repo: pull.repo,
         number: pull.number,
@@ -5233,8 +5248,6 @@ ${session()?.directory ?? ""}`;
       return;
     if (policyWrite || policyRetry)
       return;
-    if (!client)
-      return;
     const writeSeqAtStart = policyWriteSeq;
     const server = await rpcCall("gatePolicy", {}).catch(() => {
       return;
@@ -5280,8 +5293,6 @@ ${session()?.directory ?? ""}`;
   };
   const publishArmPolicy = (force = false) => {
     if (policyDisposed || policyBlocked)
-      return;
-    if (!client)
       return;
     const policy = armPolicy();
     if (policyRetry) {
@@ -5387,7 +5398,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"5d295c8+23:49:11"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
+    return `mn gui ${"a5947a0+00:08:56"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;
@@ -5415,8 +5426,6 @@ ${session()?.directory ?? ""}`;
       return "mn-cross";
     if (status === "cancelled")
       return "mn-cancelled";
-    if (status === "running")
-      return "mn-queued";
     return "mn-queued";
   };
   const copyLink = (url) => {
@@ -5546,12 +5555,6 @@ ${options.description}` : ""}`) }
       unconfirmed: current.outcome === "unconfirmed",
       retryable: extras?.retryable ?? (lastFacts.blockerRetryable === true || promptAbortedRetryable)
     });
-    if (!client) {
-      const summary = summarizeCleanupOutcome(finalFactsFrom(state, { failureMessage: "local cleanup unavailable; left it intact", retryable: true }), Date.now());
-      if (opts.report)
-        toast(summary.toast);
-      return summary;
-    }
     const spellingKey = originSession.directory;
     const addedPending = opts.callerPendingClaim !== true && !cleanupPending.has(spellingKey);
     if (!opts.callerPendingClaim)
@@ -6891,6 +6894,7 @@ ${options.description}` : ""}`) }
   let fetchDebounceTimer;
   let fetchRetryTimer;
   let fetchRetry = initialFetchRetryState();
+  let fetchEventDuringFlight = false;
   const fetchMessages = async (sessionID) => {
     if (fetchInFlight === sessionID)
       return "stale";
@@ -6902,7 +6906,7 @@ ${options.description}` : ""}`) }
       if (session()?.id !== sessionID)
         return "stale";
       projectedFor = sessionID;
-      projectedMessages = messages;
+      projectedMessages = messages.length > 0 ? messages : EMPTY_MESSAGES;
       changed.Fire();
       messageEffect().catch((error) => console.warn("[muninn] message pipeline failed", error));
       return "ok";
@@ -6918,9 +6922,11 @@ ${options.description}` : ""}`) }
     if (!current)
       return;
     const version = current.messagesVersion ?? current.version ?? -1;
-    if (current.id === fetchInFlight)
+    if (current.id === fetchInFlight) {
+      fetchEventDuringFlight = true;
       return;
-    if (current.id === projectedFor && version === lastMessagesVersion)
+    }
+    if (current.id === projectedFor && version !== -1 && version === lastMessagesVersion)
       return;
     if (fetchBlocked(fetchRetry, current.id, version, fetchRetryTimer !== undefined))
       return;
@@ -6934,7 +6940,7 @@ ${options.description}` : ""}`) }
       if (!live)
         return;
       const liveVersion = live.messagesVersion ?? live.version ?? -1;
-      if (live.id === projectedFor && liveVersion === lastMessagesVersion)
+      if (live.id === projectedFor && liveVersion !== -1 && liveVersion === lastMessagesVersion)
         return;
       fetchMessages(live.id).then((outcome) => {
         if (disposed)
@@ -6944,8 +6950,10 @@ ${options.description}` : ""}`) }
         if (outcome === "failed") {
           const recorded = recordFetchFailure(fetchRetry, live.id, liveVersion);
           fetchRetry = recorded.state;
-          if (!recorded.schedule)
+          if (!recorded.schedule) {
+            maybeFetchMessages();
             return;
+          }
           cancelLater(fetchRetryTimer);
           fetchRetryTimer = later(() => {
             fetchRetryTimer = undefined;
@@ -6958,11 +6966,16 @@ ${options.description}` : ""}`) }
         fetchRetry = initialFetchRetryState();
         cancelLater(fetchRetryTimer);
         fetchRetryTimer = undefined;
-        if (Sessions.Routed()?.id === live.id)
+        const routedNow = Sessions.Routed();
+        if (routedNow?.id === live.id)
           lastMessagesVersion = liveVersion;
-        maybeFetchMessages();
+        const nowVersion = routedNow?.id === live.id ? routedNow.messagesVersion ?? routedNow.version ?? -1 : liveVersion;
+        const recheck = nowVersion !== liveVersion || fetchEventDuringFlight;
+        fetchEventDuringFlight = false;
+        if (recheck)
+          maybeFetchMessages();
       });
-    }, 300);
+    }, current.busy && current.id === projectedFor ? 2000 : 300);
   };
   onCleanup(() => {
     cancelLater(fetchDebounceTimer);
@@ -6973,9 +6986,10 @@ ${options.description}` : ""}`) }
     if (key !== lastSessionKey) {
       lastSessionKey = key;
       projectedFor = "";
-      projectedMessages = [];
+      projectedMessages = EMPTY_MESSAGES;
       lastMessagesVersion = -1;
       fetchRetry = initialFetchRetryState();
+      fetchEventDuringFlight = false;
       cancelLater(fetchDebounceTimer);
       fetchDebounceTimer = undefined;
       cancelLater(fetchRetryTimer);

@@ -107,7 +107,6 @@ export const setup = (ctx: WindowContext): void => {
   const rpcCall = <M extends MuninnMethod>(method: M, input?: unknown): Promise<RpcOut<M>> =>
     client.rpc<RpcOut<M>>(method, input)
   const t = (key: string, args?: Record<string, string | number>): string => I18n.T(key, args)
-  const plural = (key: string, count: number): string => I18n.T(key, { count })
 
   /** Redraw signal: every state mutation fires it; render memos key on its version. */
   const changed = ctx.CreateSignal()
@@ -147,7 +146,8 @@ export const setup = (ctx: WindowContext): void => {
     handle?.cancel()
   }
   /** Projected session messages from the last fetch, keyed by session id. */
-  let projectedMessages: readonly unknown[] = []
+  const EMPTY_MESSAGES: readonly unknown[] = []
+  let projectedMessages: readonly unknown[] = EMPTY_MESSAGES
   let projectedFor = ""
   /** Opaque per-window identity for server-side quota attribution. */
   const windowId = sys.RandomId()
@@ -219,8 +219,9 @@ export const setup = (ctx: WindowContext): void => {
   const retentionMs = () => Math.max(1, Math.round(stores.settings.Get().retentionDays)) * DAY_MS
   const cached = (): Record<string, Entity> => {
     // The store decodes the readonly flavor; entities are only ever read here.
-    const entries = stores.cache.Get().entries as Record<string, Entity>
-    const { at } = stores.cache.Get()
+    const cache = stores.cache.Get()
+    const entries = cache.entries as Record<string, Entity>
+    const { at } = cache
     const cutoff = Date.now() - retentionMs()
     const fresh: Record<string, Entity> = {}
     // Entries written before the `at` stamps existed (schema migration) read as
@@ -454,6 +455,8 @@ export const setup = (ctx: WindowContext): void => {
   }): void => {
     if (!args.branch || !args.headSha) return
     const now = Date.now()
+    // Lazy: the stamps decode only when an entity reaches the resume check.
+    let stamps: Record<string, number> | undefined
     for (const entity of Object.values(entities)) {
       if (entity.kind !== "pr" || entity.state !== "merged") continue
       if (repoKey(entity.repo) !== repoKey(args.repo)) continue
@@ -471,7 +474,7 @@ export const setup = (ctx: WindowContext): void => {
         landedPresent: landedByKey.has(key),
         pullMerged: true,
         liveMatch: true,
-        cacheStamp: stores.cache.Get().at[entityKey(entity)],
+        cacheStamp: (stamps ??= stores.cache.Get().at)[entityKey(entity)],
         now,
       })) notePendingCleanup(entity, { origin: args.origin, confirmationRequired: true })
     }
@@ -486,8 +489,9 @@ export const setup = (ctx: WindowContext): void => {
   // Branch runs are durable too, keyed by repo+branch (the RPC is branch-scoped).
   const branchRunsKey = (repo: RepoRef, branch: string): string => `${repoKey(repo)}#${branch}`
   const cachedRuns = (): Record<string, readonly RunEntity[]> => {
-    const entries = stores.branchRuns.Get().entries as Record<string, readonly RunEntity[]>
-    const { at } = stores.branchRuns.Get()
+    const branchRuns = stores.branchRuns.Get()
+    const entries = branchRuns.entries as Record<string, readonly RunEntity[]>
+    const { at } = branchRuns
     const cutoff = Date.now() - retentionMs()
     const fresh: Record<string, readonly RunEntity[]> = {}
     for (const [key, runs] of Object.entries(entries)) if ((at[key] ?? Date.now()) > cutoff) fresh[key] = runs
@@ -716,7 +720,7 @@ export const setup = (ctx: WindowContext): void => {
   /** The projected messages of the mounted session — the only text Muninn scans. */
   const messageList = (): readonly unknown[] => {
     const current = session()
-    return current && projectedFor === current.id ? projectedMessages : []
+    return current && projectedFor === current.id ? projectedMessages : EMPTY_MESSAGES
   }
 
   /** Provenance buckets: what the user typed vs what the agent's tools dragged
@@ -794,8 +798,13 @@ export const setup = (ctx: WindowContext): void => {
       task.wait(0),
     ).then((value) => {
       const now = extractedKeyNow()
-      if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive)
+      if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive) {
         extractedCache = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, value }
+        // Landing is a state mutation like any other: without this fire, the
+        // redraw from the transcript fetch renders EMPTY refs (blanked pills)
+        // until the debounce's rechain.
+        if (!disposed) changed.Fire()
+      }
       return value
     })
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise }
@@ -1215,7 +1224,7 @@ export const setup = (ctx: WindowContext): void => {
     // Gate pills on this session before any network: identity is known up front.
     branchLoaded = false
     setMeta((previous) => ({ ...previous, sessionID: current.id, repo: null, provider: null, branch: "", headSha: null }))
-    
+
     const refreshed = await (async (): Promise<boolean> => {
       try {
         const info = await stage("repo", () => rpcCall<"repo">("repo", { directory: current.directory, trace: traceFor("repo", trigger, cadence) }))
@@ -1514,21 +1523,21 @@ export const setup = (ctx: WindowContext): void => {
 
   // Session (or its directory) changed: re-read everything.
   const onSessionKeyChanged = (): void => {
-      // Entities persist across sessions (they are repo-keyed): reseed from the
-      // durable cache rather than clearing.
-      setEntities(cached())
-      setRuns(cachedRuns())
-      setChains([])
-      // Created-PR memory is keyed by session identity + directory, so arriving
-      // here needs no clearing: navigating back restores that session's set.
-      // Verdicts belong to the session that produced them; never carry over.
-      setVerdicts(undefined)
-      setSessionReady(false)
-      branchRunsBranch = undefined
-      resumePendingBranch = undefined
-      resumeInFlightBranch = undefined
-      branchLoaded = false
-      void refresh({ full: true })
+    // Entities persist across sessions (they are repo-keyed): reseed from the
+    // durable cache rather than clearing.
+    setEntities(cached())
+    setRuns(cachedRuns())
+    setChains([])
+    // Created-PR memory is keyed by session identity + directory, so arriving
+    // here needs no clearing: navigating back restores that session's set.
+    // Verdicts belong to the session that produced them; never carry over.
+    setVerdicts(undefined)
+    setSessionReady(false)
+    branchRunsBranch = undefined
+    resumePendingBranch = undefined
+    resumeInFlightBranch = undefined
+    branchLoaded = false
+    void refresh({ full: true })
   }
 
   // Messages changed re-hydrates after a short debounce, so streaming text settles.
@@ -2157,7 +2166,7 @@ export const setup = (ctx: WindowContext): void => {
     // first dispatch tells the user the merge is still in progress.
     suppressInFlightToast = false,
   ): Promise<MergeOutcome> => {
-        if (!origin.sessionID || !client) return "transport"
+        if (!origin.sessionID) return "transport"
     const deleteBranch = choices.deleteBranch
     let result: { merged: boolean; message?: string; headChanged?: boolean; inFlight?: boolean; alreadyHandled?: boolean; enqueued?: boolean; pending?: boolean; uuid?: string; attempted?: boolean; external?: boolean; method?: "merge" | "squash" | "rebase"; via?: "manual" | "armed"; attemptId?: string; stackConsentRequired?: boolean; outcomeUnknown?: boolean; attemptGone?: boolean; policyChanged?: boolean; unavailable?: { reason: string; retryAfter: number } } | undefined
     try {
@@ -2533,7 +2542,7 @@ export const setup = (ctx: WindowContext): void => {
     // server rechecks it authoritatively at dispatch and fails closed
     // without it; a failed scope read only loses the disclosure here.
     const current = session()
-        const scope = current && client
+    const scope = current
       ? await rpcCall<"stackScope">("stackScope", { directory: current.directory, number: pull.number }).catch(() => ({ numbers: [] as number[] }))
       : { numbers: [] as number[] }
     const stackClause = scope.numbers.length
@@ -2924,7 +2933,7 @@ export const setup = (ctx: WindowContext): void => {
         return
       }
       const current = session()
-            // Never arm against a revision whose write outcome is unresolved or
+      // Never arm against a revision whose write outcome is unresolved or
       // whose committed content differs from the settings just confirmed.
       const desired = armPolicy()
       const confirmed = publishedPolicy !== "" && publishedPolicy === JSON.stringify(desired) && !policyWrite && !policyRetry
@@ -2938,7 +2947,7 @@ export const setup = (ctx: WindowContext): void => {
         armID?: string
         message?: string
         ambiguous?: boolean
-      } = current && client
+      } = current
         ? await rpcCall<"arm">("arm", {
             directory: current.directory,
             repo: pull.repo,
@@ -3071,7 +3080,7 @@ export const setup = (ctx: WindowContext): void => {
       if (disarmSession) dropPendingCleanup(pull, disarmSession)
     }
     const current = session()
-        if (pull.autoMerge && current)
+    if (pull.autoMerge && current)
       await rpcCall<"autoMerge">("autoMerge", { directory: current.directory, number: pull.number, enable: false, method: pull.autoMerge })
         .catch((error: unknown) => console.error("[muninn] forge disarm failed", error))
     void refresh({ full: true })
@@ -3126,7 +3135,6 @@ export const setup = (ctx: WindowContext): void => {
     // landing in the retry gap would mistake the pre-edit policy for a
     // remote change and block the pending retry.
     if (policyWrite || policyRetry) return
-        if (!client) return
     const writeSeqAtStart = policyWriteSeq
     const server = await rpcCall<"gatePolicy">("gatePolicy", {}).catch(() => undefined)
     if (policyDisposed) return
@@ -3170,7 +3178,6 @@ export const setup = (ctx: WindowContext): void => {
   }
   const publishArmPolicy = (force = false) => {
     if (policyDisposed || policyBlocked) return
-        if (!client) return
     const policy = armPolicy()
     if (policyRetry) {
       cancelLater(policyRetry)
@@ -3336,7 +3343,6 @@ export const setup = (ctx: WindowContext): void => {
     if (status === "succeeded") return "mn-check"
     if (status === "failed") return "mn-cross"
     if (status === "cancelled") return "mn-cancelled"
-    if (status === "running") return "mn-queued"
     return "mn-queued"
   }
 
@@ -3528,7 +3534,7 @@ export const setup = (ctx: WindowContext): void => {
       originRepo?: RepoRef | null
     },
   ): Promise<CleanupSummary> => {
-        let state: CleanupAttempt = { ...attemptIn, sessionID: originSession.id, directory: originSession.directory }
+    let state: CleanupAttempt = { ...attemptIn, sessionID: originSession.id, directory: originSession.directory }
     let listedCache: { entries: LeftoverEntry[]; message?: string; tooMany?: boolean } | undefined
     let lastFacts: CleanupFacts = { now: Date.now() }
     let ffMessage: string | undefined
@@ -3560,12 +3566,6 @@ export const setup = (ctx: WindowContext): void => {
       unconfirmed: current.outcome === "unconfirmed",
       retryable: extras?.retryable ?? (lastFacts.blockerRetryable === true || promptAbortedRetryable),
     })
-
-    if (!client) {
-      const summary = summarizeCleanupOutcome(finalFactsFrom(state, { failureMessage: "local cleanup unavailable; left it intact", retryable: true }), Date.now())
-      if (opts.report) toast(summary.toast)
-      return summary
-    }
 
     const spellingKey = originSession.directory
     const addedPending = opts.callerPendingClaim !== true && !cleanupPending.has(spellingKey)
@@ -5076,6 +5076,7 @@ export const setup = (ctx: WindowContext): void => {
   let fetchDebounceTimer: TaskHandle | undefined
   let fetchRetryTimer: TaskHandle | undefined
   let fetchRetry = initialFetchRetryState()
+  let fetchEventDuringFlight = false
   type FetchOutcome = "ok" | "stale" | "failed"
   const fetchMessages = async (sessionID: string): Promise<FetchOutcome> => {
     if (fetchInFlight === sessionID) return "stale"
@@ -5085,7 +5086,7 @@ export const setup = (ctx: WindowContext): void => {
       if (disposed) return "stale"
       if (session()?.id !== sessionID) return "stale"
       projectedFor = sessionID
-      projectedMessages = messages
+      projectedMessages = messages.length > 0 ? messages : EMPTY_MESSAGES
       changed.Fire()
       void messageEffect().catch((error: unknown) => console.warn("[muninn] message pipeline failed", error))
       return "ok"
@@ -5102,8 +5103,11 @@ export const setup = (ctx: WindowContext): void => {
     const current = Sessions.Routed()
     if (!current) return
     const version = current.messagesVersion ?? current.version ?? -1
-    if (current.id === fetchInFlight) return
-    if (current.id === projectedFor && version === lastMessagesVersion) return
+    if (current.id === fetchInFlight) {
+      fetchEventDuringFlight = true
+      return
+    }
+    if (current.id === projectedFor && version !== -1 && version === lastMessagesVersion) return
     // Backoff gate (pure helper, table-tested): the exact version that just
     // failed obeys the retry timer/cap even under repeated session events;
     // a NEWER version (or a different session) is a fresh attempt.
@@ -5117,14 +5121,17 @@ export const setup = (ctx: WindowContext): void => {
       const live = Sessions.Routed()
       if (!live) return
       const liveVersion = live.messagesVersion ?? live.version ?? -1
-      if (live.id === projectedFor && liveVersion === lastMessagesVersion) return
+      if (live.id === projectedFor && liveVersion !== -1 && liveVersion === lastMessagesVersion) return
       void fetchMessages(live.id).then((outcome) => {
         if (disposed) return
         if (outcome === "stale") return
         if (outcome === "failed") {
           const recorded = recordFetchFailure(fetchRetry, live.id, liveVersion)
           fetchRetry = recorded.state
-          if (!recorded.schedule) return
+          if (!recorded.schedule) {
+            maybeFetchMessages()
+            return
+          }
           // Bounded retry on its own timer. Cancel-before-assign: an
           // event-driven attempt may have failed while a retry was pending.
           cancelLater(fetchRetryTimer)
@@ -5140,13 +5147,17 @@ export const setup = (ctx: WindowContext): void => {
         fetchRetry = initialFetchRetryState()
         cancelLater(fetchRetryTimer)
         fetchRetryTimer = undefined
-        if (Sessions.Routed()?.id === live.id) lastMessagesVersion = liveVersion
-        // messagesVersion may have advanced while this fetch was in flight:
-        // re-check immediately instead of dropping the newer transcript
-        // until some later unrelated session event.
-        maybeFetchMessages()
+        const routedNow = Sessions.Routed()
+        if (routedNow?.id === live.id) lastMessagesVersion = liveVersion
+        // Re-check only when the version actually moved (or an event arrived)
+        // during the fetch — an unconditional re-check would re-page forever
+        // when the host supplies no version at all.
+        const nowVersion = routedNow?.id === live.id ? (routedNow.messagesVersion ?? routedNow.version ?? -1) : liveVersion
+        const recheck = nowVersion !== liveVersion || fetchEventDuringFlight
+        fetchEventDuringFlight = false
+        if (recheck) maybeFetchMessages()
       })
-    }, 300)
+    }, current.busy && current.id === projectedFor ? 2_000 : 300)
   }
   onCleanup(() => {
     cancelLater(fetchDebounceTimer)
@@ -5157,9 +5168,10 @@ export const setup = (ctx: WindowContext): void => {
     if (key !== lastSessionKey) {
       lastSessionKey = key
       projectedFor = ""
-      projectedMessages = []
+      projectedMessages = EMPTY_MESSAGES
       lastMessagesVersion = -1
       fetchRetry = initialFetchRetryState()
+      fetchEventDuringFlight = false
       cancelLater(fetchDebounceTimer)
       fetchDebounceTimer = undefined
       cancelLater(fetchRetryTimer)

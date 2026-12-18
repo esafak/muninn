@@ -56,8 +56,8 @@ type DetailedRef = ReturnType<typeof scanDetailed>[number]
  * stripped once over the whole text first (chunk-safe), pieces are collected
  * unmerged, and `finishScan` applies the same cross-piece suppression/dedupe
  * as a whole-text scan — refs repeated across pieces merge exactly as sync
- * merges them. Snippet text for an over-long text is the stripped piece
- * containing the ref (the evidence still contains it).
+ * merges them. Snippets keep the raw text up to one chunk (sync parity);
+ * oversized texts keep the stripped containing piece as evidence.
  */
 export const heuristicExtractAsync = async (
   buckets: Buckets,
@@ -127,10 +127,22 @@ export const heuristicExtractAsync = async (
   const snippets = new Map<string, CandidateSnippet>()
   const consider = async (text: string, command?: string, isCommand = false): Promise<void> => {
     if (snippets.size >= wanted.size) return
-    const source = isCommand ? text : stripCode(text)
-    for (const piece of splitPieces(source)) {
+    // Bounded parity with sync snippetMap: inputs up to one chunk scan raw
+    // once and keep the raw text as evidence (code spans included, exactly
+    // as sync stores them). Oversized inputs scan stripped pieces and keep
+    // the containing piece, so a huge snippet never reaches the judge payload.
+    if (isCommand || text.length <= CHUNK_CHARS) {
+      const scanned = isCommand ? scanCommandDetailed(text, repo, lexicons) : scanDetailed(text, repo, lexicons)
+      for (const ref of scanned) {
+        const key = refKey(ref)
+        if (wanted.has(key) && !snippets.has(key)) snippets.set(key, { text, ...(command ? { command } : {}) })
+      }
+      await maybeYield(text.length)
+      return
+    }
+    for (const piece of splitPieces(stripCode(text))) {
       if (snippets.size >= wanted.size) return
-      const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons)
+      const scanned = scanDetailed(piece, repo, lexicons)
       for (const ref of scanned) {
         const key = refKey(ref)
         if (wanted.has(key) && !snippets.has(key)) snippets.set(key, { text: piece, ...(command ? { command } : {}) })

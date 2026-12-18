@@ -73,6 +73,7 @@ describe("heuristic strict matches deliberateRefs", () => {
 describe("heuristicExtractAsync matches heuristicExtract", () => {
   const messages = [
     { type: "user", text: "look at PR 3670 and issue 12" },
+    { type: "user", text: "see `gh pr view 999` in code, but PR 3670 is real" },
     assistant([
       toolPart({ command: "gh pr view 3670" }, "PR 3670 is open\nsee https://github.com/sst/opencode/actions/runs/4242"),
       toolPart({ command: "gh pr list" }, "PR 100 x\nPR 200 y\nPR 300 z"),
