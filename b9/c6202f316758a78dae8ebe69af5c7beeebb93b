@@ -1,0 +1,19 @@
+gui/init.js
+  s_3239063cdf75da::t_f4a4172c45e608 5593
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b9c6202f316758a78dae8ebe69af5c7beeebb93b",
+  "prompts": {},
+  "sessions": {
+    "s_3239063cdf75da": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d78127115ffd5kDTGvvcVwTZRd",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
