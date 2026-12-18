@@ -2073,10 +2073,9 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
         commandRefs.push(...scanCommandRefs(piece, repo, lexicons));
         await maybeYield(clause.text.length);
       }
-      for (const clause of splitTopLevel(stripCodeChunked(text))) {
-        const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS);
+      for (const piece of splitPieces(stripCodeChunked(text))) {
         collected.push(collectScan(piece, repo, lexicons));
-        await maybeYield(clause.text.length);
+        await maybeYield(piece.length);
       }
       const merged = new Map;
       for (const ref of finishScan(collected))
@@ -3238,21 +3237,22 @@ var setup = (ctx) => {
       return;
     lastPersistAt = now;
     diagnosticsStore.Set({
-      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript"),
+      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript" && spot.label !== "extract"),
       ...currentPhase ? { phase: currentPhase } : {}
     });
   };
   const setPhase = (label) => {
     if (currentPhase === label)
       return;
+    const prefixChanged = currentPhase === undefined || currentPhase.split(":")[0] !== label.split(":")[0];
     currentPhase = label;
-    persistDiagnostics();
+    persistDiagnostics(prefixChanged);
   };
   const clearPhase = (label) => {
     if (currentPhase === undefined || label !== undefined && currentPhase !== label && !currentPhase.startsWith(`${label}:`))
       return;
     currentPhase = undefined;
-    persistDiagnostics();
+    persistDiagnostics(true);
   };
   const recordSlow = (label, startedAt) => {
     const ms = Math.round(sys.Now() - startedAt);
@@ -3279,7 +3279,7 @@ var setup = (ctx) => {
   {
     const persisted = diagnosticsStore.Get();
     for (const spot of persisted.slow ?? [])
-      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript")
+      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript" && spot.label !== "extract")
         slowSpots.push(spot);
     if (persisted.phase)
       slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 });
@@ -3790,12 +3790,9 @@ ${session()?.directory ?? ""}`;
       return value;
     });
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise };
-    const extractStartedAt = sys.Now();
     setPhase("extract");
     try {
-      const value = await promise;
-      recordSlow("extract", extractStartedAt);
-      return value;
+      return await promise;
     } finally {
       clearPhase("extract");
       if (extractedInFlight?.promise === promise)
@@ -4025,9 +4022,11 @@ ${session()?.directory ?? ""}`;
       const live = session();
       return epoch === judgeEpoch && !!live && live.id === sessionID && live.directory === directory && decisionModelsEnabled() && candidateProviderID() === providerID && (candidateModel() ?? undefined) === (judgedModel ?? undefined);
     };
-    try {
-      const judgeBuildStartedAt = sys.Now();
+    const judgeBuildStartedAt = sys.Now();
+    const marked = currentPhase === undefined;
+    if (marked)
       setPhase("judge-build");
+    try {
       const wire = wireRefs(foundRefs);
       const candidates = wire.refs.flatMap((ref) => {
         const snippet = snippets().get(refKey(ref));
@@ -4061,7 +4060,8 @@ ${session()?.directory ?? ""}`;
         }));
       }).slice(0, 64);
       recordSlow("judge-build", judgeBuildStartedAt);
-      clearPhase("judge-build");
+      if (marked)
+        clearPhase("judge-build");
       const judged = await rpcCall("judge", { directory, providerID, ...judgedModel ? { model: judgedModel } : {}, candidates }).catch(() => {
         return;
       });
@@ -4072,7 +4072,8 @@ ${session()?.directory ?? ""}`;
       else
         setVerdicts(undefined);
     } catch {
-      clearPhase("judge-build");
+      if (marked)
+        clearPhase("judge-build");
       if (fresh())
         setVerdicts(undefined);
     }
@@ -5589,7 +5590,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"608d7c6+03:39:08"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
+    return `mn gui ${"aeec17b+04:11:34"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;

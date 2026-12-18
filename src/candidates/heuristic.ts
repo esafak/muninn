@@ -109,10 +109,14 @@ export const heuristicExtractAsync = async (
       }
       // scanDetailed portion strips fences over the WHOLE command first
       // (as sync does), so a fence spanning clauses cannot leak its content.
-      for (const clause of splitTopLevel(stripCodeChunked(text))) {
-        const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS)
+      // Pieces are line-aligned splitPieces (never truncated), not
+      // splitTopLevel clauses: an unbalanced quote (heredoc apostrophe)
+      // would merge every following line into one clause and the 1KB
+      // truncation would lose sync's refs past it. collectScan needs no
+      // clause boundaries.
+      for (const piece of splitPieces(stripCodeChunked(text))) {
         collected.push(collectScan(piece, repo, lexicons))
-        await maybeYield(clause.text.length)
+        await maybeYield(piece.length)
       }
       const merged = new Map<string, DetailedRef>()
       for (const ref of finishScan(collected)) mergeDetailed(merged, ref)

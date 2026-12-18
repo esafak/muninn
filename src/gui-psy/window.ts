@@ -128,19 +128,26 @@ export const setup = (ctx: WindowContext): void => {
     if (!force && now - lastPersistAt < 250) return
     lastPersistAt = now
     diagnosticsStore.Set({
-      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript"),
+      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript" && spot.label !== "extract"),
       ...(currentPhase ? { phase: currentPhase } : {}),
     })
   }
   const setPhase = (label: string): void => {
     if (currentPhase === label) return
+    // Force the write when the segment prefix changes (e.g. extract:* ->
+    // panel-render): a throttled write would leave the previous segment's
+    // phase durable and misattribute a death in the new segment to it.
+    // Same-prefix progress (extract:N per piece) stays throttled.
+    const prefixChanged = currentPhase === undefined || currentPhase.split(":")[0] !== label.split(":")[0]
     currentPhase = label
-    persistDiagnostics()
+    persistDiagnostics(prefixChanged)
   }
   const clearPhase = (label?: string): void => {
     if (currentPhase === undefined || (label !== undefined && currentPhase !== label && !currentPhase.startsWith(`${label}:`))) return
     currentPhase = undefined
-    persistDiagnostics()
+    // Clears are once-per-phase and must never be throttled away: a
+    // surviving durable phase renders a false died-in marker on reload.
+    persistDiagnostics(true)
   }
   const recordSlow = (label: string, startedAt: number): void => {
     const ms = Math.round(sys.Now() - startedAt)
@@ -163,7 +170,7 @@ export const setup = (ctx: WindowContext): void => {
   {
     const persisted = diagnosticsStore.Get()
     for (const spot of persisted.slow ?? [])
-      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript") slowSpots.push(spot)
+      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript" && spot.label !== "extract") slowSpots.push(spot)
     if (persisted.phase) slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 })
     while (slowSpots.length > 3) slowSpots.shift()
     // Clear the persisted phase now that it has been surfaced: the died-in
@@ -904,12 +911,13 @@ export const setup = (ctx: WindowContext): void => {
       return value
     })
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise }
-    const extractStartedAt = sys.Now()
     setPhase("extract")
     try {
-      const value = await promise
-      recordSlow("extract", extractStartedAt)
-      return value
+      // No recordSlow here: the awaited extraction yields between pieces,
+      // so its duration is wall-clock, not a synchronous stretch, and
+      // would evict real CPU-slice timings from the ring on every
+      // re-extraction. The extract:* phase marker still names a death.
+      return await promise
     } finally {
       clearPhase("extract")
       if (extractedInFlight?.promise === promise) extractedInFlight = undefined
@@ -1242,9 +1250,12 @@ export const setup = (ctx: WindowContext): void => {
       return epoch === judgeEpoch && !!live && live.id === sessionID && live.directory === directory &&
         decisionModelsEnabled() && candidateProviderID() === providerID && (candidateModel() ?? undefined) === (judgedModel ?? undefined)
     }
+    const judgeBuildStartedAt = sys.Now()
+    // Same marked guard as timedSync: judge-build runs after an await and
+    // must not clobber (or clear) a phase a newer async segment owns.
+    const marked = currentPhase === undefined
+    if (marked) setPhase("judge-build")
     try {
-      const judgeBuildStartedAt = sys.Now()
-      setPhase("judge-build")
       // Validate like hydration: invalid numbers drop out instead of wedging
       // the whole judge call. The wire cap keeps the most deliberate tiers.
       const wire = wireRefs(foundRefs)
@@ -1281,7 +1292,7 @@ export const setup = (ctx: WindowContext): void => {
         }))
       }).slice(0, 64)
       recordSlow("judge-build", judgeBuildStartedAt)
-      clearPhase("judge-build")
+      if (marked) clearPhase("judge-build")
       const judged = await rpcCall<"judge">("judge", { directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), candidates })
         .catch(() => undefined)
       // Commit or clear under the same freshness guard: a stale success must
@@ -1291,7 +1302,7 @@ export const setup = (ctx: WindowContext): void => {
         setVerdicts({ sessionID, directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), kept: new Map(judged.verdicts.map((v) => [v.key, v.keep])) })
       else setVerdicts(undefined)
     } catch {
-      clearPhase("judge-build")
+      if (marked) clearPhase("judge-build")
       if (fresh()) setVerdicts(undefined)
     }
   }

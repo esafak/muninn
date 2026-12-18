@@ -135,6 +135,35 @@ describe("heuristicExtractAsync matches heuristicExtract", () => {
     ])
   })
 
+  test("oversized command: multi-line fence spanning clauses does not leak", async () => {
+    const filler = Array.from({ length: 40 }, (_, i) => `filler line ${i} with some text`).join("\n")
+    const buckets: Buckets = {
+      user: [],
+      commands: [`echo start && cat <<'EOF'\n\`\`\`\nPR 999999 inside the fence\n${filler}\n\`\`\`\nPR 4244 after the fence\nEOF`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs.map((r) => r.number)).toContain(4244)
+    expect(sync.refs.some((r) => r.number === 999999)).toBe(false)
+  })
+
+  test("oversized command: unbalanced quote merging clauses keeps refs past 1KB", async () => {
+    const filler = Array.from({ length: 40 }, (_, i) => `filler line ${i} with some text`).join("\n")
+    const buckets: Buckets = {
+      user: [],
+      commands: [`cat <<'EOF'\nDon't panic, this heredoc never balances\n${filler}\nPR 4244 is open\nEOF`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(actual.refs).toEqual(sync.refs)
+    expect(sync.refs.map((r) => r.number)).toContain(4244)
+  })
+
   test("token joined across a matched fence matches sync", async () => {
     const buckets: Buckets = {
       user: ["PR ```\ncode\n```4244 is real"],

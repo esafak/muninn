@@ -132,7 +132,7 @@ mn gui <sha+time> · srv <sha> · gate ✓ <sessionID> · chains N · eligible N
   `K invalid dropped` counts refs whose numbers fail the wire contract (a
   prose `#0`) — before `wireRefs` existed, one such ref rejected the whole
   hydrate RPC and wedged the panel error on
-- `slow ...` — recent >50ms synchronous stretches by label (`buckets`, `extract`, `rechain`, `panel-render`, `judge-build`), timed in the GUI half and persisted in the plugin's `diagnostics` store; `died-in:<phase>` means the previous half stopped mid-segment at that phase (the 250ms CPU slice) and names the segment to chunk further
+- `slow ...` — recent >50ms synchronous stretches by label (`rechain`, `panel-render`, `judge-build`), timed in the GUI half and persisted in the plugin's `diagnostics` store (`buckets`/`extract` are async and appear only as `died-in:<phase>` — their durations are wall-clock across yields, not CPU stretches, so they are not recorded here); `died-in:<phase>` means the previous half stopped mid-segment at that phase (the 250ms CPU slice) and names the segment to chunk further
 - `err <step>` — the last refresh failure's step (`repo` / `hydrate` /
   `branch-runs`); the panel shows the full `step: message` line. The server
   swallows provider errors into `unresolved`, so an error here is almost
