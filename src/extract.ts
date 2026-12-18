@@ -16,6 +16,33 @@ export const stripCode = (text: string): string =>
   text.replace(/```[\s\S]*?```/g, " ").replace(/~~~[\s\S]*?~~~/g, " ").replace(/`[^`\n]*`/g, " ")
 
 /**
+ * Chunk-safe twin of `stripCode` with identical results: fence spans are
+ * removed with linear `indexOf` passes (leftmost-shortest, unmatched markers
+ * preserved — exactly the regex semantics without backtracking), then
+ * inline spans per line (the inline pattern cannot cross a newline, so
+ * line-local application is identical). For runtimes where a regex pass
+ * over a multi-hundred-KB text can outrun the CPU slice.
+ */
+const stripFencePass = (text: string, marker: string): string => {
+  let out = ""
+  let i = 0
+  for (;;) {
+    const open = text.indexOf(marker, i)
+    if (open === -1) return out + text.slice(i)
+    const close = text.indexOf(marker, open + marker.length)
+    if (close === -1) return out + text.slice(i)
+    out += text.slice(i, open) + " "
+    i = close + marker.length
+  }
+}
+
+export const stripCodeChunked = (text: string): string =>
+  stripFencePass(stripFencePass(text, "```"), "~~~")
+    .split("\n")
+    .map((line) => line.replace(/`[^`\n]*`/g, " "))
+    .join("\n")
+
+/**
  * Remove single/double-quoted spans (backslash escapes honored), so quoted
  * fakes (`echo "gh pr view 5"`, `gh pr view "$p"`) never read as addressing.
  * Unquoted text passes through byte-identical.
@@ -264,7 +291,7 @@ type DetailedRef = Ref & { origin: Origin }
  * learned kind and the strongest origin. scanDetailed, scanCommandRefs and
  * scanCommandDetailed all collect through this so the three can never diverge.
  */
-const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void => {
+export const mergeDetailed = (found: Map<string, DetailedRef>, ref: DetailedRef): void => {
   const key = `${ref.repo ? `${ref.repo.host}/${ref.repo.owner}/${ref.repo.repo}` : "@"}#${ref.number}`
   const existing = found.get(key)
   // A kind learned from a URL or a kind word replaces an unknown kind; an
@@ -625,6 +652,60 @@ export interface Buckets {
   commands: string[]
   prose: string[]
   outputs: ToolOutput[]
+}
+
+/**
+ * Chunked twin of `messageBuckets` for hosts with a CPU slice: identical
+ * buckets, but awaits `yieldNow` every 64 messages so no synchronous
+ * stretch runs long on mega-transcripts (host-object part walks are the
+ * expensive part in interpreted runtimes).
+ */
+export const messageBucketsAsync = async (
+  messages: readonly unknown[],
+  yieldNow: () => Promise<unknown> = async () => {},
+): Promise<Buckets> => {
+  const buckets: Buckets = { user: [], commands: [], prose: [], outputs: [] }
+  let sinceYield = 0
+  for (const message of messages) {
+    if (!message || typeof message !== "object") continue
+    const m = message as { type?: unknown; text?: unknown; content?: unknown }
+    if (m.type === "user" && typeof m.text === "string") {
+      buckets.user.push(m.text)
+    } else if (m.type === "assistant" && Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (!part || typeof part !== "object") continue
+        const p = part as { type?: unknown; text?: unknown; state?: unknown }
+        if ((p.type === "text" || p.type === "reasoning") && typeof p.text === "string") {
+          buckets.prose.push(p.text)
+          continue
+        }
+        if (p.type !== "tool") continue
+        const state = p.state as { status?: unknown; input?: unknown; content?: unknown } | undefined
+        if (!state || state.status !== "completed") continue
+        let command: string | undefined
+        if (state.input && typeof state.input === "object") {
+          const raw = (state.input as { command?: unknown }).command
+          if (typeof raw === "string") {
+            buckets.commands.push(raw)
+            command = raw
+          }
+        }
+        const texts: string[] = []
+        if (Array.isArray(state.content))
+          for (const block of state.content)
+            if (block && typeof block === "object" && (block as { type?: unknown }).type === "text") {
+              const text = (block as { text?: unknown }).text
+              if (typeof text === "string") texts.push(text)
+            }
+        if (texts.length > 0) buckets.outputs.push({ ...(command ? { command } : {}), texts })
+      }
+    }
+    if (++sinceYield >= 64) {
+      sinceYield = 0
+      await yieldNow()
+    }
+  }
+  return buckets
 }
 
 export const messageBuckets = (messages: readonly unknown[]): Buckets => {

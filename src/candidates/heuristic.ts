@@ -9,7 +9,7 @@
  * guard stays: paying hydrate+LLM for 50 `gh run list` rows is never worth it.
  */
 
-import { collectScan, deliberateRefs, finishScan, LISTING_THRESHOLD, listedRunKeys, scanCommandDetailed, scanDetailed, stripCode } from "../extract"
+import { collectScan, deliberateRefs, finishScan, LISTING_THRESHOLD, listedRunKeys, mergeDetailed, scanCommandDetailed, scanDetailed, stripCodeChunked } from "../extract"
 import type { Buckets, ScanCollected, TieredRef } from "../extract"
 import { refKey } from "../model"
 import type { Lexicon } from "../providers/lexicon"
@@ -17,7 +17,7 @@ import type { RepoRef } from "../model"
 import { PERMISSIVE_LISTING_THRESHOLD } from "./constants"
 import type { CandidateSnippet } from "./types"
 
-const CHUNK_CHARS = 16_384
+const CHUNK_CHARS = 1_024
 
 /**
  * Line-aligned pieces of at most CHUNK_CHARS for one text. Refs are
@@ -65,6 +65,7 @@ export const heuristicExtractAsync = async (
   lexicons: readonly Lexicon[] = [],
   mode: "strict" | "permissive" = "strict",
   yieldNow: () => Promise<unknown> = async () => {},
+  onProgress?: (scannedChars: number) => void,
 ): Promise<{ refs: TieredRef[]; snippets: Map<string, CandidateSnippet> }> => {
   const listingThreshold = mode === "strict" ? LISTING_THRESHOLD : PERMISSIVE_LISTING_THRESHOLD
   const tierRank: Record<TieredRef["tier"], number> = { user: 0, command: 1, prose: 2, output: 3 }
@@ -79,17 +80,29 @@ export const heuristicExtractAsync = async (
   }
 
   let scannedChars = 0
+  let totalScanned = 0
   const maybeYield = async (chars: number): Promise<void> => {
     scannedChars += chars
+    totalScanned += chars
+    onProgress?.(totalScanned)
     if (scannedChars >= CHUNK_CHARS) {
       scannedChars = 0
       await yieldNow()
     }
   }
   const scanText = async (text: string, isCommand: boolean): Promise<DetailedRef[]> => {
-    // Commands are short and clause-shaped; scan them whole as sync does.
-    if (isCommand) return scanCommandDetailed(text, repo, lexicons)
-    const source = stripCode(text)
+    if (isCommand) {
+      // Clause-shaped texts are normally short; oversized ones scan in
+      // pieces and merge through the same dedupe sync applies within a call.
+      if (text.length <= CHUNK_CHARS) return scanCommandDetailed(text, repo, lexicons)
+      const merged = new Map<string, DetailedRef>()
+      for (const piece of splitPieces(text)) {
+        for (const ref of scanCommandDetailed(piece, repo, lexicons)) mergeDetailed(merged, ref)
+        await maybeYield(piece.length)
+      }
+      return [...merged.values()]
+    }
+    const source = stripCodeChunked(text)
     const collected: ScanCollected[] = []
     for (const piece of splitPieces(source)) {
       collected.push(collectScan(piece, repo, lexicons))
@@ -142,7 +155,7 @@ export const heuristicExtractAsync = async (
       await maybeYield(text.length)
       return
     }
-    for (const piece of splitPieces(stripCode(text))) {
+    for (const piece of splitPieces(stripCodeChunked(text))) {
       if (snippets.size >= wanted.size) return
       const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons)
       for (const ref of scanned) {

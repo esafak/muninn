@@ -10,7 +10,7 @@
 import type { Rpc } from "@opencode/plugin/rpc"
 import type { MuninnRpc } from "../rpc"
 import { associate } from "../associate"
-import { messageBuckets, WIRE_REF_CAP, wireRefs } from "../extract"
+import { messageBuckets, messageBucketsAsync, WIRE_REF_CAP, wireRefs } from "../extract"
 import type { TieredRef } from "../extract"
 import {
   commitDiscovery,
@@ -113,21 +113,49 @@ export const setup = (ctx: WindowContext): void => {
   const changed = ctx.CreateSignal()
   // Slow-stretch telemetry for the host CPU slice: sync segments over 50ms
   // are recorded (label + duration) and surfaced in the debug footer, so a
-  // >250ms slice-stop names its stretch without opening DevTools.
+  // >250ms slice-stop names its stretch without opening DevTools. The ring
+  // and the in-flight phase marker persist in the durable diagnostics store:
+  // a slice-stop is uncatchable (finally blocks do not run), so the phase
+  // written before a segment survives reload/restart and the next half's
+  // footer shows `died-in:<phase>` for the segment that never returned.
   const slowSpots: { label: string; ms: number }[] = []
+  const diagnosticsStore = storeService.Value<{ slow?: { label: string; ms: number }[]; phase?: string }>("diagnostics", {})
+  let currentPhase: string | undefined
+  const persistDiagnostics = (): void => {
+    diagnosticsStore.Set({ slow: [...slowSpots], ...(currentPhase ? { phase: currentPhase } : {}) })
+  }
+  const setPhase = (label: string): void => {
+    if (currentPhase === label) return
+    currentPhase = label
+    persistDiagnostics()
+  }
+  const clearPhase = (label?: string): void => {
+    if (currentPhase === undefined || (label !== undefined && currentPhase !== label && !currentPhase.startsWith(`${label}:`))) return
+    currentPhase = undefined
+    persistDiagnostics()
+  }
   const recordSlow = (label: string, startedAt: number): void => {
     const ms = Math.round(sys.Now() - startedAt)
     if (ms <= 50) return
     slowSpots.push({ label, ms })
     if (slowSpots.length > 3) slowSpots.shift()
+    persistDiagnostics()
   }
   const timedSync = <T,>(label: string, run: () => T): T => {
     const startedAt = sys.Now()
+    setPhase(label)
     try {
       return run()
     } finally {
       recordSlow(label, startedAt)
+      clearPhase(label)
     }
+  }
+  {
+    const persisted = diagnosticsStore.Get()
+    for (const spot of persisted.slow ?? []) slowSpots.push(spot)
+    if (persisted.phase) slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 })
+    while (slowSpots.length > 3) slowSpots.shift()
   }
   let disposed = false
   const disposers: Array<() => void> = []
@@ -757,14 +785,34 @@ export const setup = (ctx: WindowContext): void => {
   // The old Solid memos recomputed only when their tracked reads changed;
   // these read the fetched projection on every call, so cache by identity:
   // the projection array is replaced wholesale on each fetch.
+  // Buckets are computed only by the chunked async pass in ensureBuckets:
+  // a synchronous first pass over a mega-transcript's host-object parts can
+  // outrun the CPU slice (and an uncatchable slice-stop records nothing).
+  // Sync readers get the cached value or the shared empty buckets.
+  const EMPTY_BUCKETS: ReturnType<typeof messageBuckets> = { user: [], commands: [], prose: [], outputs: [] }
   let bucketsCache: { messages: readonly unknown[]; value: ReturnType<typeof messageBuckets> } | undefined
-  const buckets = createMemo(() => {
+  let bucketsInFlight: { messages: readonly unknown[]; promise: Promise<ReturnType<typeof messageBuckets>> } | undefined
+  const buckets = createMemo((): ReturnType<typeof messageBuckets> => {
+    const messages = messageList()
+    return bucketsCache && bucketsCache.messages === messages ? bucketsCache.value : EMPTY_BUCKETS
+  })
+  const ensureBuckets = async (): Promise<ReturnType<typeof messageBuckets>> => {
     const messages = messageList()
     if (bucketsCache && bucketsCache.messages === messages) return bucketsCache.value
-    const value = timedSync("buckets", () => messageBuckets(messages))
-    bucketsCache = { messages, value }
-    return value
-  })
+    if (bucketsInFlight && bucketsInFlight.messages === messages) return bucketsInFlight.promise
+    setPhase("buckets")
+    const promise = messageBucketsAsync(messages, () => task.wait(0)).then((value) => {
+      if (messageList() === messages) bucketsCache = { messages, value }
+      return value
+    })
+    bucketsInFlight = { messages, promise }
+    try {
+      return await promise
+    } finally {
+      clearPhase("buckets")
+      if (bucketsInFlight?.promise === promise) bucketsInFlight = undefined
+    }
+  }
 
   /** Toggle for the one-shot decision-model judge; off keeps heuristic tier rules. */
   const decisionModelsEnabled = () => stores.settings.Get().decisionModelsEnabled === true
@@ -808,6 +856,7 @@ export const setup = (ctx: WindowContext): void => {
       : EMPTY_EXTRACTED
   })
   const ensureExtracted = async (): Promise<ExtractedValue> => {
+    await ensureBuckets()
     const current = extractedKeyNow()
     if (
       extractedCache &&
@@ -823,8 +872,13 @@ export const setup = (ctx: WindowContext): void => {
       extractedInFlight.permissive === current.permissive
     )
       return extractedInFlight.promise
-    const promise = heuristicExtractAsync(current.buckets, current.repo, [githubLexicon], current.permissive ? "permissive" : "strict", () =>
-      task.wait(0),
+    const promise = heuristicExtractAsync(
+      current.buckets,
+      current.repo,
+      [githubLexicon],
+      current.permissive ? "permissive" : "strict",
+      () => task.wait(0),
+      (scanned) => setPhase(`extract:${scanned}`),
     ).then((value) => {
       const now = extractedKeyNow()
       if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive) {
@@ -837,9 +891,14 @@ export const setup = (ctx: WindowContext): void => {
       return value
     })
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise }
+    const extractStartedAt = sys.Now()
+    setPhase("extract")
     try {
-      return await promise
+      const value = await promise
+      recordSlow("extract", extractStartedAt)
+      return value
     } finally {
+      clearPhase("extract")
       if (extractedInFlight?.promise === promise) extractedInFlight = undefined
     }
   }
@@ -1172,6 +1231,7 @@ export const setup = (ctx: WindowContext): void => {
     }
     try {
       const judgeBuildStartedAt = sys.Now()
+      setPhase("judge-build")
       // Validate like hydration: invalid numbers drop out instead of wedging
       // the whole judge call. The wire cap keeps the most deliberate tiers.
       const wire = wireRefs(foundRefs)
@@ -1208,6 +1268,7 @@ export const setup = (ctx: WindowContext): void => {
         }))
       }).slice(0, 64)
       recordSlow("judge-build", judgeBuildStartedAt)
+      clearPhase("judge-build")
       const judged = await rpcCall<"judge">("judge", { directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), candidates })
         .catch(() => undefined)
       // Commit or clear under the same freshness guard: a stale success must
@@ -3340,7 +3401,7 @@ export const setup = (ctx: WindowContext): void => {
       .join(", ")}`
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : ""
     const pullEvidence = pillPullDiagnostics(lead)
-    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => `${spot.label} ${spot.ms}ms`).join(", ")}` : ""}`
+    return `mn gui ${__MN_BUILD__}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => (spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label)).join(", ")}` : ""}`
   }
 
   /** The braille spinner frames for the pill's pending-merge indicator. The host

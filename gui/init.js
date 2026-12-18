@@ -1219,6 +1219,23 @@ var associate = (entities, branchRuns = [], sessionBranch) => {
 
 // src/extract.ts
 var stripCode = (text) => text.replace(/```[\s\S]*?```/g, " ").replace(/~~~[\s\S]*?~~~/g, " ").replace(/`[^`\n]*`/g, " ");
+var stripFencePass = (text, marker) => {
+  let out = "";
+  let i = 0;
+  for (;; ) {
+    const open = text.indexOf(marker, i);
+    if (open === -1)
+      return out + text.slice(i);
+    const close = text.indexOf(marker, open + marker.length);
+    if (close === -1)
+      return out + text.slice(i);
+    out += text.slice(i, open) + " ";
+    i = close + marker.length;
+  }
+};
+var stripCodeChunked = (text) => stripFencePass(stripFencePass(text, "```"), "~~~").split(`
+`).map((line) => line.replace(/`[^`\n]*`/g, " ")).join(`
+`);
 var stripQuoted = (text) => {
   let out = "";
   let inSingle = false;
@@ -1645,50 +1662,53 @@ var listedRunKeys = (refs) => {
     return new Set;
   return new Set(runRefs.filter((ref) => ref.origin !== "kindword").map((ref) => refKey(ref)));
 };
-var messageBuckets = (messages) => {
+var messageBucketsAsync = async (messages, yieldNow = async () => {}) => {
   const buckets = { user: [], commands: [], prose: [], outputs: [] };
+  let sinceYield = 0;
   for (const message of messages) {
     if (!message || typeof message !== "object")
       continue;
     const m = message;
     if (m.type === "user" && typeof m.text === "string") {
       buckets.user.push(m.text);
-      continue;
-    }
-    if (m.type !== "assistant" || !Array.isArray(m.content))
-      continue;
-    for (const part of m.content) {
-      if (!part || typeof part !== "object")
-        continue;
-      const p = part;
-      if ((p.type === "text" || p.type === "reasoning") && typeof p.text === "string") {
-        buckets.prose.push(p.text);
-        continue;
-      }
-      if (p.type !== "tool")
-        continue;
-      const state = p.state;
-      if (!state || state.status !== "completed")
-        continue;
-      let command;
-      if (state.input && typeof state.input === "object") {
-        const raw = state.input.command;
-        if (typeof raw === "string") {
-          buckets.commands.push(raw);
-          command = raw;
+    } else if (m.type === "assistant" && Array.isArray(m.content)) {
+      for (const part of m.content) {
+        if (!part || typeof part !== "object")
+          continue;
+        const p = part;
+        if ((p.type === "text" || p.type === "reasoning") && typeof p.text === "string") {
+          buckets.prose.push(p.text);
+          continue;
         }
-      }
-      const texts = [];
-      if (Array.isArray(state.content)) {
-        for (const block of state.content)
-          if (block && typeof block === "object" && block.type === "text") {
-            const text = block.text;
-            if (typeof text === "string")
-              texts.push(text);
+        if (p.type !== "tool")
+          continue;
+        const state = p.state;
+        if (!state || state.status !== "completed")
+          continue;
+        let command;
+        if (state.input && typeof state.input === "object") {
+          const raw = state.input.command;
+          if (typeof raw === "string") {
+            buckets.commands.push(raw);
+            command = raw;
           }
+        }
+        const texts = [];
+        if (Array.isArray(state.content)) {
+          for (const block of state.content)
+            if (block && typeof block === "object" && block.type === "text") {
+              const text = block.text;
+              if (typeof text === "string")
+                texts.push(text);
+            }
+        }
+        if (texts.length > 0)
+          buckets.outputs.push({ ...command ? { command } : {}, texts });
       }
-      if (texts.length > 0)
-        buckets.outputs.push({ ...command ? { command } : {}, texts });
+    }
+    if (++sinceYield >= 64) {
+      sinceYield = 0;
+      await yieldNow();
     }
   }
   return buckets;
@@ -1968,7 +1988,7 @@ var snippetWindow = (snippet, number, max = 800) => {
 var PERMISSIVE_LISTING_THRESHOLD = 10;
 
 // src/candidates/heuristic.ts
-var CHUNK_CHARS = 16384;
+var CHUNK_CHARS = 1024;
 var splitPieces = (text) => {
   if (text.length <= CHUNK_CHARS)
     return [text];
@@ -1995,7 +2015,7 @@ var splitPieces = (text) => {
   flush();
   return pieces;
 };
-var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict", yieldNow = async () => {}) => {
+var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict", yieldNow = async () => {}, onProgress) => {
   const listingThreshold = mode === "strict" ? LISTING_THRESHOLD : PERMISSIVE_LISTING_THRESHOLD;
   const tierRank = { user: 0, command: 1, prose: 2, output: 3 };
   const byKey = new Map;
@@ -2008,17 +2028,29 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
     }
   };
   let scannedChars = 0;
+  let totalScanned = 0;
   const maybeYield = async (chars) => {
     scannedChars += chars;
+    totalScanned += chars;
+    onProgress?.(totalScanned);
     if (scannedChars >= CHUNK_CHARS) {
       scannedChars = 0;
       await yieldNow();
     }
   };
   const scanText = async (text, isCommand) => {
-    if (isCommand)
-      return scanCommandDetailed(text, repo, lexicons);
-    const source = stripCode(text);
+    if (isCommand) {
+      if (text.length <= CHUNK_CHARS)
+        return scanCommandDetailed(text, repo, lexicons);
+      const merged = new Map;
+      for (const piece of splitPieces(text)) {
+        for (const ref of scanCommandDetailed(piece, repo, lexicons))
+          mergeDetailed(merged, ref);
+        await maybeYield(piece.length);
+      }
+      return [...merged.values()];
+    }
+    const source = stripCodeChunked(text);
     const collected = [];
     for (const piece of splitPieces(source)) {
       collected.push(collectScan(piece, repo, lexicons));
@@ -2071,7 +2103,7 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
       await maybeYield(text.length);
       return;
     }
-    for (const piece of splitPieces(stripCode(text))) {
+    for (const piece of splitPieces(stripCodeChunked(text))) {
       if (snippets.size >= wanted.size)
         return;
       const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons);
@@ -3159,6 +3191,23 @@ var setup = (ctx) => {
   const t = (key, args) => I18n.T(key, args);
   const changed = ctx.CreateSignal();
   const slowSpots = [];
+  const diagnosticsStore = storeService.Value("diagnostics", {});
+  let currentPhase;
+  const persistDiagnostics = () => {
+    diagnosticsStore.Set({ slow: [...slowSpots], ...currentPhase ? { phase: currentPhase } : {} });
+  };
+  const setPhase = (label) => {
+    if (currentPhase === label)
+      return;
+    currentPhase = label;
+    persistDiagnostics();
+  };
+  const clearPhase = (label) => {
+    if (currentPhase === undefined || label !== undefined && currentPhase !== label && !currentPhase.startsWith(`${label}:`))
+      return;
+    currentPhase = undefined;
+    persistDiagnostics();
+  };
   const recordSlow = (label, startedAt) => {
     const ms = Math.round(sys.Now() - startedAt);
     if (ms <= 50)
@@ -3166,15 +3215,27 @@ var setup = (ctx) => {
     slowSpots.push({ label, ms });
     if (slowSpots.length > 3)
       slowSpots.shift();
+    persistDiagnostics();
   };
   const timedSync = (label, run) => {
     const startedAt = sys.Now();
+    setPhase(label);
     try {
       return run();
     } finally {
       recordSlow(label, startedAt);
+      clearPhase(label);
     }
   };
+  {
+    const persisted = diagnosticsStore.Get();
+    for (const spot of persisted.slow ?? [])
+      slowSpots.push(spot);
+    if (persisted.phase)
+      slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 });
+    while (slowSpots.length > 3)
+      slowSpots.shift();
+  }
   let disposed = false;
   const disposers = [];
   const onCleanup = (dispose) => {
@@ -3616,15 +3677,34 @@ ${session()?.directory ?? ""}`;
     const current = session();
     return current && projectedFor === current.id ? projectedMessages : EMPTY_MESSAGES;
   };
+  const EMPTY_BUCKETS = { user: [], commands: [], prose: [], outputs: [] };
   let bucketsCache;
+  let bucketsInFlight;
   const buckets = createMemo(() => {
+    const messages = messageList();
+    return bucketsCache && bucketsCache.messages === messages ? bucketsCache.value : EMPTY_BUCKETS;
+  });
+  const ensureBuckets = async () => {
     const messages = messageList();
     if (bucketsCache && bucketsCache.messages === messages)
       return bucketsCache.value;
-    const value = timedSync("buckets", () => messageBuckets(messages));
-    bucketsCache = { messages, value };
-    return value;
-  });
+    if (bucketsInFlight && bucketsInFlight.messages === messages)
+      return bucketsInFlight.promise;
+    setPhase("buckets");
+    const promise = messageBucketsAsync(messages, () => task.wait(0)).then((value) => {
+      if (messageList() === messages)
+        bucketsCache = { messages, value };
+      return value;
+    });
+    bucketsInFlight = { messages, promise };
+    try {
+      return await promise;
+    } finally {
+      clearPhase("buckets");
+      if (bucketsInFlight?.promise === promise)
+        bucketsInFlight = undefined;
+    }
+  };
   const decisionModelsEnabled = () => stores.settings.Get().decisionModelsEnabled === true;
   const candidateProviderID = () => {
     const stored = stores.settings.Get().candidateProviderID;
@@ -3643,12 +3723,13 @@ ${session()?.directory ?? ""}`;
     return extractedCache && extractedCache.buckets === current.buckets && extractedCache.repoKey === current.repoKey && extractedCache.permissive === current.permissive ? extractedCache.value : EMPTY_EXTRACTED;
   });
   const ensureExtracted = async () => {
+    await ensureBuckets();
     const current = extractedKeyNow();
     if (extractedCache && extractedCache.buckets === current.buckets && extractedCache.repoKey === current.repoKey && extractedCache.permissive === current.permissive)
       return extractedCache.value;
     if (extractedInFlight && extractedInFlight.buckets === current.buckets && extractedInFlight.repoKey === current.repoKey && extractedInFlight.permissive === current.permissive)
       return extractedInFlight.promise;
-    const promise = heuristicExtractAsync(current.buckets, current.repo, [githubLexicon], current.permissive ? "permissive" : "strict", () => task.wait(0)).then((value) => {
+    const promise = heuristicExtractAsync(current.buckets, current.repo, [githubLexicon], current.permissive ? "permissive" : "strict", () => task.wait(0), (scanned) => setPhase(`extract:${scanned}`)).then((value) => {
       const now = extractedKeyNow();
       if (now.buckets === current.buckets && now.repoKey === current.repoKey && now.permissive === current.permissive) {
         extractedCache = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, value };
@@ -3658,9 +3739,14 @@ ${session()?.directory ?? ""}`;
       return value;
     });
     extractedInFlight = { buckets: current.buckets, repoKey: current.repoKey, permissive: current.permissive, promise };
+    const extractStartedAt = sys.Now();
+    setPhase("extract");
     try {
-      return await promise;
+      const value = await promise;
+      recordSlow("extract", extractStartedAt);
+      return value;
     } finally {
+      clearPhase("extract");
       if (extractedInFlight?.promise === promise)
         extractedInFlight = undefined;
     }
@@ -3890,6 +3976,7 @@ ${session()?.directory ?? ""}`;
     };
     try {
       const judgeBuildStartedAt = sys.Now();
+      setPhase("judge-build");
       const wire = wireRefs(foundRefs);
       const candidates = wire.refs.flatMap((ref) => {
         const snippet = snippets().get(refKey(ref));
@@ -3923,6 +4010,7 @@ ${session()?.directory ?? ""}`;
         }));
       }).slice(0, 64);
       recordSlow("judge-build", judgeBuildStartedAt);
+      clearPhase("judge-build");
       const judged = await rpcCall("judge", { directory, providerID, ...judgedModel ? { model: judgedModel } : {}, candidates }).catch(() => {
         return;
       });
@@ -5449,7 +5537,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"90a4779+00:33:29"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => `${spot.label} ${spot.ms}ms`).join(", ")}` : ""}`;
+    return `mn gui ${"6c109e3+03:05:31"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;

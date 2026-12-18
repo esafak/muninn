@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { deliberateRefs, messageBuckets, messagesText, scan, scanCommandDetailed, textToScan, LISTING_THRESHOLD, RUN_LISTING_LIMIT, WIRE_REF_CAP, scanDetailed, wireRefs, commandSegments, splitTokens, splitTopLevel, stripQuoted, unquoteToken } from "./extract"
+import { deliberateRefs, messageBuckets, messageBucketsAsync, messagesText, stripCode, stripCodeChunked, scan, scanCommandDetailed, textToScan, LISTING_THRESHOLD, RUN_LISTING_LIMIT, WIRE_REF_CAP, scanDetailed, wireRefs, commandSegments, splitTokens, splitTopLevel, stripQuoted, unquoteToken } from "./extract"
 import type { TieredRef } from "./extract"
 import { githubLexicon } from "./providers/github/lexicon"
 import type { RepoRef } from "./model"
@@ -664,4 +664,58 @@ describe("wireRefs", () => {
     expect(wire.refs.map((ref) => ref.number)).toEqual([1, 2])
     expect(wire.capped).toBe(true)
   })
+})
+
+describe("messageBucketsAsync", () => {
+  test("matches sync buckets and yields between batches", async () => {
+    const messages: unknown[] = []
+    for (let i = 0; i < 200; i++) {
+      if (i % 3 === 0) messages.push({ type: "user", text: `user ${i} PR ${1000 + i}` })
+      else if (i % 3 === 1)
+        messages.push({
+          type: "assistant",
+          content: [
+            { type: "text", text: `prose ${i}` },
+            {
+              type: "tool",
+              state: {
+                status: "completed",
+                input: { command: `gh pr view ${2000 + i}` },
+                content: [{ type: "text", text: `output ${i} https://github.com/sst/opencode/pull/${3000 + i}` }],
+              },
+            },
+          ],
+        })
+      else messages.push({ type: "assistant", content: [{ type: "reasoning", text: `thinking ${i}` }] })
+    }
+    let yields = 0
+    const actual = await messageBucketsAsync(messages, async () => {
+      yields++
+    })
+    expect(actual).toEqual(messageBuckets(messages))
+    expect(yields).toBeGreaterThan(0)
+  })
+
+  test("empty input stays empty", async () => {
+    expect(await messageBucketsAsync([])).toEqual({ user: [], commands: [], prose: [], outputs: [] })
+  })
+})
+
+describe("stripCodeChunked matches stripCode", () => {
+  const cases: string[] = [
+    "plain text with `inline code` and PR 12",
+    "before\n```\nPR 999999 inside fence\nmore code\n```\nafter PR 12",
+    "unmatched fence ```\nPR 12 stays",
+    "~~~\nPR 999999 tilde fenced\n~~~\nafter",
+    "```\n~~~ nested other marker\n```\nkept",
+    "`a` and `b` two spans PR 12 `c`",
+    "no markers at all PR 12",
+    "````four backticks```` PR 12 ``unclosed",
+  ]
+
+  for (const [index, text] of cases.entries()) {
+    test(`case ${index}`, () => {
+      expect(stripCodeChunked(text)).toBe(stripCode(text))
+    })
+  }
 })

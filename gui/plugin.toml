@@ -29,3 +29,6 @@ name = "declinedCleanups"
 
 [[stores]]
 name = "pendingCleanups"
+
+[[stores]]
+name = "diagnostics"
