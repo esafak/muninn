@@ -5590,7 +5590,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"aeec17b+04:11:34"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
+    return `mn gui ${"287d04c+04:22:22"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;

@@ -93,13 +93,15 @@ export const heuristicExtractAsync = async (
   const scanText = async (text: string, isCommand: boolean): Promise<DetailedRef[]> => {
     if (isCommand) {
       if (text.length <= CHUNK_CHARS) return scanCommandDetailed(text, repo, lexicons)
-      // Oversized commands: scan per top-level clause (quote-aware splits
-      // keep quoted bodies intact), but collect scanDetailed-shaped pieces
-      // and finish globally — explicit-number suppression must span clauses
-      // exactly as a whole-text scan applies it. scanCommandRefs results
-      // merge after, mirroring scanCommandDetailed's own ordering. A clause
-      // longer than one chunk scans only its first piece: refs deeper in a
-      // huge quoted body are lost (bounded damage) rather than misread.
+      // Oversized commands: CLI addressing scans per top-level clause
+      // (quote-aware splits keep quoted bodies intact); a clause longer
+      // than one chunk scans only its first piece — refs deeper in a huge
+      // quoted body are lost (bounded damage) rather than misread. The
+      // scanDetailed portion below scans globally stripped pieces instead
+      // and finishes globally, so explicit-number suppression spans the
+      // whole command exactly as a whole-text scan applies it.
+      // scanCommandRefs results merge after, mirroring
+      // scanCommandDetailed's own ordering.
       const collected: ScanCollected[] = []
       const commandRefs: DetailedRef[] = []
       for (const clause of splitTopLevel(text)) {
