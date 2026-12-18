@@ -1989,31 +1989,86 @@ var PERMISSIVE_LISTING_THRESHOLD = 10;
 
 // src/candidates/heuristic.ts
 var CHUNK_CHARS = 1024;
-var splitPieces = (text) => {
-  if (text.length <= CHUNK_CHARS)
-    return [text];
-  const pieces = [];
-  let current = "";
-  const flush = () => {
-    if (current)
-      pieces.push(current);
-    current = "";
-  };
-  for (const line of text.split(`
-`)) {
-    if (line.length > CHUNK_CHARS) {
-      flush();
-      for (let at = 0;at < line.length; at += CHUNK_CHARS)
-        pieces.push(line.slice(at, at + CHUNK_CHARS));
+var stripInlineChunked = (text) => {
+  const parts = [];
+  let i = 0;
+  for (;; ) {
+    const open = text.indexOf("`", i);
+    if (open === -1) {
+      parts.push(text.slice(i));
+      break;
+    }
+    const close = text.indexOf("`", open + 1);
+    if (close === -1) {
+      parts.push(text.slice(i));
+      break;
+    }
+    parts.push(text.slice(i, open) + " ");
+    i = close + 1;
+  }
+  return parts.join("");
+};
+var stripLineChunked = (line, state) => {
+  const parts = [];
+  let rest = line;
+  while (rest.length > 0) {
+    if (state.fence) {
+      const idx = rest.indexOf(state.fence);
+      if (idx === -1) {
+        rest = "";
+        break;
+      }
+      parts.push(" ");
+      rest = rest.slice(idx + state.fence.length);
+      state.fence = null;
       continue;
     }
-    if (current && current.length + line.length + 1 > CHUNK_CHARS)
-      flush();
-    current += (current ? `
-` : "") + line;
+    const bt = rest.indexOf("```");
+    const til = rest.indexOf("~~~");
+    const open = bt === -1 ? til : til === -1 ? bt : Math.min(bt, til);
+    if (open === -1) {
+      parts.push(stripInlineChunked(rest));
+      rest = "";
+      break;
+    }
+    const marker = rest.startsWith("```", open) ? "```" : "~~~";
+    parts.push(stripInlineChunked(rest.slice(0, open)) + " ");
+    rest = rest.slice(open + marker.length);
+    state.fence = marker;
   }
-  flush();
-  return pieces;
+  return parts.join("");
+};
+var eachStrippedPiece = async (text, onPiece) => {
+  const state = { fence: null };
+  let piece = "";
+  const flush = async () => {
+    if (!piece)
+      return;
+    const ready = piece;
+    piece = "";
+    await onPiece(ready);
+  };
+  let start = 0;
+  while (start <= text.length) {
+    const nl = text.indexOf(`
+`, start);
+    const rawLine = nl >= 0 ? text.slice(start, nl) : text.slice(start);
+    const stripped = stripLineChunked(rawLine, state);
+    if (stripped.length > CHUNK_CHARS) {
+      await flush();
+      for (let at = 0;at < stripped.length; at += CHUNK_CHARS)
+        await onPiece(stripped.slice(at, at + CHUNK_CHARS));
+    } else {
+      if (piece && piece.length + stripped.length + 1 > CHUNK_CHARS)
+        await flush();
+      piece += (piece ? `
+` : "") + stripped;
+    }
+    if (nl < 0)
+      break;
+    start = nl + 1;
+  }
+  await flush();
 };
 var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict", yieldNow = async () => {}, onProgress) => {
   const listingThreshold = mode === "strict" ? LISTING_THRESHOLD : PERMISSIVE_LISTING_THRESHOLD;
@@ -2043,19 +2098,21 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
       if (text.length <= CHUNK_CHARS)
         return scanCommandDetailed(text, repo, lexicons);
       const merged = new Map;
-      for (const piece of splitPieces(text)) {
+      for (const clause of splitTopLevel(text)) {
+        const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS);
         for (const ref of scanCommandDetailed(piece, repo, lexicons))
           mergeDetailed(merged, ref);
-        await maybeYield(piece.length);
+        await maybeYield(clause.text.length);
       }
       return [...merged.values()];
     }
-    const source = stripCodeChunked(text);
+    if (text.length <= CHUNK_CHARS)
+      return finishScan([collectScan(stripCodeChunked(text), repo, lexicons)]);
     const collected = [];
-    for (const piece of splitPieces(source)) {
+    await eachStrippedPiece(text, async (piece) => {
       collected.push(collectScan(piece, repo, lexicons));
       await maybeYield(piece.length);
-    }
+    });
     return finishScan(collected);
   };
   const addBlock = async (text, tier, isCommand = false) => {
@@ -2103,7 +2160,7 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
       await maybeYield(text.length);
       return;
     }
-    for (const piece of splitPieces(stripCodeChunked(text))) {
+    await eachStrippedPiece(text, async (piece) => {
       if (snippets.size >= wanted.size)
         return;
       const scanned = isCommand ? scanCommandDetailed(piece, repo, lexicons) : scanDetailed(piece, repo, lexicons);
@@ -2113,7 +2170,7 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
           snippets.set(key, { text: piece, ...command ? { command } : {} });
       }
       await maybeYield(piece.length);
-    }
+    });
   };
   for (const text of buckets.user)
     await consider(text);
@@ -5537,7 +5594,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"6c109e3+03:05:31"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
+    return `mn gui ${"edc4ca7+03:16:13"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;

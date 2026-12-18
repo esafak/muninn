@@ -105,6 +105,20 @@ describe("heuristicExtractAsync matches heuristicExtract", () => {
     expect(snippet?.text).toContain("gh pr view 4244")
   })
 
+  test("oversized quoted command body does not leak refs from inside quotes", async () => {
+    const filler = "x".repeat(900)
+    const buckets: Buckets = {
+      user: [],
+      commands: [`gh pr view 123 --body "${filler} gh pr view 456 ${filler}"`],
+      prose: [],
+      outputs: [],
+    }
+    const sync = heuristicExtract(buckets, repo, [githubLexicon], "strict")
+    const actual = await heuristicExtractAsync(buckets, repo, [githubLexicon], "strict")
+    expect(sync.refs.map((r) => r.number)).toEqual([123])
+    expect(actual.refs.map((r) => r.number)).toEqual([123])
+  })
+
   test("empty buckets stay empty", async () => {
     const actual = await heuristicExtractAsync({ user: [], commands: [], prose: [], outputs: [] }, repo, [githubLexicon])
     expect(actual.refs).toEqual([])
