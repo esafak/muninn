@@ -63,6 +63,7 @@ import {
   type DialogService,
   type I18nService,
   type LayoutService,
+  type MenuService,
   type ServerService,
   type SessionInfo,
   type SessionsService,
@@ -121,8 +122,15 @@ export const setup = (ctx: WindowContext): void => {
   const slowSpots: { label: string; ms: number }[] = []
   const diagnosticsStore = storeService.Value<{ slow?: { label: string; ms: number }[]; phase?: string }>("diagnostics", {})
   let currentPhase: string | undefined
-  const persistDiagnostics = (): void => {
-    diagnosticsStore.Set({ slow: [...slowSpots], ...(currentPhase ? { phase: currentPhase } : {}) })
+  let lastPersistAt = 0
+  const persistDiagnostics = (force = false): void => {
+    const now = sys.Now()
+    if (!force && now - lastPersistAt < 250) return
+    lastPersistAt = now
+    diagnosticsStore.Set({
+      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript"),
+      ...(currentPhase ? { phase: currentPhase } : {}),
+    })
   }
   const setPhase = (label: string): void => {
     if (currentPhase === label) return
@@ -139,23 +147,28 @@ export const setup = (ctx: WindowContext): void => {
     if (ms <= 50) return
     slowSpots.push({ label, ms })
     if (slowSpots.length > 3) slowSpots.shift()
-    persistDiagnostics()
+    persistDiagnostics(true)
   }
   const timedSync = <T,>(label: string, run: () => T): T => {
     const startedAt = sys.Now()
-    setPhase(label)
+    const marked = currentPhase === undefined
+    if (marked) setPhase(label)
     try {
       return run()
     } finally {
       recordSlow(label, startedAt)
-      clearPhase(label)
+      if (marked) clearPhase(label)
     }
   }
   {
     const persisted = diagnosticsStore.Get()
-    for (const spot of persisted.slow ?? []) slowSpots.push(spot)
+    for (const spot of persisted.slow ?? [])
+      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript") slowSpots.push(spot)
     if (persisted.phase) slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 })
     while (slowSpots.length > 3) slowSpots.shift()
+    // Clear the persisted phase now that it has been surfaced: the died-in
+    // entry itself is never written back (filtered in persistDiagnostics).
+    persistDiagnostics(true)
   }
   let disposed = false
   const disposers: Array<() => void> = []
@@ -1278,6 +1291,7 @@ export const setup = (ctx: WindowContext): void => {
         setVerdicts({ sessionID, directory, providerID, ...(judgedModel ? { model: judgedModel } : {}), kept: new Map(judged.verdicts.map((v) => [v.key, v.keep])) })
       else setVerdicts(undefined)
     } catch {
+      clearPhase("judge-build")
       if (fresh()) setVerdicts(undefined)
     }
   }
@@ -4475,6 +4489,7 @@ export const setup = (ctx: WindowContext): void => {
         }, [ui.icon(glyph.cross ? "mn-cross" : glyph.state === "unknown" ? "mn-unknown" : "mn-merge", { color: glyph.cross ? "status-danger" : "status-warning" })]),
         ui.text(`#${pull.number}`, { size: 11, color: "text-weak", mono: true }),
         ui.text(pull.title, {
+          minW: 0,
           size: 12,
           color: "text-base",
           truncate: true,
@@ -4489,13 +4504,10 @@ export const setup = (ctx: WindowContext): void => {
       const button = mergeButton(chain, pull, handlers, gates)
       if (button) children.push(button)
       children.push(
-        ui.iconButton({
-          icon: "mn-copy",
-          label: "Copy PR link",
-          help: "Copy PR link",
-          color: "text-weak",
-          onPress: () => copyLink(pull.url),
-        }),
+        ui.box(
+          { onPress: () => copyLink(pull.url), cursor: "pointer", label: "Copy PR link", help: "Copy PR link", pad: 4, radius: 6, hover: "surface-hover" },
+          [ui.icon("mn-copy", { size: 16, color: "text-weak" })],
+        ),
       )
       rows.push(ui.row({ align: "center", gap: 8, py: 5, px: 8, radius: 7, hover: "surface-hover", key: `pop-pr-${pull.number}` }, children))
     }
@@ -4505,6 +4517,7 @@ export const setup = (ctx: WindowContext): void => {
           ui.box({ help: t(`state.${issue.state}`) }, [ui.icon("mn-issue", { color: issue.state === "closed" ? "text-interactive" : "status-success" })]),
           ui.text(`#${issue.number}`, { size: 11, color: "text-weak", mono: true }),
           ui.text(issue.title, {
+            minW: 0,
             size: 12,
             color: "text-base",
             truncate: true,
@@ -4515,13 +4528,10 @@ export const setup = (ctx: WindowContext): void => {
               open(issue.url)
             },
           }),
-          ui.iconButton({
-            icon: "mn-copy",
-            label: "Copy issue link",
-            help: "Copy issue link",
-            color: "text-weak",
-            onPress: () => copyLink(issue.url),
-          }),
+          ui.box(
+            { onPress: () => copyLink(issue.url), cursor: "pointer", label: "Copy issue link", help: "Copy issue link", pad: 4, radius: 6, hover: "surface-hover" },
+            [ui.icon("mn-copy", { size: 16, color: "text-weak" })],
+          ),
         ]),
       )
     }
@@ -4532,6 +4542,7 @@ export const setup = (ctx: WindowContext): void => {
           ui.box({ help: t(`state.${run.status}`) }, [run.status === "running" ? ui.loader({}) : ui.icon(runGlyphIcon(run.status), { color: "text-weak" })]),
           ui.text(`#${run.id}`, { size: 11, color: "text-weak", mono: true }),
           ui.text(relatedPull ? `${run.name} · PR #${relatedPull.number}` : run.name, {
+            minW: 0,
             size: 12,
             color: "text-base",
             truncate: true,
@@ -4543,13 +4554,10 @@ export const setup = (ctx: WindowContext): void => {
               open(run.url)
             },
           }),
-          ui.iconButton({
-            icon: "mn-copy",
-            label: "Copy run link",
-            help: "Copy run link",
-            color: "text-weak",
-            onPress: () => copyLink(run.url),
-          }),
+          ui.box(
+            { onPress: () => copyLink(run.url), cursor: "pointer", label: "Copy run link", help: "Copy run link", pad: 4, radius: 6, hover: "surface-hover" },
+            [ui.icon("mn-copy", { size: 16, color: "text-weak" })],
+          ),
         ]),
       )
     }
@@ -4592,30 +4600,61 @@ export const setup = (ctx: WindowContext): void => {
       foot.push(
         ui.col({ gap: 7, pt: 8, px: 8, pb: 4, border: "border-weak", borderWidth: 1, key: "pop-foot" }, [
           ui.row({ align: "center", gap: 8, key: "pop-foot-line" }, [
-            ui.box({ grow: 1 }, [
-              ui.checkbox({
-                checked: armed,
-                text: "merge when ready",
-                help: toggleTitle,
-                onChange: (event: UiEvent) => void armPull(lead.pull, event.checked === true),
-              }),
-            ]),
-            ui.select({
-              label: "Merge method",
-              value: stores.settings.Get().mergeMethod,
-              options: [
-                { value: "squash", label: "squash" },
-                { value: "merge", label: "merge commit" },
-                { value: "rebase", label: "rebase" },
-              ],
-              onChange: (event: UiEvent) => {
-                const value = event.value
-                if (value === "squash" || value === "merge" || value === "rebase")
-                  updateStore(stores.settings, (draft) => {
-                    draft.mergeMethod = value
-                  })
-              },
+            ui.checkbox({
+              checked: armed,
+              text: "merge when ready",
+              help: toggleTitle,
+              onChange: (event: UiEvent) => void armPull(lead.pull, event.checked === true),
             }),
+            ui.spacer({}),
+            // Custom control (not ui.select): the host select left-aligns
+            // its value with no textAlign API, stranding the label at the
+            // box's left edge; this opens a host menu instead and
+            // end-aligns the current method against the chevron. The box
+            // shrink-wraps its contents (no fixed width).
+            ui.box(
+              {
+                key: "merge-method",
+                onPress: () => {
+                  const currentMethod = stores.settings.Get().mergeMethod
+                  void Menu.OpenAsync({
+                    anchorKey: "merge-method",
+                    label: "Merge method",
+                    align: "end",
+                    items: [
+                      { id: "squash", title: "squash", checked: currentMethod === "squash" },
+                      { id: "merge", title: "merge commit", checked: currentMethod === "merge" },
+                      { id: "rebase", title: "rebase", checked: currentMethod === "rebase" },
+                    ],
+                  }).then((picked) => {
+                    if (picked === "squash" || picked === "merge" || picked === "rebase")
+                      updateStore(stores.settings, (draft) => {
+                        draft.mergeMethod = picked
+                      })
+                  })
+                },
+                cursor: "pointer",
+                label: "Merge method",
+                help: "Merge method",
+                fill: "surface-2",
+                radius: 6,
+                border: "border-weak",
+                borderWidth: 1,
+              },
+              [
+                ui.row({ align: "center", gap: 4, px: 8, py: 5, key: "merge-method-row" }, [
+                  ui.text(
+                    stores.settings.Get().mergeMethod === "merge"
+                      ? "merge commit"
+                      : stores.settings.Get().mergeMethod === "rebase"
+                        ? "rebase"
+                        : "squash",
+                    { textAlign: "end", grow: 1, minW: 0, size: 12.5 },
+                  ),
+                  ui.icon("chevron-down", { size: 12, color: "text-weak" }),
+                ]),
+              ],
+            ),
           ]),
           ui.checkbox({
             checked: stores.settings.Get().deleteBranch,
@@ -4654,7 +4693,7 @@ export const setup = (ctx: WindowContext): void => {
         }),
       )
     }
-    return ui.col({ gap: 2, w: 340, maxW: 380, key: `slot-menu-${index}` }, [...pillChainRows(chain, close), ...foot])
+    return ui.col({ gap: 2, w: "full", maxW: 340, clip: true, key: `slot-menu-${index}` }, [...pillChainRows(chain, close), ...foot])
   }
 
   // ── Contributions ─────────────────────────────────────────────────────────
@@ -5136,6 +5175,7 @@ export const setup = (ctx: WindowContext): void => {
 
   // ── Wiring: session routing, transcript fetches, settings reactions ──────
   const Popover = ctx.GetService<{ Close(): void }>("Popover")
+  const Menu = ctx.GetService<MenuService>("Menu")
   const PopoverClose = (): void => Popover.Close()
 
   const judgeScope = (): string => `${decisionModelsEnabled()}|${candidateProviderID()}|${candidateModel()}`
@@ -5182,7 +5222,6 @@ export const setup = (ctx: WindowContext): void => {
   const fetchMessages = async (sessionID: string): Promise<FetchOutcome> => {
     if (fetchInFlight === sessionID) return "stale"
     fetchInFlight = sessionID
-    const fetchStartedAt = sys.Now()
     try {
       const messages = await client.sessionMessages(sessionID)
       if (disposed) return "stale"
@@ -5198,7 +5237,6 @@ export const setup = (ctx: WindowContext): void => {
       // path re-attempts the same version instead of stranding it.
       return session()?.id === sessionID ? "failed" : "stale"
     } finally {
-      recordSlow("fetch-transcript", fetchStartedAt)
       if (fetchInFlight === sessionID) fetchInFlight = ""
     }
   }

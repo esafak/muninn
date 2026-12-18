@@ -2070,8 +2070,12 @@ var heuristicExtractAsync = async (buckets, repo, lexicons = [], mode = "strict"
       const commandRefs = [];
       for (const clause of splitTopLevel(text)) {
         const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS);
-        collected.push(collectScan(stripCodeChunked(piece), repo, lexicons));
         commandRefs.push(...scanCommandRefs(piece, repo, lexicons));
+        await maybeYield(clause.text.length);
+      }
+      for (const clause of splitTopLevel(stripCodeChunked(text))) {
+        const piece = clause.text.length <= CHUNK_CHARS ? clause.text : clause.text.slice(0, CHUNK_CHARS);
+        collected.push(collectScan(piece, repo, lexicons));
         await maybeYield(clause.text.length);
       }
       const merged = new Map;
@@ -2843,6 +2847,7 @@ var runRow = (run, chain, runIndex, props) => {
       }),
       ui.box({ help: props.t(`state.${run.status}`) }, [statusIcon(run.status)]),
       ui.text(displayName, {
+        minW: 0,
         size: 13,
         lineHeight: 18,
         color: "text-weak",
@@ -2975,6 +2980,7 @@ var renderHistory = (props) => {
         help: "Click to copy PR URL",
         onPress: () => copyId(props.uiState, handlers, pull.url, copiedKey)
       }), ui.text(pull.title || `#${pull.number}`, {
+        minW: 0,
         size: 13,
         lineHeight: 18,
         color: "text-weak",
@@ -3019,6 +3025,7 @@ var renderHistory = (props) => {
           onPress: () => copyId(props.uiState, handlers, `#${issue.number}`, copiedKey)
         }),
         ui.text(issue.title || `#${issue.number}`, {
+          minW: 0,
           size: 13,
           lineHeight: 18,
           color: "text-weak",
@@ -3224,8 +3231,16 @@ var setup = (ctx) => {
   const slowSpots = [];
   const diagnosticsStore = storeService.Value("diagnostics", {});
   let currentPhase;
-  const persistDiagnostics = () => {
-    diagnosticsStore.Set({ slow: [...slowSpots], ...currentPhase ? { phase: currentPhase } : {} });
+  let lastPersistAt = 0;
+  const persistDiagnostics = (force = false) => {
+    const now = sys.Now();
+    if (!force && now - lastPersistAt < 250)
+      return;
+    lastPersistAt = now;
+    diagnosticsStore.Set({
+      slow: slowSpots.filter((spot) => !spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript"),
+      ...currentPhase ? { phase: currentPhase } : {}
+    });
   };
   const setPhase = (label) => {
     if (currentPhase === label)
@@ -3246,26 +3261,31 @@ var setup = (ctx) => {
     slowSpots.push({ label, ms });
     if (slowSpots.length > 3)
       slowSpots.shift();
-    persistDiagnostics();
+    persistDiagnostics(true);
   };
   const timedSync = (label, run) => {
     const startedAt = sys.Now();
-    setPhase(label);
+    const marked = currentPhase === undefined;
+    if (marked)
+      setPhase(label);
     try {
       return run();
     } finally {
       recordSlow(label, startedAt);
-      clearPhase(label);
+      if (marked)
+        clearPhase(label);
     }
   };
   {
     const persisted = diagnosticsStore.Get();
     for (const spot of persisted.slow ?? [])
-      slowSpots.push(spot);
+      if (!spot.label.startsWith("died-in:") && spot.label !== "fetch-transcript")
+        slowSpots.push(spot);
     if (persisted.phase)
       slowSpots.push({ label: `died-in:${persisted.phase}`, ms: 0 });
     while (slowSpots.length > 3)
       slowSpots.shift();
+    persistDiagnostics(true);
   }
   let disposed = false;
   const disposers = [];
@@ -4052,6 +4072,7 @@ ${session()?.directory ?? ""}`;
       else
         setVerdicts(undefined);
     } catch {
+      clearPhase("judge-build");
       if (fresh())
         setVerdicts(undefined);
     }
@@ -5568,7 +5589,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"402d353+03:20:18"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
+    return `mn gui ${"608d7c6+03:39:08"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}${slowSpots.length ? ` · slow ${slowSpots.map((spot) => spot.ms > 0 ? `${spot.label} ${spot.ms}ms` : spot.label).join(", ")}` : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;
@@ -6499,6 +6520,7 @@ ${options.description}` : ""}`) }
         }, [ui.icon(glyph.cross ? "mn-cross" : glyph.state === "unknown" ? "mn-unknown" : "mn-merge", { color: glyph.cross ? "status-danger" : "status-warning" })]),
         ui.text(`#${pull.number}`, { size: 11, color: "text-weak", mono: true }),
         ui.text(pull.title, {
+          minW: 0,
           size: 12,
           color: "text-base",
           truncate: true,
@@ -6513,13 +6535,7 @@ ${options.description}` : ""}`) }
       const button = mergeButton(chain, pull, handlers, gates);
       if (button)
         children.push(button);
-      children.push(ui.iconButton({
-        icon: "mn-copy",
-        label: "Copy PR link",
-        help: "Copy PR link",
-        color: "text-weak",
-        onPress: () => copyLink(pull.url)
-      }));
+      children.push(ui.box({ onPress: () => copyLink(pull.url), cursor: "pointer", label: "Copy PR link", help: "Copy PR link", pad: 4, radius: 6, hover: "surface-hover" }, [ui.icon("mn-copy", { size: 16, color: "text-weak" })]));
       rows.push(ui.row({ align: "center", gap: 8, py: 5, px: 8, radius: 7, hover: "surface-hover", key: `pop-pr-${pull.number}` }, children));
     }
     for (const issue of chain.issues) {
@@ -6527,6 +6543,7 @@ ${options.description}` : ""}`) }
         ui.box({ help: t(`state.${issue.state}`) }, [ui.icon("mn-issue", { color: issue.state === "closed" ? "text-interactive" : "status-success" })]),
         ui.text(`#${issue.number}`, { size: 11, color: "text-weak", mono: true }),
         ui.text(issue.title, {
+          minW: 0,
           size: 12,
           color: "text-base",
           truncate: true,
@@ -6537,13 +6554,7 @@ ${options.description}` : ""}`) }
             open(issue.url);
           }
         }),
-        ui.iconButton({
-          icon: "mn-copy",
-          label: "Copy issue link",
-          help: "Copy issue link",
-          color: "text-weak",
-          onPress: () => copyLink(issue.url)
-        })
+        ui.box({ onPress: () => copyLink(issue.url), cursor: "pointer", label: "Copy issue link", help: "Copy issue link", pad: 4, radius: 6, hover: "surface-hover" }, [ui.icon("mn-copy", { size: 16, color: "text-weak" })])
       ]));
     }
     for (const run of chain.runs.slice(0, 3)) {
@@ -6552,6 +6563,7 @@ ${options.description}` : ""}`) }
         ui.box({ help: t(`state.${run.status}`) }, [run.status === "running" ? ui.loader({}) : ui.icon(runGlyphIcon(run.status), { color: "text-weak" })]),
         ui.text(`#${run.id}`, { size: 11, color: "text-weak", mono: true }),
         ui.text(relatedPull ? `${run.name} · PR #${relatedPull.number}` : run.name, {
+          minW: 0,
           size: 12,
           color: "text-base",
           truncate: true,
@@ -6563,13 +6575,7 @@ ${options.description}` : ""}`) }
             open(run.url);
           }
         }),
-        ui.iconButton({
-          icon: "mn-copy",
-          label: "Copy run link",
-          help: "Copy run link",
-          color: "text-weak",
-          onPress: () => copyLink(run.url)
-        })
+        ui.box({ onPress: () => copyLink(run.url), cursor: "pointer", label: "Copy run link", help: "Copy run link", pad: 4, radius: 6, hover: "surface-hover" }, [ui.icon("mn-copy", { size: 16, color: "text-weak" })])
       ]));
     }
     if (chain.runs.length > 3) {
@@ -6600,30 +6606,46 @@ ${options.description}` : ""}`) }
       const toggleTitle = armed ? `Merging when ready (${lead.pull.autoMerge ? "also on the forge" : "watched locally"}); ${mergeReady(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()) ? "merging on the next check (within ~30s)" : `waiting: ${mergeWhy(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`} — click to stop` : mergeReady(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()) ? "green now — Muninn merges on its next check (within ~30s)" : `Muninn merges once checks pass and merge requirements are satisfied — now blocked: ${mergeWhy(lead.chain, lead.pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads())}`;
       foot.push(ui.col({ gap: 7, pt: 8, px: 8, pb: 4, border: "border-weak", borderWidth: 1, key: "pop-foot" }, [
         ui.row({ align: "center", gap: 8, key: "pop-foot-line" }, [
-          ui.box({ grow: 1 }, [
-            ui.checkbox({
-              checked: armed,
-              text: "merge when ready",
-              help: toggleTitle,
-              onChange: (event) => void armPull(lead.pull, event.checked === true)
-            })
-          ]),
-          ui.select({
+          ui.checkbox({
+            checked: armed,
+            text: "merge when ready",
+            help: toggleTitle,
+            onChange: (event) => void armPull(lead.pull, event.checked === true)
+          }),
+          ui.spacer({}),
+          ui.box({
+            key: "merge-method",
+            onPress: () => {
+              const currentMethod = stores.settings.Get().mergeMethod;
+              Menu.OpenAsync({
+                anchorKey: "merge-method",
+                label: "Merge method",
+                align: "end",
+                items: [
+                  { id: "squash", title: "squash", checked: currentMethod === "squash" },
+                  { id: "merge", title: "merge commit", checked: currentMethod === "merge" },
+                  { id: "rebase", title: "rebase", checked: currentMethod === "rebase" }
+                ]
+              }).then((picked) => {
+                if (picked === "squash" || picked === "merge" || picked === "rebase")
+                  updateStore(stores.settings, (draft) => {
+                    draft.mergeMethod = picked;
+                  });
+              });
+            },
+            cursor: "pointer",
             label: "Merge method",
-            value: stores.settings.Get().mergeMethod,
-            options: [
-              { value: "squash", label: "squash" },
-              { value: "merge", label: "merge commit" },
-              { value: "rebase", label: "rebase" }
-            ],
-            onChange: (event) => {
-              const value = event.value;
-              if (value === "squash" || value === "merge" || value === "rebase")
-                updateStore(stores.settings, (draft) => {
-                  draft.mergeMethod = value;
-                });
-            }
-          })
+            help: "Merge method",
+            fill: "surface-2",
+            radius: 6,
+            border: "border-weak",
+            borderWidth: 1
+          }, [
+            ui.row({ align: "center", gap: 4, px: 8, py: 5, key: "merge-method-row" }, [
+              ui.text(stores.settings.Get().mergeMethod === "merge" ? "merge commit" : stores.settings.Get().mergeMethod === "rebase" ? "rebase" : "squash", { textAlign: "end", grow: 1, minW: 0, size: 12.5 }),
+              ui.icon("chevron-down", { size: 12, color: "text-weak" })
+            ])
+          ])
         ]),
         ui.checkbox({
           checked: stores.settings.Get().deleteBranch,
@@ -6657,7 +6679,7 @@ ${options.description}` : ""}`) }
         }
       }));
     }
-    return ui.col({ gap: 2, w: 340, maxW: 380, key: `slot-menu-${index}` }, [...pillChainRows(chain, close), ...foot]);
+    return ui.col({ gap: 2, w: "full", maxW: 340, clip: true, key: `slot-menu-${index}` }, [...pillChainRows(chain, close), ...foot]);
   };
   for (let slot = 0;slot < MAX_PILLS; slot++) {
     const index = slot;
@@ -7044,6 +7066,7 @@ ${options.description}` : ""}`) }
     ]))
   });
   const Popover = ctx.GetService("Popover");
+  const Menu = ctx.GetService("Menu");
   const PopoverClose = () => Popover.Close();
   const judgeScope = () => `${decisionModelsEnabled()}|${candidateProviderID()}|${candidateModel()}`;
   let lastJudgeScope = judgeScope();
@@ -7082,7 +7105,6 @@ ${options.description}` : ""}`) }
     if (fetchInFlight === sessionID)
       return "stale";
     fetchInFlight = sessionID;
-    const fetchStartedAt = sys.Now();
     try {
       const messages = await client.sessionMessages(sessionID);
       if (disposed)
@@ -7097,7 +7119,6 @@ ${options.description}` : ""}`) }
     } catch {
       return session()?.id === sessionID ? "failed" : "stale";
     } finally {
-      recordSlow("fetch-transcript", fetchStartedAt);
       if (fetchInFlight === sessionID)
         fetchInFlight = "";
     }

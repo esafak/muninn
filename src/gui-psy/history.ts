@@ -217,6 +217,7 @@ const runRow = (
       }),
       ui.box({ help: props.t(`state.${run.status}`) }, [statusIcon(run.status)]),
       ui.text(displayName, {
+        minW: 0,
         size: 13,
         lineHeight: 18,
         color: "text-weak",
@@ -389,6 +390,7 @@ export const renderHistory = (props: HistoryViewProps): UiNode => {
           onPress: () => copyId(props.uiState, handlers, pull.url, copiedKey),
         }),
         ui.text(pull.title || `#${pull.number}`, {
+          minW: 0,
           size: 13,
           lineHeight: 18,
           color: "text-weak",
@@ -434,6 +436,7 @@ export const renderHistory = (props: HistoryViewProps): UiNode => {
           onPress: () => copyId(props.uiState, handlers, `#${issue.number}`, copiedKey),
         }),
         ui.text(issue.title || `#${issue.number}`, {
+          minW: 0,
           size: 13,
           lineHeight: 18,
           color: "text-weak",

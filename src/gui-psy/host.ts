@@ -210,6 +210,25 @@ export interface AppService {
   Version(): string
 }
 
+interface MenuEntry {
+  id?: string
+  title?: string
+  checked?: boolean
+  enabled?: boolean
+}
+
+interface MenuOpenSpec {
+  anchorKey?: string
+  items: MenuEntry[]
+  label?: string
+  align?: string
+  width?: number
+}
+
+export interface MenuService {
+  OpenAsync(spec: MenuOpenSpec): Promise<string | null>
+}
+
 interface CommandsService {
   Run(commandId: string, input?: string): boolean
 }
