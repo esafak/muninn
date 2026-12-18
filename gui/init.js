@@ -808,7 +808,8 @@ var deferredPendingStep = (step, outcome) => (outcome === "busy-suppressed" || o
 // src/model.ts
 var repoKey = (repo) => `${repo.host}/${repo.owner}/${repo.repo}`;
 var pullsForRun = (run, pulls) => {
-  const sameRepoPulls = pulls.filter((pull) => repoKey(pull.repo) === repoKey(run.repo));
+  const runRepoKey = repoKey(run.repo);
+  const sameRepoPulls = pulls.filter((pull) => repoKey(pull.repo) === runRepoKey);
   if (run.pullRequests.length > 0)
     return sameRepoPulls.filter((pull) => run.pullRequests.includes(pull.number));
   const bySha = sameRepoPulls.filter((pull) => pull.headSha === run.headSha);
@@ -2676,10 +2677,8 @@ var pinButton = (pinned, title, onPin) => ui.iconButton({
   pressed: pinned,
   onPress: () => onPin()
 });
-var mergeButton = (chain, pull, handlers) => {
-  const wait = handlers.waitForAllStatusChecks();
-  const approval = handlers.requireApproval();
-  const threads = handlers.requireResolvedThreads();
+var mergeButton = (chain, pull, handlers, gates) => {
+  const { wait, approval, threads } = gates;
   const readyLabel = "Merge now — method and delete-branch follow the pill menu's choices";
   if (handlers.canResume(pull)) {
     const resumeLabel = "Resume checking — a merge you confirmed is still being checked on GitHub";
@@ -2842,6 +2841,20 @@ var renderHistory = (props) => {
       ui.text(t("empty.body"), { size: 11, color: "text-weaker", wrap: true })
     ]) : ui.text(props.sessionReady ? t("repo.none") : t("repo.reading"), { size: 11, color: "text-weaker", px: 4, py: 4, key: "empty" }));
   }
+  const gates = {
+    wait: handlers.waitForAllStatusChecks(),
+    approval: handlers.requireApproval(),
+    threads: handlers.requireResolvedThreads()
+  };
+  const activityByPull = new Map;
+  for (const entry of handlers.activityEntries()) {
+    const key = `${repoKey(entry.repo)}#${entry.number}`;
+    const list = activityByPull.get(key);
+    if (list)
+      list.push(entry);
+    else
+      activityByPull.set(key, [entry]);
+  }
   props.chains.forEach((chain, index) => {
     if (index === 0 || !sameDay(props.chains[index - 1].updatedAt, chain.updatedAt)) {
       sections.push(ui.text(dayLabel(chain.updatedAt).toUpperCase(), {
@@ -2854,13 +2867,13 @@ var renderHistory = (props) => {
         key: `day-${chain.key}`
       }));
     }
-    const tone = chainTone(chain, handlers.waitForAllStatusChecks(), handlers.requireApproval(), handlers.requireResolvedThreads());
+    const tone = chainTone(chain, gates.wait, gates.approval, gates.threads);
     const rows = [];
     chain.prs.forEach((pull, prIndex) => {
       const lead = prIndex === 0;
       const collapsed = props.uiState.collapsedChains.has(chain.key);
-      const audit = auditTitle(handlers.activityEntries(), pull);
-      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, handlers.waitForAllStatusChecks(), handlers.requireApproval(), handlers.requireResolvedThreads()));
+      const audit = auditTitle(activityByPull.get(`${repoKey(pull.repo)}#${pull.number}`) ?? [], pull);
+      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, gates.wait, gates.approval, gates.threads));
       const conflicted = prConflicted(pull);
       const kindState = conflicted ? "pr-conflict" : `pr-${pull.state}`;
       const showMergeState = pull.state === "open" || pull.state === "draft" || pull.state === "merged" || audit !== undefined;
@@ -2908,7 +2921,7 @@ var renderHistory = (props) => {
           }
         }
       }));
-      const button = mergeButton(chain, pull, handlers);
+      const button = mergeButton(chain, pull, handlers, gates);
       if (button)
         rowChildren.push(button);
       if (lead) {
@@ -3234,6 +3247,14 @@ var setup = (ctx) => {
     entities = typeof next === "function" ? next(entities) : next;
     changed.Fire();
   };
+  let entitiesListCache;
+  const entityLists = () => {
+    if (!entitiesListCache || entitiesListCache.entities !== entities) {
+      const all = Object.values(entities);
+      entitiesListCache = { entities, all, pulls: all.filter((entity) => entity.kind === "pr") };
+    }
+    return entitiesListCache;
+  };
   const ordinary = (entity) => !(entity.kind === "pr" && entity.associationOnly === true);
   const merge = (hydrated) => {
     if (hydrated.length === 0) {
@@ -3371,7 +3392,7 @@ var setup = (ctx) => {
       return;
     const now = Date.now();
     let stamps;
-    for (const entity of Object.values(entities)) {
+    for (const entity of entityLists().all) {
       if (entity.kind !== "pr" || entity.state !== "merged")
         continue;
       if (repoKey(entity.repo) !== repoKey(args.repo))
@@ -3732,13 +3753,13 @@ ${session()?.directory ?? ""}`;
       relevant.push(...pinnedExtra);
     }
     const armedRunKeys = new Set([...requiredArmedRuns.values()].flatMap((entry) => [...entry.runs.keys()]));
-    const knownArmedRuns = Object.values(entities).filter((entity) => entity.kind === "run" && armedRunKeys.has(freshKeyFor(entity.repo, "run", entity.id)));
+    const knownArmedRuns = entityLists().all.filter((entity) => entity.kind === "run" && armedRunKeys.has(freshKeyFor(entity.repo, "run", entity.id)));
     const runsToLink = [
       ...relevant.filter((entity) => entity.kind === "run"),
       ...sessionRuns,
       ...knownArmedRuns
     ];
-    const cachedPulls = Object.values(entities).filter((entity) => entity.kind === "pr");
+    const cachedPulls = entityLists().pulls;
     for (const entity of runsToLink) {
       for (const candidate of pullsForRun(entity, cachedPulls)) {
         if (!relevant.includes(candidate) && !related.includes(candidate))
@@ -3748,7 +3769,7 @@ ${session()?.directory ?? ""}`;
     if (repo) {
       const links = createScan().links.filter((link) => repoKey(link.repo) === repoKey(repo));
       if (links.length > 0) {
-        const prs = Object.values(entities).filter((entity) => entity.kind === "pr");
+        const prs = entityLists().pulls;
         for (const key of validateCreateLinks(links, prs)) {
           const pull = entities[key];
           if (pull && !relevant.includes(pull) && !related.includes(pull))
@@ -3935,7 +3956,7 @@ ${session()?.directory ?? ""}`;
               current: stores.armed.Get().entries,
               serverArms: serverArms.entries,
               landedArms: serverArms.landed,
-              pullStates: new Map(Object.values(entities).filter((entity) => entity.kind === "pr").map((pull) => [pullStateKey(pull.repo, pull.number), pull.state])),
+              pullStates: new Map(entityLists().pulls.map((pull) => [pullStateKey(pull.repo, pull.number), pull.state])),
               unavailable: false
             });
             updateStore(stores.armed, (draft) => {
@@ -4080,7 +4101,7 @@ ${session()?.directory ?? ""}`;
           rechain();
           if (isFreshBaseSession(branch ?? "", found.length) && resumeInFlightBranch === branch)
             resumeInFlightBranch = undefined;
-          const knownPulls = Object.values(entities).filter((entity) => entity.kind === "pr" && repoKey(entity.repo) === repoKey(repo));
+          const knownPulls = entityLists().pulls.filter((entity) => repoKey(entity.repo) === repoKey(repo));
           for (const pull of knownPulls) {
             const key = mergeKey(pull.repo, pull.number);
             if (pull.state === "open") {
@@ -4297,7 +4318,7 @@ ${session()?.directory ?? ""}`;
         return false;
       if (entry.outcome !== "ff-retry" && !entry.ffOnly && stores.settings.Get().deleteBranch !== true)
         return false;
-      const entity = Object.values(entities).find((candidate) => candidate.kind === "pr" && candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo));
+      const entity = entityLists().pulls.find((candidate) => candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo));
       if (!resumed) {
         if (!entity || entity.state !== "merged")
           return false;
@@ -5166,7 +5187,7 @@ ${session()?.directory ?? ""}`;
             current: stores.armed.Get().entries,
             serverArms: authoritative.entries,
             landedArms: authoritative.landed,
-            pullStates: new Map(Object.values(entities).filter((entity) => entity.kind === "pr").map((entry) => [pullStateKey(entry.repo, entry.number), entry.state])),
+            pullStates: new Map(entityLists().pulls.map((entry) => [pullStateKey(entry.repo, entry.number), entry.state])),
             unavailable: false
           });
           updateStore(stores.armed, (draft) => {
@@ -5398,7 +5419,7 @@ ${session()?.directory ?? ""}`;
     }).join(", ")}`;
     const error = meta.error ? ` · err ${meta.error.slice(0, 200)}` : "";
     const pullEvidence = pillPullDiagnostics(lead);
-    return `mn gui ${"ab22bd8+00:11:45"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
+    return `mn gui ${"8db091a+00:31:15"}${meta.debug ? ` · ${meta.debug}` : " · srv ?"} · gate ${gate} ${current?.id ?? "?"} · chains ${chains().length} · eligible ${eligible.length} · pill: ${pill} · ${pick}${via}${pullEvidence ? ` · ${pullEvidence}` : ""} · refs ${refList.length} (user ${tiers.user} cmd ${tiers.command} prose ${tiers.prose} out ${tiers.output}) → hits ${hits}/${Object.keys(entities).length} ents${error}${meta.stats ? ` · ${meta.stats}` : ""}${meta.api ? ` · ${meta.api}` : ""}${policyWrite ? " · policy pending" : publishedPolicy === "" ? " · policy unconfirmed" : ""}`;
   };
   const SPIN_FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
   let spinFrame = 0;
@@ -6309,9 +6330,14 @@ ${options.description}` : ""}`) }
   });
   const pillChainRows = (chain, close) => {
     const handlers = popoverHandlers(close);
+    const gates = {
+      wait: waitForAllStatusChecks(),
+      approval: requireApproval(),
+      threads: requireResolvedThreads()
+    };
     const rows = [];
     for (const pull of chain.prs) {
-      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()));
+      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, gates.wait, gates.approval, gates.threads));
       const conflicted = prConflicted(pull);
       const children = [
         ui.box({ help: t(conflicted ? "state.pr-conflict" : `state.${pull.state}`) }, [
@@ -6335,7 +6361,7 @@ ${options.description}` : ""}`) }
           }
         })
       ];
-      const button = mergeButton(chain, pull, handlers);
+      const button = mergeButton(chain, pull, handlers, gates);
       if (button)
         children.push(button);
       children.push(ui.iconButton({
@@ -6570,13 +6596,21 @@ ${options.description}` : ""}`) }
   let customCommit;
   let retentionCommit;
   const providerLabel = (id) => id === CUSTOM_PROVIDER ? t("settings.candidateProviderID.__custom") : decisionProviderIds().includes(id) ? t(`settings.candidateProviderID.${id}`) : decisionProviderLabel(id);
-  const picker = () => mergeProviderOptions({
-    catalogIds: decisionProviderIds(),
-    discoveredIds: providersState.ids,
-    stored: (stores.settings.Get().candidateProviderID ?? "").trim(),
-    fallback: DEFAULT_DECISION_PROVIDER_ID,
-    labels: providerLabel
-  });
+  let pickerCache;
+  const picker = () => {
+    const version = stores.settings.Version();
+    if (pickerCache && pickerCache.version === version && pickerCache.ids === providersState.ids)
+      return pickerCache.value;
+    const value = mergeProviderOptions({
+      catalogIds: decisionProviderIds(),
+      discoveredIds: providersState.ids,
+      stored: (stores.settings.Get().candidateProviderID ?? "").trim(),
+      fallback: DEFAULT_DECISION_PROVIDER_ID,
+      labels: providerLabel
+    });
+    pickerCache = { version, ids: providersState.ids, value };
+    return value;
+  };
   const selectedProviderID = () => {
     const merged = picker();
     return customForced ? CUSTOM_PROVIDER : merged.selectValue;

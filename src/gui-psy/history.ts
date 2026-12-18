@@ -7,7 +7,7 @@
  * copied marker) lives in the `HistoryUIState` the window half owns.
  */
 import type { Chain, PullEntity, RepoRef, RunEntity, RunStatus } from "../model"
-import { chainTone, mergeDisplayState, mergeFailed, mergeHardBlockWhy, mergeReady, mergeWhy, prConflicted } from "../model"
+import { chainTone, mergeDisplayState, mergeFailed, mergeHardBlockWhy, mergeReady, mergeWhy, prConflicted, repoKey } from "../model"
 import { mergeGlyphDisplay } from "../gui/pill-status"
 import { auditTitle, time } from "../gui/audit-title"
 import type { ActivityEntry } from "./stores"
@@ -104,10 +104,13 @@ const pinButton = (pinned: boolean, title: string, onPin: () => void): UiNode =>
  * for merged/closed PRs — except Resume checking while this window owns a
  * pending confirmed attempt, and Clean up for session-owned merged PRs.
  */
-export const mergeButton = (chain: Chain, pull: PullEntity, handlers: HistoryHandlers): UiNode | null => {
-  const wait = handlers.waitForAllStatusChecks()
-  const approval = handlers.requireApproval()
-  const threads = handlers.requireResolvedThreads()
+export const mergeButton = (
+  chain: Chain,
+  pull: PullEntity,
+  handlers: HistoryHandlers,
+  gates: { wait: boolean; approval: boolean; threads: boolean },
+): UiNode | null => {
+  const { wait, approval, threads } = gates
   const readyLabel = "Merge now — method and delete-branch follow the pill menu's choices"
   if (handlers.canResume(pull)) {
     const resumeLabel = "Resume checking — a merge you confirmed is still being checked on GitHub"
@@ -306,6 +309,21 @@ export const renderHistory = (props: HistoryViewProps): UiNode => {
     )
   }
 
+  // Hoisted once per render: gate reads and the activity index would
+  // otherwise re-decode host store values per PR (each Get() decodes fresh).
+  const gates = {
+    wait: handlers.waitForAllStatusChecks(),
+    approval: handlers.requireApproval(),
+    threads: handlers.requireResolvedThreads(),
+  }
+  const activityByPull = new Map<string, ActivityEntry[]>()
+  for (const entry of handlers.activityEntries()) {
+    const key = `${repoKey(entry.repo)}#${entry.number}`
+    const list = activityByPull.get(key)
+    if (list) list.push(entry)
+    else activityByPull.set(key, [entry])
+  }
+
   props.chains.forEach((chain, index) => {
     if (index === 0 || !sameDay(props.chains[index - 1]!.updatedAt, chain.updatedAt)) {
       sections.push(
@@ -320,16 +338,14 @@ export const renderHistory = (props: HistoryViewProps): UiNode => {
         }),
       )
     }
-    const tone = chainTone(chain, handlers.waitForAllStatusChecks(), handlers.requireApproval(), handlers.requireResolvedThreads())
+    const tone = chainTone(chain, gates.wait, gates.approval, gates.threads)
     const rows: UiNode[] = []
 
     chain.prs.forEach((pull, prIndex) => {
       const lead = prIndex === 0
       const collapsed = props.uiState.collapsedChains.has(chain.key)
-      const audit = auditTitle(handlers.activityEntries(), pull)
-      const glyph = mergeGlyphDisplay(
-        mergeDisplayState(chain, pull, handlers.waitForAllStatusChecks(), handlers.requireApproval(), handlers.requireResolvedThreads()),
-      )
+      const audit = auditTitle(activityByPull.get(`${repoKey(pull.repo)}#${pull.number}`) ?? [], pull)
+      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, gates.wait, gates.approval, gates.threads))
       const conflicted = prConflicted(pull)
       const kindState = conflicted ? "pr-conflict" : `pr-${pull.state}`
       const showMergeState = pull.state === "open" || pull.state === "draft" || pull.state === "merged" || audit !== undefined
@@ -391,7 +407,7 @@ export const renderHistory = (props: HistoryViewProps): UiNode => {
           },
         }),
       )
-      const button = mergeButton(chain, pull, handlers)
+      const button = mergeButton(chain, pull, handlers, gates)
       if (button) rowChildren.push(button)
       if (lead) {
         rowChildren.push(

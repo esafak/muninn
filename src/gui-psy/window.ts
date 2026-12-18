@@ -234,6 +234,16 @@ export const setup = (ctx: WindowContext): void => {
     entities = typeof next === "function" ? next(entities) : next
     changed.Fire()
   }
+  // Object.values(entities) is repeated across rechain/refresh paths; the
+  // record is replaced wholesale on every merge, so memoize by identity.
+  let entitiesListCache: { entities: Record<string, Entity>; all: Entity[]; pulls: PullEntity[] } | undefined
+  const entityLists = (): { all: Entity[]; pulls: PullEntity[] } => {
+    if (!entitiesListCache || entitiesListCache.entities !== entities) {
+      const all = Object.values(entities)
+      entitiesListCache = { entities, all, pulls: all.filter((entity): entity is PullEntity => entity.kind === "pr") }
+    }
+    return entitiesListCache
+  }
 
   /** List-only rows are association evidence: they can add a row but never
    * replace a hydrated detail entity with the same identity. */
@@ -457,7 +467,7 @@ export const setup = (ctx: WindowContext): void => {
     const now = Date.now()
     // Lazy: the stamps decode only when an entity reaches the resume check.
     let stamps: Record<string, number> | undefined
-    for (const entity of Object.values(entities)) {
+    for (const entity of entityLists().all) {
       if (entity.kind !== "pr" || entity.state !== "merged") continue
       if (repoKey(entity.repo) !== repoKey(args.repo)) continue
       if (entity.headBranch !== args.branch || entity.headSha !== args.headSha) continue
@@ -986,7 +996,7 @@ export const setup = (ctx: WindowContext): void => {
     // Runs required by an armed PR must reach the merge decision even when the
     // branch listing omits them: use the directly hydrated snapshot we have.
     const armedRunKeys = new Set([...requiredArmedRuns.values()].flatMap((entry) => [...entry.runs.keys()]))
-    const knownArmedRuns = Object.values(entities).filter((entity): entity is RunEntity =>
+    const knownArmedRuns = entityLists().all.filter((entity): entity is RunEntity =>
       entity.kind === "run" && armedRunKeys.has(freshKeyFor(entity.repo, "run", entity.id)),
     )
     const runsToLink: RunEntity[] = [
@@ -994,7 +1004,7 @@ export const setup = (ctx: WindowContext): void => {
       ...sessionRuns,
       ...knownArmedRuns,
     ]
-    const cachedPulls = Object.values(entities).filter((entity): entity is PullEntity => entity.kind === "pr")
+    const cachedPulls = entityLists().pulls
     for (const entity of runsToLink) {
       // Same rules associate() uses to bind runs: explicit PR ids, head SHA,
       // then unique head branch. Pulling the PR in lets a run that only came
@@ -1013,9 +1023,7 @@ export const setup = (ctx: WindowContext): void => {
         (link) => repoKey(link.repo) === repoKey(repo),
       )
       if (links.length > 0) {
-        const prs = Object.values(entities).filter(
-          (entity): entity is PullEntity => entity.kind === "pr",
-        )
+        const prs = entityLists().pulls
         for (const key of validateCreateLinks(links, prs)) {
           const pull = entities[key]
           if (pull && !relevant.includes(pull) && !related.includes(pull)) related.push(pull)
@@ -1261,7 +1269,7 @@ export const setup = (ctx: WindowContext): void => {
             current: stores.armed.Get().entries,
             serverArms: serverArms.entries,
             landedArms: serverArms.landed,
-            pullStates: new Map(Object.values(entities).filter((entity): entity is PullEntity => entity.kind === "pr").map((pull) => [pullStateKey(pull.repo, pull.number), pull.state] as const)),
+            pullStates: new Map(entityLists().pulls.map((pull) => [pullStateKey(pull.repo, pull.number), pull.state] as const)),
             unavailable: false,
           })
           updateStore(stores.armed, (draft) => {
@@ -1453,9 +1461,7 @@ export const setup = (ctx: WindowContext): void => {
         publishFreshSafety(opId, freshKeys, armedRuns)
         rechain()
         if (isFreshBaseSession(branch ?? "", found.length) && resumeInFlightBranch === branch) resumeInFlightBranch = undefined
-        const knownPulls = Object.values(entities).filter((entity): entity is PullEntity =>
-          entity.kind === "pr" && repoKey(entity.repo) === repoKey(repo),
-        )
+        const knownPulls = entityLists().pulls.filter((entity) => repoKey(entity.repo) === repoKey(repo))
         for (const pull of knownPulls) {
           const key = mergeKey(pull.repo, pull.number)
           if (pull.state === "open") {
@@ -1722,7 +1728,7 @@ export const setup = (ctx: WindowContext): void => {
       if (!resumed && entry.directory !== current.directory) return false
       if ((entry.outcome === "ff-retry" || entry.ffOnly === true) && stores.settings.Get().fastForwardBase !== true) return false
       if (entry.outcome !== "ff-retry" && !entry.ffOnly && stores.settings.Get().deleteBranch !== true) return false
-      const entity = Object.values(entities).find((candidate): candidate is PullEntity => candidate.kind === "pr" && candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo))
+      const entity = entityLists().pulls.find((candidate) => candidate.number === entry.number && repoKey(candidate.repo) === repoKey(entry.repo))
       if (!resumed) {
         if (!entity || entity.state !== "merged") return false
         if (current.id !== meta.sessionID || meta.repo === null) return false
@@ -3002,7 +3008,7 @@ export const setup = (ctx: WindowContext): void => {
             current: stores.armed.Get().entries,
             serverArms: authoritative.entries,
             landedArms: authoritative.landed,
-            pullStates: new Map(Object.values(entities).filter((entity): entity is PullEntity => entity.kind === "pr").map((entry) => [pullStateKey(entry.repo, entry.number), entry.state] as const)),
+            pullStates: new Map(entityLists().pulls.map((entry) => [pullStateKey(entry.repo, entry.number), entry.state] as const)),
             unavailable: false,
           })
           updateStore(stores.armed, (draft) => {
@@ -4365,11 +4371,14 @@ export const setup = (ctx: WindowContext): void => {
 
   const pillChainRows = (chain: Chain, close: () => void): UiNode[] => {
     const handlers = popoverHandlers(close)
+    const gates = {
+      wait: waitForAllStatusChecks(),
+      approval: requireApproval(),
+      threads: requireResolvedThreads(),
+    }
     const rows: UiNode[] = []
     for (const pull of chain.prs) {
-      const glyph = mergeGlyphDisplay(
-        mergeDisplayState(chain, pull, waitForAllStatusChecks(), requireApproval(), requireResolvedThreads()),
-      )
+      const glyph = mergeGlyphDisplay(mergeDisplayState(chain, pull, gates.wait, gates.approval, gates.threads))
       const conflicted = prConflicted(pull)
       const children: UiNode[] = [
         ui.box({ help: t(conflicted ? "state.pr-conflict" : `state.${pull.state}`) }, [
@@ -4393,7 +4402,7 @@ export const setup = (ctx: WindowContext): void => {
           },
         }),
       ]
-      const button = mergeButton(chain, pull, handlers)
+      const button = mergeButton(chain, pull, handlers, gates)
       if (button) children.push(button)
       children.push(
         ui.iconButton({
@@ -4677,14 +4686,20 @@ export const setup = (ctx: WindowContext): void => {
       : decisionProviderIds().includes(id)
         ? t(`settings.candidateProviderID.${id}`)
         : decisionProviderLabel(id)
-  const picker = (): ReturnType<typeof mergeProviderOptions> =>
-    mergeProviderOptions({
+  let pickerCache: { version: number; ids: string[]; value: ReturnType<typeof mergeProviderOptions> } | undefined
+  const picker = (): ReturnType<typeof mergeProviderOptions> => {
+    const version = stores.settings.Version()
+    if (pickerCache && pickerCache.version === version && pickerCache.ids === providersState.ids) return pickerCache.value
+    const value = mergeProviderOptions({
       catalogIds: decisionProviderIds(),
       discoveredIds: providersState.ids,
       stored: (stores.settings.Get().candidateProviderID ?? "").trim(),
       fallback: DEFAULT_DECISION_PROVIDER_ID,
       labels: providerLabel,
     })
+    pickerCache = { version, ids: providersState.ids, value }
+    return value
+  }
   const selectedProviderID = (): string => {
     const merged = picker()
     return customForced ? CUSTOM_PROVIDER : merged.selectValue
