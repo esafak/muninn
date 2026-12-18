@@ -189,7 +189,6 @@ export interface LayoutService {
   TogglePanel(panelId: string, options?: unknown): void
   OpenPanel(panelId: string, options?: unknown): void
   ClosePanel(panelId: string, options?: unknown): void
-  PanelState(panelId: string, sessionId?: string): string
   OpenSettings(pageId?: string): void
 }
 
@@ -306,16 +305,6 @@ interface ComposerPillSpec {
   run?: (props: { sessionId: string; directory: string }) => void
 }
 
-interface MenuItemSpec {
-  menu: string
-  id: string
-  title: string
-  order?: number
-  icon?: string
-  opened?: (sessionId: string) => boolean
-  run: (target?: string) => void
-}
-
 interface SettingEntry {
   id: string
   page: string
@@ -342,7 +331,6 @@ export interface WindowContext {
   AddCommand(spec: CommandSpec): Contribution
   AddPanel(spec: PanelSpec): Contribution
   AddComposerPill(spec: ComposerPillSpec): Contribution
-  AddMenuItem(spec: MenuItemSpec): Contribution
   AddSettingsPage(spec: SettingsPageSpec): Contribution
   readonly Disposing: Signal<[string]>
   readonly FocusChanged: Signal<[boolean]>

@@ -4728,15 +4728,6 @@ export const setup = (ctx: WindowContext): void => {
     })
   }
 
-  ctx.AddMenuItem({
-    menu: "session.panel",
-    id: "open",
-    title: t("tab.title"),
-    icon: pillIcon(meta.provider),
-    opened: (sessionId) => Layout.PanelState("history", sessionId) !== "closed",
-    run: () => Layout.OpenPanel("history"),
-  })
-
   const historyUI = {
     expandedRuns: new Set<string>(),
     collapsedChains: new Set<string>(),
