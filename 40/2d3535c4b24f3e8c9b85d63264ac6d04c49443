@@ -1,0 +1,23 @@
+gui/init.js
+  s_96430ff40e80ab::t_d6bb064efe2929 1992-2023,2026-2037,2039-2071,2101-2102,2105,2109-2110,2112,2115,2163,2173,5597
+src/candidates/candidates.test.ts
+  s_96430ff40e80ab::t_862bd6357658a3 108-121
+src/candidates/heuristic.ts
+  s_96430ff40e80ab::t_5f1e7d3aa59dbe 12,52-142,187-190,192-193,195,199,201,204,252,260
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "402d3535c4b24f3e8c9b85d63264ac6d04c49443",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
