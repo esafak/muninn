@@ -1,0 +1,25 @@
+gui/init.js
+  s_96430ff40e80ab::t_ce73f7c1e3662d 811-812,2680-2681,2844-2857,2870,2875-2876,2924,3250-3257,3395,3756,3762,3772,3959,4104,4321,5190,5422,6333-6337,6340,6364,6599-6613
+src/gui-psy/history.ts
+  s_96430ff40e80ab::t_993bad9a404ba7 10,107-113,312-326,341,347-348,410
+src/gui-psy/window.ts
+  s_96430ff40e80ab::t_dd328bc7ccd24b 237-246,470,999,1007,1026,1272,1464,1731,3011,4374-4378,4381,4405,4689-4693,4700-4702
+src/model.ts
+  s_96430ff40e80ab::t_098a849cb4ad02 148-149
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "90a4779cdc54638b6cd5dec4821c63789bf24f71",
+  "prompts": {},
+  "sessions": {
+    "s_96430ff40e80ab": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d7adb2573ffdbunMj5dLGwvsQv",
+        "model": "muse-ember-1.1"
+      },
+      "human_author": "Emre Şafak <3928300+esafak@users.noreply.github.com>"
+    }
+  }
+}
